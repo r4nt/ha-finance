@@ -10,12 +10,17 @@ from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Query, Request, status
+from fastapi.responses import JSONResponse
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.api.agent_mcp import build_agent_mcp_server
-from app.api.agent_service import AgentService, EvidenceUpstreamError
+from app.api.agent_mcp import (
+    EvidenceUpstreamError,
+    build_agent_mcp_server,
+    get_tx_evidence,
+    search_tx_evidence,
+)
 from app.db.repositories import AgentRepository
 from app.domain.models import (
     CategoryMoveRequest,
@@ -50,10 +55,7 @@ def create_agent_app(
     evidence_service: EvidenceService,
     token_manager: AgentTokenManager,
 ) -> FastAPI:
-    service = AgentService(agent_repo, evidence_service)
-    mcp_server = build_agent_mcp_server(service)
-    # :8080 is bound solely to the internal hassio Docker network (reached via
-    # dynamic <hash>-ha-finance:8080 hostnames) and protected by Bearer AGENT_TOKEN.
+    mcp_server = build_agent_mcp_server(agent_repo, evidence_service)
     mcp_asgi = mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
@@ -75,120 +77,88 @@ def create_agent_app(
     )
     app.add_middleware(AgentBearerAuthMiddleware, token_manager=token_manager)
 
+    @app.exception_handler(LookupError)
+    async def _handle_not_found(_request: Request, exc: LookupError) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": str(exc)})
+
+    @app.exception_handler(ValueError)
+    async def _handle_validation(_request: Request, exc: ValueError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, content={"detail": str(exc)}
+        )
+
+    @app.exception_handler(EvidenceRateLimitError)
+    async def _handle_rate_limit(_request: Request, exc: EvidenceRateLimitError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS, content={"detail": str(exc)}
+        )
+
+    @app.exception_handler(EvidenceUpstreamError)
+    async def _handle_upstream(_request: Request, exc: EvidenceUpstreamError) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content={"detail": str(exc)})
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "surface": "agent_api"}
 
     @app.get("/api/v1/accounts")
     async def list_accounts(include_untracked: bool = True) -> list[dict[str, Any]]:
-        return await service.list_accounts(include_untracked=include_untracked)
+        return await agent_repo.list_accounts(include_untracked=include_untracked)
 
     @app.post("/api/v1/accounts/untracked")
     async def upsert_untracked_account(req: UntrackedAccountUpsertRequest) -> dict[str, Any]:
-        try:
-            return await service.upsert_untracked_account(req)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
-            ) from exc
+        return await agent_repo.upsert_untracked_account(req)
 
     @app.get("/api/v1/transactions")
     async def list_transactions(
         query: ListTransactionsQuery = Depends(),  # noqa: B008
     ) -> list[dict[str, Any]]:
-        return await service.list_transactions(query)
+        return await agent_repo.list_transactions(query)
 
     @app.get("/api/v1/transactions/{tx_id}")
     async def get_transaction(tx_id: UUID) -> dict[str, Any]:
-        try:
-            return await service.get_transaction(tx_id)
-        except LookupError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return await agent_repo.get_transaction(tx_id)
 
     @app.get("/api/v1/transactions/{tx_id}/evidence")
     async def get_transaction_evidence(tx_id: UUID) -> list[dict[str, Any]]:
-        try:
-            return await service.get_evidence(tx_id)
-        except LookupError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return await get_tx_evidence(agent_repo, evidence_service, tx_id)
 
     @app.post("/api/v1/transactions/{tx_id}/evidence/search")
     async def search_transaction_evidence(
         tx_id: UUID, req: EvidenceSearchRequest
     ) -> list[dict[str, Any]]:
-        try:
-            return await service.search_transaction_evidence(tx_id, req)
-        except LookupError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-        except EvidenceRateLimitError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
-            ) from exc
-        except EvidenceUpstreamError as exc:
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        return await search_tx_evidence(agent_repo, evidence_service, tx_id, req)
 
     @app.get("/api/v1/transactions/{tx_id}/transfer-candidates")
     async def find_transfer_candidates(
         tx_id: UUID,
         query: TransferCandidatesQuery = Depends(),  # noqa: B008
     ) -> list[dict[str, Any]]:
-        try:
-            return await service.find_transfer_candidates(tx_id, query)
-        except LookupError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return await agent_repo.find_transfer_candidates(tx_id, query)
 
     @app.get("/api/v1/categories")
     async def list_categories(include_archived: bool = False) -> list[dict[str, Any]]:
-        return await service.list_categories(include_archived=include_archived)
+        return await agent_repo.list_categories(include_archived=include_archived)
 
     @app.post("/api/v1/categories")
     async def upsert_category(req: CategoryUpsertRequest) -> dict[str, Any]:
-        try:
-            return await service.upsert_category(req)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
-            ) from exc
+        return await agent_repo.upsert_category(req)
 
     @app.post("/api/v1/categories/{category_id}/move")
     async def move_category(category_id: UUID, req: CategoryMoveRequest) -> dict[str, Any]:
-        try:
-            return await service.move_category(category_id, req)
-        except LookupError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
-            ) from exc
+        return await agent_repo.move_category(category_id, req)
 
     @app.post("/api/v1/categories/{category_id}/archive")
     async def archive_category(category_id: UUID, dry_run: bool = False) -> dict[str, Any]:
-        try:
-            return await service.archive_category(category_id, dry_run=dry_run)
-        except LookupError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return await agent_repo.archive_category(category_id, dry_run=dry_run)
 
     @app.post("/api/v1/classify")
     async def classify_transactions(req: ClassifyBatchRequest) -> dict[str, Any]:
-        try:
-            return await service.classify_transactions(req)
-        except LookupError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
-            ) from exc
+        return await agent_repo.classify_transactions(req)
 
     @app.post("/api/v1/transfers/link")
     async def link_transfer(req: LinkTransferRequest) -> dict[str, Any]:
-        try:
-            return await service.link_transfer(req)
-        except LookupError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
-            ) from exc
+        return await agent_repo.link_transfer(req)
 
     @app.get("/api/v1/audit")
     async def classification_history(
@@ -196,8 +166,9 @@ def create_agent_app(
         batch_id: UUID | None = None,
         limit: int = Query(default=50, ge=1, le=200),
     ) -> list[dict[str, Any]]:
-        return await service.get_classification_history(tx_id=tx_id, batch_id=batch_id, limit=limit)
+        return await agent_repo.get_classification_history(
+            tx_id=tx_id, batch_id=batch_id, limit=limit
+        )
 
-    # Mount MCP at "/" (handling /mcp and /mcp/ directly with zero 307 redirects)
     app.mount("/", _McpPathNormalizer(mcp_asgi))
     return app

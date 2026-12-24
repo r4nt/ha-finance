@@ -13,7 +13,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import Response
 
 from app.config import Settings
-from app.connectors.enable_banking import EnableBankingConnector, EnableBankingError
+from app.connectors.fints import FinTSConnector, FinTSError
 from app.connectors.gmail import GmailConnectorError, GmailReadOnlyConnector
 from app.db.repositories import IngestorRepository
 from app.evidence.kv_store import EvidenceKVStore
@@ -26,10 +26,9 @@ from app.security.auth import (
 from app.security.vault import AgentTokenManager
 
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
-
 _INGRESS_CSP = (
     "default-src 'self'; script-src 'none'; style-src 'unsafe-inline'; "
-    "object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+    "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
 )
 
 
@@ -38,7 +37,7 @@ class _IngressSecurityHeadersMiddleware(BaseHTTPMiddleware):
         resp = await call_next(request)
         resp.headers["Cache-Control"] = "no-store, private"
         resp.headers["X-Content-Type-Options"] = "nosniff"
-        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Referrer-Policy"] = "same-origin"
         resp.headers["Content-Security-Policy"] = _INGRESS_CSP
         return resp
 
@@ -47,18 +46,21 @@ def _base_path(request: Request) -> str:
     return sanitize_ingress_base_path(request.headers.get("X-Ingress-Path"))
 
 
-def _clean_banner(text: object) -> str:
-    return " ".join(str(text).replace("\r", " ").replace("\n", " ").split())[:240]
+def _clean_banner(text: object | None) -> str | None:
+    if text is None:
+        return None
+    cleaned = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())[:240]
+    return cleaned or None
 
 
 def _redirect(
     base: str, path: str, *, msg: str | None = None, err: str | None = None
 ) -> RedirectResponse:
     params: dict[str, str] = {}
-    if msg:
-        params["msg"] = _clean_banner(msg)
-    if err:
-        params["err"] = _clean_banner(err)
+    if clean_msg := _clean_banner(msg):
+        params["msg"] = clean_msg
+    if clean_err := _clean_banner(err):
+        params["err"] = clean_err
     qs = f"?{urlencode(params)}" if params else ""
     return RedirectResponse(url=f"{base}{path}{qs}", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -67,7 +69,7 @@ def create_ingress_app(
     *,
     settings: Settings,
     ingestor_repo: IngestorRepository,
-    enable_banking: EnableBankingConnector,
+    fints: FinTSConnector,
     gmail: GmailReadOnlyConnector,
     kv_store: EvidenceKVStore,
     orchestrator: SyncOrchestrator,
@@ -83,14 +85,11 @@ def create_ingress_app(
         ensure_same_origin_post(request)
 
     app = FastAPI(
-        title="ha-finance Ingress Admin UI",
-        version="0.1.0",
-        docs_url=None,
-        redoc_url=None,
+        title="ha-finance Ingress Admin UI", version="0.1.0", docs_url=None, redoc_url=None
     )
     app.add_middleware(_IngressSecurityHeadersMiddleware)
 
-    async def _render_reauth(
+    def _render_reauth(
         request: Request,
         *,
         auth_url: str | None = None,
@@ -98,22 +97,13 @@ def create_ingress_app(
         err: str | None = None,
     ) -> HTMLResponse:
         safe_auth_url = auth_url if (auth_url and auth_url.startswith("https://")) else None
-        eb_cfg = enable_banking.get_app_config()
         gmail_cfg = gmail.get_oauth_client()
-        auth_statuses = await orchestrator.collect_auth_statuses()
         return templates.TemplateResponse(
             request,
             "reauth.html",
             {
                 "base": _base_path(request),
                 "page": "reauth",
-                "eb_configured": bool(eb_cfg),
-                "eb_app_id": eb_cfg.get("application_id", "") if eb_cfg else "",
-                "eb_redirect_url": (
-                    eb_cfg.get("redirect_url", "https://localhost/callback")
-                    if eb_cfg
-                    else "https://localhost/callback"
-                ),
                 "gmail_configured": bool(gmail_cfg),
                 "gmail_client_id": gmail_cfg.get("client_id", "") if gmail_cfg else "",
                 "gmail_redirect_url": (
@@ -121,11 +111,12 @@ def create_ingress_app(
                     if gmail_cfg
                     else "https://localhost/gmail-callback"
                 ),
-                "gmail_aliases": gmail.list_account_aliases(),
-                "auth_statuses": auth_statuses,
+                "gmail_accounts": gmail.list_accounts_summary(),
+                "fints_connections": fints.list_connections_summary(),
+                "fints_pending_tan": fints.get_pending_tan(),
                 "auth_url": safe_auth_url,
-                "msg": msg,
-                "err": err,
+                "msg": _clean_banner(msg),
+                "err": _clean_banner(err),
             },
         )
 
@@ -148,21 +139,17 @@ def create_ingress_app(
                 "dash": dash,
                 "auth_statuses": auth_statuses,
                 "kv_count": kv_store.count(),
-                "msg": msg,
-                "err": err,
+                "msg": _clean_banner(msg),
+                "err": _clean_banner(err),
             },
         )
 
     @app.post("/sync/now", dependencies=[Depends(_guard_post)])
-    async def sync_now(
-        request: Request,
-        lookback_days: int = Form(default=30),
-    ) -> RedirectResponse:
-        started = orchestrator.trigger_background_sync(
-            lookback_days=max(1, min(lookback_days, 365))
-        )
+    async def sync_now(request: Request, lookback_days: int = Form(default=30)) -> RedirectResponse:
+        days = max(1, min(lookback_days, 365))
+        started = orchestrator.trigger_background_sync(lookback_days=days)
         msg = (
-            f"Background sync started ({max(1, min(lookback_days, 365))}d lookback)."
+            f"Background sync started ({days}d lookback)."
             if started
             else "A sync is already running — refresh shortly for results."
         )
@@ -170,75 +157,97 @@ def create_ingress_app(
 
     @app.get("/reauth", response_class=HTMLResponse, dependencies=[Depends(_guard_get)])
     async def reauth_page(
-        request: Request,
-        msg: str | None = None,
-        err: str | None = None,
+        request: Request, msg: str | None = None, err: str | None = None
     ) -> HTMLResponse:
-        # auth_url is intentionally NOT accepted as a GET query parameter (prevents XSS/phishing)
-        return await _render_reauth(request, auth_url=None, msg=msg, err=err)
+        return _render_reauth(request, auth_url=None, msg=msg, err=err)
 
-    @app.post("/reauth/enable-banking/config", dependencies=[Depends(_guard_post)])
-    async def save_eb_config(
+    @app.post("/reauth/fints/config", dependencies=[Depends(_guard_post)])
+    async def save_fints_config(
         request: Request,
-        application_id: str = Form(...),
-        private_key_pem: str = Form(...),
-        redirect_url: str = Form(default="https://localhost/callback"),
+        preset: str = Form(default="dkb"),
+        conn_id: str = Form(...),
+        user_id: str = Form(...),
+        pin: str = Form(...),
+        product_id: str = Form(...),
+        customer_id: str = Form(default=""),
+        tan_mechanism: str = Form(default=""),
+        tan_medium: str = Form(default=""),
     ) -> RedirectResponse:
         base = _base_path(request)
         try:
-            enable_banking.configure_app(
-                application_id=application_id,
-                private_key_pem=private_key_pem,
-                redirect_url=redirect_url,
+            saved = fints.configure_connection(
+                preset=preset,
+                conn_id=conn_id,
+                user_id=user_id,
+                pin=pin,
+                product_id=product_id,
+                customer_id=customer_id,
+                tan_mechanism=tan_mechanism,
+                tan_medium=tan_medium,
             )
             return _redirect(
-                base, "/reauth", msg="Enable Banking credentials saved to encrypted vault"
-            )
-        except EnableBankingError as exc:
-            return _redirect(base, "/reauth", err=str(exc))
-
-    @app.post(
-        "/reauth/enable-banking/start",
-        response_class=HTMLResponse,
-        dependencies=[Depends(_guard_post)],
-    )
-    async def start_eb_auth(
-        request: Request,
-        aspsp_name: str = Form(...),
-        aspsp_country: str = Form(default="DE"),
-        valid_days: int = Form(default=180),
-    ) -> HTMLResponse:
-        try:
-            res = await enable_banking.start_authorization(
-                aspsp_name=aspsp_name,
-                aspsp_country=aspsp_country,
-                valid_days=valid_days,
-            )
-            return await _render_reauth(
-                request,
-                auth_url=res["url"],
+                base,
+                "/reauth",
                 msg=(
-                    f"Open the link below to authorize {aspsp_name}, "
-                    "then paste the final callback URL."
+                    f"Saved FinTS '{saved['conn_id']}' ({saved['institution_name']}, "
+                    f"BLZ {saved['blz']}). Click Connect / Re-Auth."
                 ),
             )
-        except EnableBankingError as exc:
-            return await _render_reauth(request, err=str(exc))
+        except FinTSError as exc:
+            return _redirect(base, "/reauth", err=str(exc))
 
-    @app.post("/reauth/enable-banking/complete", dependencies=[Depends(_guard_post)])
-    async def complete_eb_auth(
-        request: Request,
-        callback_input: str = Form(...),
+    @app.post("/reauth/fints/connect", dependencies=[Depends(_guard_post)])
+    async def connect_fints(request: Request, conn_id: str = Form(...)) -> RedirectResponse:
+        base = _base_path(request)
+        try:
+            res = await fints.connect_and_discover(conn_id)
+            if res["status"] == "tan_required":
+                return _redirect(
+                    base,
+                    "/reauth",
+                    msg=f"FinTS 2FA/SCA required for '{conn_id}' — complete approval below.",
+                )
+            return _redirect(
+                base,
+                "/reauth",
+                msg=f"Connected FinTS {res['institution_name']} ({res['account_count']} accounts)",
+            )
+        except FinTSError as exc:
+            return _redirect(base, "/reauth", err=str(exc))
+        except Exception as exc:
+            return _redirect(base, "/reauth", err=f"FinTS connect failed ({type(exc).__name__})")
+
+    @app.post("/reauth/fints/tan", dependencies=[Depends(_guard_post)])
+    async def submit_fints_tan(
+        request: Request, conn_id: str = Form(...), tan_code: str = Form(default="")
     ) -> RedirectResponse:
         base = _base_path(request)
         try:
-            sess = await enable_banking.complete_authorization(callback_input)
-            count = len(sess.get("accounts") or {})
+            res = await fints.submit_tan(conn_id, tan_code)
+            if res["status"] == "tan_required":
+                return _redirect(
+                    base,
+                    "/reauth",
+                    msg="Still waiting for approval — check your banking app and confirm again.",
+                )
             return _redirect(
-                base, "/reauth", msg=f"Connected {sess.get('aspsp_name')} ({count} accounts)"
+                base,
+                "/reauth",
+                msg=f"Connected FinTS {res['institution_name']} ({res['account_count']} accounts)",
             )
-        except EnableBankingError as exc:
+        except FinTSError as exc:
             return _redirect(base, "/reauth", err=str(exc))
+        except Exception as exc:
+            return _redirect(base, "/reauth", err=f"FinTS TAN failed ({type(exc).__name__})")
+
+    @app.post("/reauth/fints/disconnect", dependencies=[Depends(_guard_post)])
+    async def disconnect_fints(request: Request, conn_id: str = Form(...)) -> RedirectResponse:
+        base = _base_path(request)
+        if await fints.remove_connection(conn_id):
+            return _redirect(
+                base, "/reauth", msg=f"Removed FinTS connection '{conn_id}' from vault"
+            )
+        return _redirect(base, "/reauth", err=f"FinTS connection '{conn_id}' not found")
 
     @app.post("/reauth/gmail/config", dependencies=[Depends(_guard_post)])
     async def save_gmail_config(
@@ -247,35 +256,27 @@ def create_ingress_app(
         client_secret: str = Form(...),
         redirect_url: str = Form(default="https://localhost/gmail-callback"),
     ) -> RedirectResponse:
-        base = _base_path(request)
         gmail.configure_oauth_client(
-            client_id=client_id,
-            client_secret=client_secret,
-            redirect_url=redirect_url,
+            client_id=client_id, client_secret=client_secret, redirect_url=redirect_url
         )
-        return _redirect(base, "/reauth", msg="Gmail OAuth client saved to encrypted vault")
+        return _redirect(_base_path(request), "/reauth", msg="Gmail OAuth client saved to vault")
 
     @app.post(
-        "/reauth/gmail/start",
-        response_class=HTMLResponse,
-        dependencies=[Depends(_guard_post)],
+        "/reauth/gmail/start", response_class=HTMLResponse, dependencies=[Depends(_guard_post)]
     )
-    async def start_gmail_auth(
-        request: Request,
-        account_alias: str = Form(...),
-    ) -> HTMLResponse:
+    async def start_gmail_auth(request: Request, account_alias: str = Form(...)) -> HTMLResponse:
         try:
             res = gmail.start_authorization(account_alias=account_alias)
-            return await _render_reauth(
+            return _render_reauth(
                 request,
                 auth_url=res["url"],
                 msg=(
-                    f"Authorize Gmail account '{account_alias}' (gmail.readonly only), "
+                    f"Authorize Gmail '{account_alias}' (gmail.readonly only), "
                     "then paste the callback URL."
                 ),
             )
         except GmailConnectorError as exc:
-            return await _render_reauth(request, err=str(exc))
+            return _render_reauth(request, err=str(exc))
 
     @app.post("/reauth/gmail/complete", dependencies=[Depends(_guard_post)])
     async def complete_gmail_auth(
@@ -296,16 +297,28 @@ def create_ingress_app(
         except GmailConnectorError as exc:
             return _redirect(base, "/reauth", err=str(exc))
 
+    @app.post("/reauth/gmail/disconnect", dependencies=[Depends(_guard_post)])
+    async def disconnect_gmail(
+        request: Request, account_alias: str = Form(...)
+    ) -> RedirectResponse:
+        base = _base_path(request)
+        if await gmail.disconnect_account(account_alias):
+            return _redirect(
+                base,
+                "/reauth",
+                msg=f"Disconnected Gmail account '{account_alias}' from vault",
+            )
+        return _redirect(base, "/reauth", err=f"Gmail account '{account_alias}' not found")
+
     @app.get("/inspector", response_class=HTMLResponse, dependencies=[Depends(_guard_get)])
     async def inspector_page(request: Request) -> HTMLResponse:
-        recent_txs = await ingestor_repo.get_recent_transactions(limit=50)
         return templates.TemplateResponse(
             request,
             "inspector.html",
             {
                 "base": _base_path(request),
                 "page": "inspector",
-                "recent_transactions": recent_txs,
+                "recent_transactions": await ingestor_repo.get_recent_transactions(limit=50),
             },
         )
 
@@ -316,7 +329,6 @@ def create_ingress_app(
         msg: str | None = None,
         err: str | None = None,
     ) -> HTMLResponse:
-        audit_batches = await ingestor_repo.get_audit_batches(limit=20)
         return templates.TemplateResponse(
             request,
             "agent.html",
@@ -327,17 +339,15 @@ def create_ingress_app(
                 "token_prefix": token_manager.get_token_prefix(),
                 "new_token": new_token,
                 "agent_port": settings.agent_port,
-                "audit_batches": audit_batches,
-                "msg": msg,
-                "err": err,
+                "audit_batches": await ingestor_repo.get_audit_batches(limit=20),
+                "msg": _clean_banner(msg),
+                "err": _clean_banner(err),
             },
         )
 
     @app.get("/agent", response_class=HTMLResponse, dependencies=[Depends(_guard_get)])
     async def agent_admin_page(
-        request: Request,
-        msg: str | None = None,
-        err: str | None = None,
+        request: Request, msg: str | None = None, err: str | None = None
     ) -> HTMLResponse:
         return await _render_agent_admin(request, msg=msg, err=err)
 

@@ -14,7 +14,7 @@ import uvicorn
 from app.api.agent_rest import create_agent_app
 from app.api.ingress_ui import create_ingress_app
 from app.config import load_settings
-from app.connectors.enable_banking import EnableBankingConnector
+from app.connectors.fints import FinTSConnector
 from app.connectors.gmail import GmailReadOnlyConnector
 from app.db.pool import DualRolePools
 from app.db.repositories import AgentRepository, IngestorRepository
@@ -40,6 +40,9 @@ async def run_services() -> None:
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
+    # Clamp verbose third-party transport loggers so log_level=debug never dumps TANs/IBANs/URLs
+    for noisy_logger in ("fints", "httpx", "httpcore", "urllib3"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
     logger = logging.getLogger("ha_finance.runner")
 
     vault = SecretVault(settings.vault_dir)
@@ -52,7 +55,7 @@ async def run_services() -> None:
     ingestor_repo = IngestorRepository(pools)
     agent_repo = AgentRepository(pools)
 
-    enable_banking = EnableBankingConnector(vault)
+    fints = FinTSConnector(vault)
     gmail = GmailReadOnlyConnector(vault)
     evidence_service = EvidenceService(
         gmail,
@@ -66,7 +69,7 @@ async def run_services() -> None:
     orchestrator = SyncOrchestrator(
         settings=settings,
         ingestor_repo=ingestor_repo,
-        connectors=[enable_banking],
+        connectors=[fints],
         gmail_connector=gmail,
         evidence_service=evidence_service,
         ha_client=ha_client,
@@ -75,7 +78,7 @@ async def run_services() -> None:
     ingress_app = create_ingress_app(
         settings=settings,
         ingestor_repo=ingestor_repo,
-        enable_banking=enable_banking,
+        fints=fints,
         gmail=gmail,
         kv_store=kv_store,
         orchestrator=orchestrator,
@@ -130,6 +133,7 @@ async def run_services() -> None:
             _shutdown_watcher(),
         )
     finally:
+        await orchestrator.shutdown()
         await pools.close()
 
 

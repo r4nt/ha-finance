@@ -5,7 +5,7 @@ All state (Postgres data, encrypted /data/vault, evidence_kv.sqlite) is stored u
 ./data/local_dev/ which is strictly excluded by .gitignore.
 
 Usage:
-    .venv/bin/python scripts/dev_local.py             # empty DB (real Enable Banking / Gmail)
+    .venv/bin/python scripts/dev_local.py             # empty DB (real FinTS / Gmail)
     .venv/bin/python scripts/dev_local.py --seed-demo # seed synthetic DKB/comdirect/Amazon data
 """
 
@@ -26,7 +26,7 @@ from psycopg import sql
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "ha-finance"))
 
-from app.config import Settings  # noqa: E402
+from app.config import Settings, load_settings  # noqa: E402
 from app.db.migrate import run_migrations  # noqa: E402
 from app.db.pool import DualRolePools  # noqa: E402
 from app.db.repositories import IngestorRepository  # noqa: E402
@@ -49,9 +49,7 @@ def _bootstrap_roles(server: pgserver.PostgresServer) -> None:
             ("ha_finance_ingestor", "LOGIN CREATEDB", DEV_INGESTOR_PW),
             ("ha_finance_agent_api", "LOGIN", DEV_AGENT_PW),
         ):
-            exists = conn.execute(
-                "SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)
-            ).fetchone()
+            exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
             if not exists:
                 conn.execute(
                     sql.SQL("CREATE ROLE {} " + attrs + " PASSWORD {}").format(
@@ -68,7 +66,7 @@ async def _seed_demo_data(settings: Settings) -> None:
         repo = IngestorRepository(pools)
         dkb_id = await repo.upsert_account(
             CanonicalAccount(
-                provider="enable_banking",
+                provider="fints",
                 institution_name="DKB",
                 institution_country="DE",
                 external_id="DE89370400440532013000",
@@ -79,7 +77,7 @@ async def _seed_demo_data(settings: Settings) -> None:
         )
         com_id = await repo.upsert_account(
             CanonicalAccount(
-                provider="enable_banking",
+                provider="fints",
                 institution_name="comdirect",
                 institution_country="DE",
                 external_id="DE12200411330123456789",
@@ -112,7 +110,7 @@ async def _seed_demo_data(settings: Settings) -> None:
             dkb_id,
             [
                 CanonicalTransaction(
-                    provider="enable_banking",
+                    provider="fints",
                     account_external_id="DE89370400440532013000",
                     booked_at=datetime(2026, 12, 20, tzinfo=UTC),
                     value_date=date(2026, 12, 20),
@@ -126,7 +124,7 @@ async def _seed_demo_data(settings: Settings) -> None:
                     raw_payload={"demo": True},
                 ),
                 CanonicalTransaction(
-                    provider="enable_banking",
+                    provider="fints",
                     account_external_id="DE89370400440532013000",
                     booked_at=datetime(2026, 12, 21, tzinfo=UTC),
                     amount=Decimal("-1000.00"),
@@ -139,7 +137,7 @@ async def _seed_demo_data(settings: Settings) -> None:
                     raw_payload={"demo": True},
                 ),
                 CanonicalTransaction(
-                    provider="enable_banking",
+                    provider="fints",
                     account_external_id="DE89370400440532013000",
                     booked_at=datetime(2026, 12, 22, tzinfo=UTC),
                     amount=Decimal("-5000.00"),
@@ -157,7 +155,7 @@ async def _seed_demo_data(settings: Settings) -> None:
             com_id,
             [
                 CanonicalTransaction(
-                    provider="enable_banking",
+                    provider="fints",
                     account_external_id="DE12200411330123456789",
                     booked_at=datetime(2026, 12, 21, tzinfo=UTC),
                     amount=Decimal("1000.00"),
@@ -198,6 +196,7 @@ async def _seed_demo_data(settings: Settings) -> None:
 
 
 def main() -> None:
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description="Run ha-finance locally with embedded pgserver")
     parser.add_argument(
         "--state-dir",
@@ -209,6 +208,11 @@ def main() -> None:
         "--seed-demo",
         action="store_true",
         help="Seed synthetic DKB/comdirect/Amazon demo transactions & receipt KV",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind address inside this environment (use 0.0.0.0 when publishing Docker ports)",
     )
     parser.add_argument("--ingress-port", type=int, default=8099)
     parser.add_argument("--agent-port", type=int, default=8080)
@@ -239,29 +243,15 @@ def main() -> None:
                 "HA_FINANCE_DB_INGESTOR_PASSWORD": DEV_INGESTOR_PW,
                 "HA_FINANCE_DB_AGENT_USER": "ha_finance_agent_api",
                 "HA_FINANCE_DB_AGENT_PASSWORD": DEV_AGENT_PW,
-                "HA_FINANCE_INGRESS_HOST": "127.0.0.1",
+                "HA_FINANCE_INGRESS_HOST": args.host,
                 "HA_FINANCE_INGRESS_PORT": str(args.ingress_port),
-                "HA_FINANCE_AGENT_HOST": "127.0.0.1",
+                "HA_FINANCE_AGENT_HOST": args.host,
                 "HA_FINANCE_AGENT_PORT": str(args.agent_port),
                 "HA_FINANCE_DEV_MODE": "true",
             }
         )
 
-        settings = Settings(
-            data_dir=app_data,
-            db_host=host,
-            db_port=port,
-            db_name="finance",
-            db_ingestor_user="ha_finance_ingestor",
-            db_ingestor_password=DEV_INGESTOR_PW,
-            db_agent_user="ha_finance_agent_api",
-            db_agent_password=DEV_AGENT_PW,
-            ingress_host="127.0.0.1",
-            ingress_port=args.ingress_port,
-            agent_host="127.0.0.1",
-            agent_port=args.agent_port,
-            dev_mode=True,
-        )
+        settings = load_settings()
 
         applied = run_migrations(settings)
         print(f"[dev_local] Migrations ready (applied: {applied or 'up-to-date'})")
@@ -270,9 +260,9 @@ def main() -> None:
             asyncio.run(_seed_demo_data(settings))
             print("[dev_local] Seeded synthetic demo accounts, transactions & Amazon receipt KV")
 
-        print(f"[dev_local] Admin / Re-Auth UI : http://127.0.0.1:{args.ingress_port}/")
-        print(f"[dev_local] Agent REST API     : http://127.0.0.1:{args.agent_port}/api/v1/docs")
-        print(f"[dev_local] Agent MCP Endpoint : http://127.0.0.1:{args.agent_port}/mcp")
+        print(f"[dev_local] Admin / Re-Auth UI : http://{args.host}:{args.ingress_port}/")
+        print(f"[dev_local] Agent REST API     : http://{args.host}:{args.agent_port}/api/v1/docs")
+        print(f"[dev_local] Agent MCP Endpoint : http://{args.host}:{args.agent_port}/mcp")
         print("[dev_local] Press Ctrl+C to stop cleanly.")
 
         asyncio.run(run_services())

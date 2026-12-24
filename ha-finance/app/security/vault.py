@@ -39,8 +39,23 @@ class SecretVault:
             return self._key_path.read_bytes().strip()
 
         key = Fernet.generate_key()
-        self._atomic_write(self._key_path, key)
-        return key
+        tmp_path = self._key_path.with_suffix(f".key.tmp.{secrets.token_hex(6)}")
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(key)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, 0o600)
+            try:
+                os.link(tmp_path, self._key_path)
+            except FileExistsError:
+                os.chmod(self._key_path, 0o600)
+                return self._key_path.read_bytes().strip()
+            os.chmod(self._key_path, 0o600)
+            return key
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     @staticmethod
     def _atomic_write(path: Path, payload: bytes) -> None:
@@ -82,9 +97,12 @@ class SecretVault:
             raise VaultError(f"Vault namespace {namespace!r} does not contain a JSON object")
         return parsed
 
-    def get_mtime_ns(self, namespace: str) -> int | None:
+    def get_stat_key(self, namespace: str) -> tuple[int, int, int] | None:
         path = self._ns_path(namespace)
-        return path.stat().st_mtime_ns if path.is_file() else None
+        if not path.is_file():
+            return None
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_ino, st.st_size)
 
 
 class AgentTokenManager:
@@ -94,20 +112,20 @@ class AgentTokenManager:
 
     def __init__(self, vault: SecretVault) -> None:
         self._vault = vault
-        self._cached_mtime_ns: int | None = None
+        self._cached_stat: tuple[int, int, int] | None = None
         self._cached_record: dict[str, Any] | None = None
 
     def _load_record(self) -> dict[str, Any] | None:
-        mtime = self._vault.get_mtime_ns(self.NAMESPACE)
-        if mtime is None:
-            self._cached_mtime_ns = None
+        stat_key = self._vault.get_stat_key(self.NAMESPACE)
+        if stat_key is None:
+            self._cached_stat = None
             self._cached_record = None
             return None
-        if self._cached_record is not None and self._cached_mtime_ns == mtime:
+        if self._cached_record is not None and self._cached_stat == stat_key:
             return self._cached_record
         rec = self._vault.get_json(self.NAMESPACE)
         self._cached_record = rec
-        self._cached_mtime_ns = mtime
+        self._cached_stat = stat_key
         return rec
 
     def is_configured(self) -> bool:
@@ -126,7 +144,7 @@ class AgentTokenManager:
         }
         self._vault.set_json(self.NAMESPACE, record)
         self._cached_record = record
-        self._cached_mtime_ns = self._vault.get_mtime_ns(self.NAMESPACE)
+        self._cached_stat = self._vault.get_stat_key(self.NAMESPACE)
         return plaintext
 
     def get_token_prefix(self) -> str | None:

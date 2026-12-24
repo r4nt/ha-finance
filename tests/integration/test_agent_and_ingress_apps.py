@@ -12,13 +12,11 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 import respx
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 
 from app.api.agent_rest import create_agent_app
 from app.api.ingress_ui import create_ingress_app
 from app.config import Settings
-from app.connectors.enable_banking import EnableBankingConnector
+from app.connectors.fints import FinTSConnector, FinTSError
 from app.connectors.gmail import (
     GMAIL_ACCOUNTS_NAMESPACE,
     GMAIL_READONLY_SCOPE,
@@ -27,21 +25,20 @@ from app.connectors.gmail import (
 )
 from app.db.pool import DualRolePools
 from app.db.repositories import AgentRepository, IngestorRepository
-from app.domain.models import AccountType, CanonicalAccount, CanonicalTransaction
+from app.domain.models import (
+    AccountType,
+    AllocationInput,
+    CanonicalAccount,
+    CanonicalTransaction,
+    ClassifyBatchRequest,
+    ClassifyItemInput,
+    FlowType,
+)
 from app.evidence.kv_store import EvidenceKVStore
 from app.evidence.matcher import EvidenceService
 from app.ha.supervisor import HASupervisorClient
 from app.scheduler.runner import SyncOrchestrator
 from app.security.vault import AgentTokenManager, SecretVault
-
-
-def _test_rsa_pem() -> str:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    return key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    ).decode("utf-8")
 
 
 async def _mcp_call(
@@ -66,16 +63,15 @@ async def _mcp_call(
     return result
 
 
-@pytest.mark.asyncio
-async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
-    live_pg_settings: Settings, clean_pools: DualRolePools, tmp_path: Path
-) -> None:
+async def _seed_agent_fixture(
+    clean_pools: DualRolePools, tmp_path: Path
+) -> tuple[Any, dict[str, str], dict[str, UUID]]:
     ingestor = IngestorRepository(clean_pools)
     agent_repo = AgentRepository(clean_pools)
 
     dkb_id = await ingestor.upsert_account(
         CanonicalAccount(
-            provider="enable_banking",
+            provider="fints",
             institution_name="DKB",
             institution_country="DE",
             external_id="DE89370400440532013000",
@@ -87,7 +83,7 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
     )
     com_id = await ingestor.upsert_account(
         CanonicalAccount(
-            provider="enable_banking",
+            provider="fints",
             institution_name="comdirect",
             institution_country="DE",
             external_id="DE12200411330123456789",
@@ -96,12 +92,11 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             currency="EUR",
         )
     )
-
     dkb_txs = await ingestor.insert_transactions(
         dkb_id,
         [
             CanonicalTransaction(
-                provider="enable_banking",
+                provider="fints",
                 account_external_id="DE89370400440532013000",
                 booked_at=datetime(2026, 12, 20, tzinfo=UTC),
                 value_date=date(2026, 12, 20),
@@ -115,7 +110,7 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
                 raw_payload={"id": "tx1"},
             ),
             CanonicalTransaction(
-                provider="enable_banking",
+                provider="fints",
                 account_external_id="DE89370400440532013000",
                 booked_at=datetime(2026, 12, 21, tzinfo=UTC),
                 value_date=date(2026, 12, 21),
@@ -134,7 +129,7 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
         com_id,
         [
             CanonicalTransaction(
-                provider="enable_banking",
+                provider="fints",
                 account_external_id="DE12200411330123456789",
                 booked_at=datetime(2026, 12, 21, tzinfo=UTC),
                 value_date=date(2026, 12, 21),
@@ -149,12 +144,16 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             )
         ],
     )
-    tx_amzn = UUID(str(dkb_txs[0]["id"]))
-    tx_out = UUID(str(dkb_txs[1]["id"]))
-    tx_in = UUID(str(com_txs[0]["id"]))
+    ids = {
+        "dkb_id": dkb_id,
+        "com_id": com_id,
+        "tx_amzn": UUID(str(dkb_txs[0]["id"])),
+        "tx_out": UUID(str(dkb_txs[1]["id"])),
+        "tx_in": UUID(str(com_txs[0]["id"])),
+    }
 
     await ingestor.link_evidence(
-        transaction_id=tx_amzn,
+        transaction_id=ids["tx_amzn"],
         evidence_key="gmail:personal:msg-1",
         source_account="personal",
     )
@@ -195,6 +194,16 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
         evidence_service=ev_svc,
         token_manager=token_mgr,
     )
+    return agent_app, {"Authorization": f"Bearer {valid_token}"}, ids
+
+
+@pytest.mark.asyncio
+async def test_agent_api_rest_full_surface_and_security_isolation(
+    clean_pools: DualRolePools, tmp_path: Path
+) -> None:
+    """Tests :8080 REST auth isolation, evidence search, categories, splits, and transfer links."""
+    agent_app, headers, ids = await _seed_agent_fixture(clean_pools, tmp_path)
+    tx_amzn, tx_out, tx_in, dkb_id = ids["tx_amzn"], ids["tx_out"], ids["tx_in"], ids["dkb_id"]
 
     async with (
         agent_app.router.lifespan_context(agent_app),
@@ -210,19 +219,17 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             )
         ).status_code == 401
 
-        headers = {"Authorization": f"Bearer {valid_token}"}
-
         # Admin routes do not exist on :8080
         assert (await client.post("/admin/agent-token/rotate", headers=headers)).status_code == 404
         assert (await client.get("/reauth", headers=headers)).status_code == 404
 
-        # SIMP-2 / SEC-8: list_accounts must NOT leak IBAN or metadata
+        # list_accounts never leaks IBAN or metadata
         accts = (await client.get("/api/v1/accounts", headers=headers)).json()
         assert len(accts) == 2
         for a in accts:
             assert "metadata" not in a and "external_id" not in a
 
-        # get_transaction 200 & 404
+        # get_transaction & evidence 200/404
         assert (
             await client.get(f"/api/v1/transactions/{tx_amzn}", headers=headers)
         ).status_code == 200
@@ -233,10 +240,10 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             await client.get(f"/api/v1/transactions/{uuid4()}/evidence", headers=headers)
         ).status_code == 404
 
-        # Read KV evidence + on-demand Gmail search (200, then 502 upstream error, then 429 limit)
         ev_resp = await client.get(f"/api/v1/transactions/{tx_amzn}/evidence", headers=headers)
         assert ev_resp.status_code == 200 and "USB-C Hub" in ev_resp.json()[0]["text_body"]
 
+        # On-demand Gmail search: 200, then sanitized 502, then 429 rate limit
         msg_b64 = base64.urlsafe_b64encode(b"Amazon Hub 35,00 EUR").decode()
         with respx.mock(assert_all_called=False) as mock_api:
             mock_api.get("https://gmail.googleapis.com/gmail/v1/users/me/messages").mock(
@@ -264,16 +271,12 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
                 json={"keywords": ["Hub"], "days_before": 5, "days_after": 2},
             )
             assert s1.status_code == 200 and len(s1.json()) == 1
-
-            # Upstream failure returns clean sanitized 502
             s2 = await client.post(
                 f"/api/v1/transactions/{tx_amzn}/evidence/search",
                 headers=headers,
                 json={"keywords": ["Hub"]},
             )
             assert s2.status_code == 502
-
-            # 3rd search on same tx hits per-tx rate limit (429)
             s3 = await client.post(
                 f"/api/v1/transactions/{tx_amzn}/evidence/search",
                 headers=headers,
@@ -281,7 +284,7 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             )
             assert s3.status_code == 429
 
-        # Categories CRUD: create root + child, move, archive, 404/422 errors
+        # Categories CRUD + cycle & 404/422 precedence
         root_id = (
             await client.post(
                 "/api/v1/categories",
@@ -323,6 +326,14 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
         assert (
             await client.post(f"/api/v1/categories/{uuid4()}/archive", headers=headers)
         ).status_code == 404
+        missing_cat = uuid4()
+        assert (
+            await client.post(
+                f"/api/v1/categories/{missing_cat}/move",
+                headers=headers,
+                json={"new_parent_id": str(missing_cat)},
+            )
+        ).status_code == 404
         assert (
             await client.post(
                 f"/api/v1/categories/{root_id}/move",
@@ -331,7 +342,6 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             )
         ).status_code == 422
 
-        # Untracked account creation
         assert (
             await client.post(
                 "/api/v1/accounts/untracked",
@@ -340,7 +350,7 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             )
         ).status_code == 200
 
-        # Reject mismatched split sum (422) & unknown tx (404)
+        # Reject bad split (422) & unknown tx (404)
         assert (
             await client.post(
                 "/api/v1/classify",
@@ -378,7 +388,7 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             )
         ).status_code == 404
 
-        # Dry-run + real commit
+        # Dry-run leaves DB untouched; commit persists allocations & actor='agent_api'
         dry_resp = await client.post(
             "/api/v1/classify",
             headers=headers,
@@ -419,7 +429,6 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
         audit = (await client.get("/api/v1/audit", headers=headers)).json()
         assert audit[0]["actor"] == "agent_api"
 
-        # Exercise all list_transactions filters (date/account/flow/category/tag/search)
         filtered = (
             await client.get(
                 f"/api/v1/transactions?classified=classified"
@@ -440,7 +449,7 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
         ).json()
         assert direct_only == []
 
-        # Transfer candidates + link_transfer (200 & 422 same-account)
+        # Transfer candidates + link_transfer
         cands = await client.get(
             f"/api/v1/transactions/{tx_out}/transfer-candidates", headers=headers
         )
@@ -448,7 +457,6 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
         assert (
             await client.get(f"/api/v1/transactions/{uuid4()}/transfer-candidates", headers=headers)
         ).status_code == 404
-
         assert (
             await client.post(
                 "/api/v1/transfers/link",
@@ -463,8 +471,23 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
         )
         assert link_resp.status_code == 200 and "transfer_group_id" in link_resp.json()
 
-        # REL-11: POST /mcp (WITHOUT trailing slash) AND /mcp/ both return 200 (zero 307!)
-        mcp_headers = {**headers, "Accept": "application/json, text/event-stream"}
+
+@pytest.mark.asyncio
+async def test_agent_api_mcp_tools_bounds_and_dry_run_rollback(
+    clean_pools: DualRolePools, tmp_path: Path
+) -> None:
+    """Regression test (SIMP-1, SIMP-10): native MCP typing, bounds, and real dry_run rollback."""
+    agent_app, headers, ids = await _seed_agent_fixture(clean_pools, tmp_path)
+    tx_amzn, tx_out, tx_in = ids["tx_amzn"], ids["tx_out"], ids["tx_in"]
+    mcp_headers = {**headers, "Accept": "application/json, text/event-stream"}
+
+    async with (
+        agent_app.router.lifespan_context(agent_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=agent_app), base_url="http://agent.local"
+        ) as client,
+    ):
+        # POST /mcp and /mcp/ both return 200 (zero 307 redirects)
         for mcp_path in ("/mcp", "/mcp/"):
             init_resp = await client.post(
                 mcp_path,
@@ -482,12 +505,31 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             )
             assert init_resp.status_code == 200
 
-        # Exercise MCP tool calls end-to-end
+        # Seed one real category so move/archive dry_run can target it
+        root_id = (
+            await client.post(
+                "/api/v1/categories",
+                headers=headers,
+                json={"slug": "base_cat", "name": "Base Cat"},
+            )
+        ).json()["id"]
+        child_id = (
+            await client.post(
+                "/api/v1/categories",
+                headers=headers,
+                json={"slug": "sub_cat", "name": "Sub Cat", "parent_id": root_id},
+            )
+        ).json()["id"]
+
         assert not (await _mcp_call(client, mcp_headers, "list_accounts", {}))["isError"]
         assert not (
             await _mcp_call(client, mcp_headers, "list_transactions", {"classified": "all"})
         )["isError"]
         assert (await _mcp_call(client, mcp_headers, "list_transactions", {"classified": "false"}))[
+            "isError"
+        ] is True
+        # SIMP-1: native MCP Field(ge=1, le=200) bound enforced on get_classification_history
+        assert (await _mcp_call(client, mcp_headers, "get_classification_history", {"limit": 500}))[
             "isError"
         ] is True
         assert not (
@@ -501,18 +543,38 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
             await _mcp_call(
                 client,
                 mcp_headers,
-                "upsert_category",
-                {"slug": "mcp_cat", "name": "MCP Cat", "dry_run": True},
+                "find_transfer_candidates",
+                {"tx_id": str(tx_out), "amount_tolerance": "0.05"},
             )
         )["isError"]
+
+        # SIMP-10: verify EVERY mutating MCP tool with dry_run=True actually rolls back in Postgres!
+        assert not (
+            await _mcp_call(
+                client,
+                mcp_headers,
+                "upsert_category",
+                {"slug": "mcp_dry_cat", "name": "MCP Dry", "dry_run": True},
+            )
+        )["isError"]
+        cats_after = (await client.get("/api/v1/categories", headers=headers)).json()
+        assert all(c["slug"] != "mcp_dry_cat" for c in cats_after)
+
         assert not (
             await _mcp_call(
                 client,
                 mcp_headers,
                 "move_category",
-                {"category_id": child_id, "new_parent_id": root_id, "dry_run": True},
+                {"category_id": child_id, "new_parent_id": None, "dry_run": True},
             )
         )["isError"]
+        child_row = next(
+            c
+            for c in (await client.get("/api/v1/categories", headers=headers)).json()
+            if c["id"] == child_id
+        )
+        assert child_row["parent_id"] == root_id
+
         assert not (
             await _mcp_call(
                 client,
@@ -521,22 +583,22 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
                 {"category_id": child_id, "dry_run": True},
             )
         )["isError"]
+        active_ids = {
+            c["id"] for c in (await client.get("/api/v1/categories", headers=headers)).json()
+        }
+        assert child_id in active_ids
+
         assert not (
             await _mcp_call(
                 client,
                 mcp_headers,
                 "upsert_untracked_account",
-                {"slug": "tr_mcp", "name": "TR MCP", "dry_run": True},
+                {"slug": "tr_mcp_dry", "name": "TR Dry", "dry_run": True},
             )
         )["isError"]
-        assert not (
-            await _mcp_call(
-                client,
-                mcp_headers,
-                "find_transfer_candidates",
-                {"tx_id": str(tx_out)},
-            )
-        )["isError"]
+        accts_after = (await client.get("/api/v1/accounts", headers=headers)).json()
+        assert all(a["alias"] != "TR Dry" for a in accts_after)
+
         assert not (
             await _mcp_call(
                 client,
@@ -554,6 +616,8 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
                 },
             )
         )["isError"]
+        assert (await client.get("/api/v1/audit", headers=headers)).json() == []
+
         assert not (
             await _mcp_call(
                 client,
@@ -562,27 +626,28 @@ async def test_agent_api_rest_mcp_full_surface_and_security_isolation(
                 {"tx_id_a": str(tx_out), "tx_id_b": str(tx_in), "dry_run": True},
             )
         )["isError"]
+        assert (await client.get("/api/v1/audit", headers=headers)).json() == []
         assert not (
             await _mcp_call(
-                client,
-                mcp_headers,
-                "get_classification_history",
-                {"tx_id": str(tx_amzn)},
+                client, mcp_headers, "get_classification_history", {"tx_id": str(tx_amzn)}
             )
         )["isError"]
 
 
 @pytest.mark.asyncio
-async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
-    live_pg_settings: Settings, clean_pools: DualRolePools, tmp_path: Path
+async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
+    live_pg_settings: Settings,
+    clean_pools: DualRolePools,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Tests all Ingress GET/POST routes, Enable Banking & Gmail flows, rollback, and hardening."""
+    """Tests all Ingress GET/POST routes including FinTS UI flows, OAuth, rollback, and CSRF."""
     ingestor = IngestorRepository(clean_pools)
     agent = AgentRepository(clean_pools)
     vault = SecretVault(tmp_path / "vault")
     token_mgr = AgentTokenManager(vault)
     kv = EvidenceKVStore(tmp_path / "evidence_kv.sqlite")
-    eb = EnableBankingConnector(vault)
+    fints = FinTSConnector(vault)
     gmail = GmailReadOnlyConnector(vault)
     ev_svc = EvidenceService(gmail, kv)
 
@@ -590,7 +655,7 @@ async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
     orch = SyncOrchestrator(
         settings=prod_settings,
         ingestor_repo=ingestor,
-        connectors=[eb],
+        connectors=[fints],
         gmail_connector=gmail,
         evidence_service=ev_svc,
         ha_client=HASupervisorClient(prod_settings),
@@ -598,7 +663,7 @@ async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
     prod_app = create_ingress_app(
         settings=prod_settings,
         ingestor_repo=ingestor,
-        enable_banking=eb,
+        fints=fints,
         gmail=gmail,
         kv_store=kv,
         orchestrator=orch,
@@ -610,10 +675,9 @@ async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
         assert (await client.get("/health")).status_code == 200
         assert (await client.get("/")).status_code == 403
 
-    # Seed one classified tx so /inspector, /agent, and /admin/rollback/{batch_id} render real rows
     dkb_id = await ingestor.upsert_account(
         CanonicalAccount(
-            provider="enable_banking",
+            provider="fints",
             institution_name="DKB",
             external_id="DE89370400440532013000",
             alias="DKB Giro",
@@ -625,7 +689,7 @@ async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
         dkb_id,
         [
             CanonicalTransaction(
-                provider="enable_banking",
+                provider="fints",
                 account_external_id="DE89370400440532013000",
                 booked_at=datetime(2026, 12, 20, tzinfo=UTC),
                 amount=Decimal("-20.00"),
@@ -637,8 +701,6 @@ async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
             )
         ],
     )
-    from app.domain.models import AllocationInput, ClassifyBatchRequest, ClassifyItemInput, FlowType
-
     batch = await agent.classify_transactions(
         ClassifyBatchRequest(
             batch_reason="seed batch",
@@ -658,7 +720,7 @@ async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
     dev_app = create_ingress_app(
         settings=dev_settings,
         ingestor_repo=ingestor,
-        enable_banking=eb,
+        fints=fints,
         gmail=gmail,
         kv_store=kv,
         orchestrator=orch,
@@ -671,67 +733,108 @@ async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
             r = await client.get(path, headers={"X-Ingress-Path": "/api/hassio_ingress/xyz"})
             assert r.status_code == 200
             assert r.headers["cache-control"] == "no-store, private"
+            assert r.headers["referrer-policy"] == "same-origin"
             assert "frame-ancestors 'self'" in r.headers["content-security-policy"]
 
-        # SEC-2: GET /reauth ignores auth_url query param
+        # SIMP-5: unconfigured connectors render with neutral pill-muted (not bright red pill-err)
+        dash_html = (await client.get("/")).text
+        assert "pill-muted" in dash_html
+
+        # GET /reauth ignores auth_url query param; bad X-Ingress-Path stripped
         reauth = await client.get("/reauth?auth_url=javascript:alert(1)")
         assert "javascript:alert(1)" not in reauth.text
-
-        # SEC-3 & SEC-4: bad X-Ingress-Path & cross-site POST rejected
         spoof = await client.get("/", headers={"X-Ingress-Path": "//evil.example"})
         assert "//evil.example" not in spoof.text
-        assert (
-            await client.post("/admin/agent-token/rotate", headers={"Sec-Fetch-Site": "cross-site"})
-        ).status_code == 403
 
-        # Enable Banking & Gmail config + start + complete flows through Ingress UI
-        assert (
-            await client.post(
-                "/reauth/enable-banking/config",
-                data={
-                    "application_id": "a",
-                    "private_key_pem": "bad",
-                    "redirect_url": "https://localhost/cb",
+        # SEC-5: cross-site, same-site, and mismatched Origin POSTs rejected
+        for bad_hdrs in (
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Sec-Fetch-Site": "same-site"},
+            {"Origin": "http://127.0.0.1:3000"},
+        ):
+            assert (
+                await client.post("/admin/agent-token/rotate", headers=bad_hdrs)
+            ).status_code == 403
+
+        # PROD-15 / SEC-3 / SIMP-10: FinTS Ingress UI routes (/reauth/fints/config, connect, tan)
+        bad_fints = await client.post(
+            "/reauth/fints/config",
+            data={
+                "preset": "custom",
+                "conn_id": "dkb",
+                "user_id": "u",
+                "pin": "p",
+                "product_id": "PID",
+            },
+        )
+        assert bad_fints.status_code == 303 and "err=" in bad_fints.headers["location"]
+
+        ok_fints = await client.post(
+            "/reauth/fints/config",
+            data={
+                "preset": "dkb",
+                "conn_id": "dkb",
+                "user_id": "myuser",
+                "pin": "SECRET_PIN_XYZ",
+                "product_id": "TEST-PID",
+            },
+        )
+        assert ok_fints.status_code == 303 and "Saved+FinTS" in ok_fints.headers["location"]
+
+        # Simulate FinTS connect returning photoTAN QR challenge
+        async def _fake_connect(cid: str) -> dict[str, Any]:
+            vault.set_json(
+                "fints_pending_tan",
+                {
+                    cid: {
+                        "conn_id": cid,
+                        "challenge": "Scan photoTAN QR",
+                        "decoupled": False,
+                        "matrix_mime": "image/png",
+                        "matrix_b64": base64.b64encode(b"\x89PNG").decode("ascii"),
+                        "created_at": datetime.now(UTC).isoformat(),
+                    }
                 },
             )
-        ).status_code == 303
-        assert (
-            await client.post(
-                "/reauth/enable-banking/config",
-                data={
-                    "application_id": "app-1",
-                    "private_key_pem": _test_rsa_pem(),
-                    "redirect_url": "https://localhost/cb",
-                },
-            )
-        ).status_code == 303
+            return {"status": "tan_required", "conn_id": cid}
 
+        monkeypatch.setattr(fints, "connect_and_discover", _fake_connect)
+        conn_resp = await client.post("/reauth/fints/connect", data={"conn_id": "dkb"})
+        assert conn_resp.status_code == 303 and "2FA" in conn_resp.headers["location"]
+        reauth_tan = await client.get("/reauth")
+        assert "Scan photoTAN QR" in reauth_tan.text
+        assert "data:image/png;base64," in reauth_tan.text
+
+        # Simulate unexpected raw exception containing PIN -> MUST NOT appear in Location header!
+        async def _boom_tan(cid: str, code: str = "") -> dict[str, Any]:
+            raise RuntimeError("boom SECRET_PIN_XYZ leaked")
+
+        monkeypatch.setattr(fints, "submit_tan", _boom_tan)
+        tan_err = await client.post(
+            "/reauth/fints/tan", data={"conn_id": "dkb", "tan_code": "123456"}
+        )
+        assert tan_err.status_code == 303
+        assert "SECRET_PIN_XYZ" not in tan_err.headers["location"]
+        assert "RuntimeError" in tan_err.headers["location"]
+
+        # Simulate controlled FinTSError & successful TAN submission
+        async def _ok_tan(cid: str, code: str = "") -> dict[str, Any]:
+            if code == "bad":
+                raise FinTSError("Bank rejected TAN")
+            return {"status": "connected", "institution_name": "DKB", "account_count": 2}
+
+        monkeypatch.setattr(fints, "submit_tan", _ok_tan)
+        tan_bad = await client.post("/reauth/fints/tan", data={"conn_id": "dkb", "tan_code": "bad"})
+        assert tan_bad.status_code == 303 and "Bank+rejected+TAN" in tan_bad.headers["location"]
+        tan_ok = await client.post(
+            "/reauth/fints/tan", data={"conn_id": "dkb", "tan_code": "654321"}
+        )
+        assert tan_ok.status_code == 303 and "Connected+FinTS+DKB" in tan_ok.headers["location"]
+        fints_rm = await client.post("/reauth/fints/disconnect", data={"conn_id": "dkb"})
+        assert fints_rm.status_code == 303 and "Removed+FinTS" in fints_rm.headers["location"]
+
+        # Gmail UI flow
         with respx.mock(assert_all_called=False) as mock_api:
-            mock_api.post("https://api.enablebanking.com/auth").mock(
-                return_value=httpx.Response(200, json={"url": "https://bank.test/sca"})
-            )
-            mock_api.post("https://api.enablebanking.com/sessions").mock(
-                return_value=httpx.Response(
-                    200,
-                    json={
-                        "session_id": "s1",
-                        "aspsp": {"name": "DKB", "country": "DE"},
-                        "accounts": [],
-                    },
-                )
-            )
-            eb_start = await client.post(
-                "/reauth/enable-banking/start",
-                data={"aspsp_name": "DKB", "aspsp_country": "DE", "valid_days": "180"},
-            )
-            assert eb_start.status_code == 200 and "https://bank.test/sca" in eb_start.text
-            eb_comp = await client.post(
-                "/reauth/enable-banking/complete",
-                data={"callback_input": "raw-code"},
-            )
-            assert eb_comp.status_code == 303 and "Connected+DKB" in eb_comp.headers["location"]
-
-            # Gmail UI flow
             assert (
                 await client.post(
                     "/reauth/gmail/config",
@@ -761,6 +864,8 @@ async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
                 data={"callback_input": "raw-g-code", "fallback_alias": "personal"},
             )
             assert g_comp.status_code == 303 and "Connected+Gmail" in g_comp.headers["location"]
+            g_rm = await client.post("/reauth/gmail/disconnect", data={"account_alias": "personal"})
+            assert g_rm.status_code == 303 and "Disconnected+Gmail" in g_rm.headers["location"]
 
         # Rollback route (first succeeds, second redirects with superseded error)
         rb1 = await client.post(f"/admin/rollback/{batch_id}")
@@ -771,5 +876,6 @@ async def test_ingress_ui_all_routes_oauth_flows_and_hardening(
         # Manual background sync & token rotation
         sync_resp = await client.post("/sync/now", data={"lookback_days": "7"})
         assert sync_resp.status_code == 303
+        await orch.shutdown()
         rot = await client.post("/admin/agent-token/rotate")
         assert rot.status_code == 200 and "haf_" in rot.text

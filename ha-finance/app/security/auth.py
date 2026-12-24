@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, Request, status
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -68,11 +69,72 @@ def ensure_ingress_origin(request: Request, settings: Settings) -> None:
         )
 
 
+def _normalize_hostport(raw: str, *, default_port: int | None = None) -> str | None:
+    text = raw.strip().lower()
+    if not text:
+        return None
+    parsed = urlparse(f"http://{text}")
+    if not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    if port is None or port == default_port or port in {80, 443}:
+        return host
+    return f"{host}:{port}"
+
+
+def _origin_hostport(origin: str) -> str | None:
+    parsed = urlparse(origin.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    default_port = 443 if parsed.scheme == "https" else 80
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    if port is None or port == default_port:
+        return host
+    return f"{host}:{port}"
+
+
 def ensure_same_origin_post(request: Request) -> None:
-    """Reject cross-site browser POSTs via Sec-Fetch-Site (protects dev_mode & defense-in-depth)."""
+    """Reject cross-origin / same-site browser POSTs while preserving LAN HTTP HA Ingress.
+
+    - If Sec-Fetch-Site is present: allow ONLY exact 'same-origin' (unforgeable Fetch Metadata;
+      handles privacy extensions or no-referrer policies that send Origin: null).
+    - If Sec-Fetch-Site is absent (e.g. non-HTTPS LAN HA OS) and Origin is present: reject 'null'
+      and verify Origin host[:port] matches Host or X-Forwarded-Host.
+    """
     fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
-    if fetch_site == "cross-site":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Cross-site POST requests are forbidden",
-        )
+    if fetch_site:
+        if fetch_site != "same-origin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin POST requests are forbidden",
+            )
+        return
+
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Opaque Origin POST requests are forbidden",
+            )
+        origin_hp = _origin_hostport(origin)
+        allowed_hosts: set[str] = set()
+        for hdr in (request.headers.get("Host"), request.headers.get("X-Forwarded-Host")):
+            if hdr:
+                first = hdr.split(",", 1)[0].strip()
+                norm = _normalize_hostport(first)
+                if norm:
+                    allowed_hosts.add(norm)
+        if not origin_hp or origin_hp not in allowed_hosts:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Origin mismatch on POST request",
+            )

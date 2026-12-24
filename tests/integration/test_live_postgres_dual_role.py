@@ -54,7 +54,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
 
     dkb_id = await ingestor.upsert_account(
         CanonicalAccount(
-            provider="enable_banking",
+            provider="fints",
             institution_name="DKB",
             institution_country="DE",
             external_id="DE89370400440532013000",
@@ -65,7 +65,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
     )
     comdirect_id = await ingestor.upsert_account(
         CanonicalAccount(
-            provider="enable_banking",
+            provider="fints",
             institution_name="comdirect",
             institution_country="DE",
             external_id="DE12200411330123456789",
@@ -93,7 +93,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
             account_external_id="DE89370400440532013000",
             balance=Decimal("5000.00"),
             currency="EUR",
-            source="enable_banking",
+            source="fints",
         ),
     )
     await ingestor.insert_balance_snapshot(
@@ -111,7 +111,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
         dkb_id,
         [
             CanonicalTransaction(
-                provider="enable_banking",
+                provider="fints",
                 account_external_id="DE89370400440532013000",
                 booked_at=datetime(2026, 12, 20, tzinfo=UTC),
                 value_date=date(2026, 12, 20),
@@ -125,7 +125,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
                 raw_payload={"id": "tx1"},
             ),
             CanonicalTransaction(
-                provider="enable_banking",
+                provider="fints",
                 account_external_id="DE89370400440532013000",
                 booked_at=datetime(2026, 12, 21, tzinfo=UTC),
                 amount=Decimal("-1000.00"),
@@ -136,7 +136,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
                 raw_payload={"id": "tx2"},
             ),
             CanonicalTransaction(
-                provider="enable_banking",
+                provider="fints",
                 account_external_id="DE89370400440532013000",
                 booked_at=datetime(2026, 12, 21, tzinfo=UTC),
                 amount=Decimal("-5.00"),
@@ -147,7 +147,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
                 raw_payload={"id": "fee"},
             ),
             CanonicalTransaction(
-                provider="enable_banking",
+                provider="fints",
                 account_external_id="DE89370400440532013000",
                 booked_at=datetime(2026, 12, 22, tzinfo=UTC),
                 amount=Decimal("-100000.00"),
@@ -164,7 +164,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
         comdirect_id,
         [
             CanonicalTransaction(
-                provider="enable_banking",
+                provider="fints",
                 account_external_id="DE12200411330123456789",
                 booked_at=datetime(2026, 12, 21, tzinfo=UTC),
                 amount=Decimal("1000.00"),
@@ -226,7 +226,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
                 INSERT INTO finance.accounts (
                     provider, institution_name, external_id, alias,
                     account_type, currency, is_tracked
-                ) VALUES ('enable_banking', 'DKB', 'DE00', 'Fake', 'untracked_own', 'EUR', false)
+                ) VALUES ('fints', 'DKB', 'DE00', 'Fake', 'untracked_own', 'EUR', false)
                 """
             )
         await conn.rollback()
@@ -435,9 +435,7 @@ async def test_ha_supervisor_client_dismisses_reauth_and_gates_last_sync() -> No
 
         await ha.sync_health_to_ha(
             unclassified_count=5,
-            auth_statuses=[
-                AuthStatus(provider="enable_banking", account_label="DKB", state=AuthState.OK)
-            ],
+            auth_statuses=[AuthStatus(provider="fints", account_label="DKB", state=AuthState.OK)],
             sync_succeeded=False,
         )
         assert unclass.called and auth_s.called

@@ -40,7 +40,9 @@ BEGIN
 END
 $$;
 
--- Optional extra hardening on Home Assistant OS (run as superuser while
--- confirming your HA recorder DB user owns or has CONNECT on 'homeassistant'):
+-- Optional extra hardening on Home Assistant OS (run as superuser):
+-- 1. After first boot creates the 'finance' database, you may revoke CREATEDB:
+--   ALTER ROLE ha_finance_ingestor NOCREATEDB;
+-- 2. Confirm your HA recorder DB user owns or has CONNECT on 'homeassistant':
 --   GRANT CONNECT ON DATABASE homeassistant TO homeassistant;
 --   REVOKE ALL ON DATABASE homeassistant FROM PUBLIC;

@@ -31,6 +31,8 @@
             <span class="pill pill-ok">OK</span>
           {% elif st.state.value == 'expiring_soon' %}
             <span class="pill pill-warn">Expiring soon</span>
+          {% elif st.state.value == 'not_configured' %}
+            <span class="pill pill-muted">Not configured</span>
           {% else %}
             <span class="pill pill-err">{{ st.state.value }}</span>
           {% endif %}

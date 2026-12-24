@@ -1,16 +1,17 @@
-"""Slim, dual-role PostgreSQL repositories with advisory locking and transactional dry_run."""
+"""Dual-role PostgreSQL repositories with advisory locking and transactional dry_run."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg import AsyncConnection
 from psycopg import errors as pg_errors
+from psycopg.abc import Params, QueryNoTemplate
 from psycopg.rows import DictRow
 from psycopg.types.json import Jsonb
 
@@ -24,6 +25,7 @@ from app.domain.models import (
     CategoryMoveRequest,
     CategoryUpsertRequest,
     ClassifyBatchRequest,
+    ClassifyItemInput,
     FlowType,
     LinkTransferRequest,
     ListTransactionsQuery,
@@ -33,8 +35,6 @@ from app.domain.models import (
     validate_allocation_sum,
     validate_transfer_pair,
 )
-
-_VALID_CLASSIFIED = frozenset({"unclassified", "classified", "all"})
 
 
 def _serialize_value(val: Any) -> Any:
@@ -53,10 +53,41 @@ def _serialize_row(row: dict[str, Any]) -> dict[str, Any]:
     return {k: _serialize_value(v) for k, v in row.items()}
 
 
+async def _fetchone(
+    conn: AsyncConnection[DictRow], query: QueryNoTemplate, params: Params | None = None
+) -> DictRow | None:
+    return await (await conn.execute(query, params)).fetchone()
+
+
+async def _fetchall(
+    conn: AsyncConnection[DictRow], query: QueryNoTemplate, params: Params | None = None
+) -> list[DictRow]:
+    return await (await conn.execute(query, params)).fetchall()
+
+
 async def _lock_transactions(conn: AsyncConnection[DictRow], tx_ids: list[UUID]) -> None:
-    """Acquire sorted transaction-scoped advisory locks to serialize allocation updates."""
     for tid in sorted(set(tx_ids), key=str):
         await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(tid),))
+
+
+async def _insert_evidence_link(
+    conn: AsyncConnection[DictRow],
+    *,
+    transaction_id: UUID,
+    evidence_key: str,
+    source_account: str,
+    match_method: str,
+) -> None:
+    await conn.execute(
+        """
+        INSERT INTO finance.evidence_links (
+            transaction_id, evidence_key, source_account, match_method
+        )
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (transaction_id, evidence_key) DO NOTHING
+        """,
+        (transaction_id, evidence_key, source_account, match_method),
+    )
 
 
 async def _replace_allocations_with_audit(
@@ -68,19 +99,16 @@ async def _replace_allocations_with_audit(
     actor: str,
     batch_reason: str,
 ) -> dict[str, Any]:
-    """Snapshot existing allocations, replace them atomically, and append an audit record."""
-    prev_rows = await (
-        await conn.execute(
-            """
-            SELECT id, amount, flow_type, category_id, transfer_group_id,
-                   counterparty_account_id, tags, note, evidence_keys, metadata
-            FROM finance.transaction_allocations
-            WHERE transaction_id = %s
-            ORDER BY id ASC
-            """,
-            (tx_id,),
-        )
-    ).fetchall()
+    prev_rows = await _fetchall(
+        conn,
+        """
+        SELECT id, amount, flow_type, category_id, transfer_group_id,
+               counterparty_account_id, tags, note, evidence_keys, metadata
+        FROM finance.transaction_allocations
+        WHERE transaction_id = %s ORDER BY id ASC
+        """,
+        (tx_id,),
+    )
     prev_serialized = [_serialize_row(dict(r)) for r in prev_rows]
 
     await conn.execute(
@@ -90,11 +118,9 @@ async def _replace_allocations_with_audit(
         await conn.execute(
             """
             INSERT INTO finance.transaction_allocations (
-                transaction_id, amount, flow_type, category_id,
-                transfer_group_id, counterparty_account_id,
-                tags, note, evidence_keys, metadata, classified_by
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                transaction_id, amount, flow_type, category_id, transfer_group_id,
+                counterparty_account_id, tags, note, evidence_keys, metadata, classified_by
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 tx_id,
@@ -114,10 +140,8 @@ async def _replace_allocations_with_audit(
     await conn.execute(
         """
         INSERT INTO finance.classification_audit (
-            batch_id, transaction_id, previous_allocations,
-            new_allocations, actor, batch_reason
-        )
-        VALUES (%s, %s, %s, %s, %s, %s)
+            batch_id, transaction_id, previous_allocations, new_allocations, actor, batch_reason
+        ) VALUES (%s, %s, %s, %s, %s, %s)
         """,
         (batch_id, tx_id, Jsonb(prev_serialized), Jsonb(allocations), actor, batch_reason),
     )
@@ -136,40 +160,59 @@ class IngestorRepository:
 
     async def upsert_account(self, account: CanonicalAccount) -> UUID:
         async with self._pools.ingestor_conn() as conn, conn.transaction():
-            row = await (
-                await conn.execute(
-                    """
-                    INSERT INTO finance.accounts (
-                        provider, institution_name, institution_country, external_id,
-                        alias, account_type, currency, is_tracked, metadata
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, true, %s)
-                    ON CONFLICT (provider, institution_name, external_id) DO UPDATE SET
-                        institution_country = COALESCE(
-                            EXCLUDED.institution_country, finance.accounts.institution_country
-                        ),
-                        alias = EXCLUDED.alias,
-                        account_type = EXCLUDED.account_type,
-                        currency = EXCLUDED.currency,
-                        is_tracked = true,
-                        metadata = finance.accounts.metadata || EXCLUDED.metadata,
-                        updated_at = now()
-                    RETURNING id
-                    """,
-                    (
-                        account.provider,
-                        account.institution_name,
-                        account.institution_country,
-                        account.external_id,
-                        account.alias,
-                        account.account_type.value,
-                        account.currency,
-                        Jsonb(account.metadata),
+            row = await _fetchone(
+                conn,
+                """
+                INSERT INTO finance.accounts (
+                    provider, institution_name, institution_country, external_id,
+                    alias, account_type, currency, is_tracked, metadata
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, true, %s)
+                ON CONFLICT (provider, institution_name, external_id) DO UPDATE SET
+                    institution_country = COALESCE(
+                        EXCLUDED.institution_country, finance.accounts.institution_country
                     ),
-                )
-            ).fetchone()
+                    alias = EXCLUDED.alias, account_type = EXCLUDED.account_type,
+                    currency = EXCLUDED.currency, is_tracked = true,
+                    metadata = finance.accounts.metadata || EXCLUDED.metadata, updated_at = now()
+                RETURNING id
+                """,
+                (
+                    account.provider,
+                    account.institution_name,
+                    account.institution_country,
+                    account.external_id,
+                    account.alias,
+                    account.account_type.value,
+                    account.currency,
+                    Jsonb(account.metadata),
+                ),
+            )
             assert row is not None
             return UUID(str(row["id"]))
+
+    async def mark_account_synced(self, account_id: UUID) -> None:
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            await conn.execute(
+                """
+                UPDATE finance.accounts
+                SET metadata = metadata || jsonb_build_object('last_synced_at', %s::text),
+                    updated_at = now()
+                WHERE id = %s
+                """,
+                (datetime.now(UTC).isoformat(), account_id),
+            )
+
+    async def get_account_last_synced_at(self, account_id: UUID) -> datetime | None:
+        async with self._pools.ingestor_conn() as conn:
+            row = await _fetchone(
+                conn,
+                "SELECT metadata->>'last_synced_at' AS ts FROM finance.accounts WHERE id = %s",
+                (account_id,),
+            )
+            if not row or not row.get("ts"):
+                return None
+            dt = datetime.fromisoformat(str(row["ts"]))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
     async def insert_transactions(
         self, account_id: UUID, transactions: list[CanonicalTransaction]
@@ -181,52 +224,49 @@ class IngestorRepository:
                 raw_bytes = json.dumps(
                     tx.raw_payload, sort_keys=True, separators=(",", ":"), default=str
                 ).encode("utf-8")
-                sha = hashlib.sha256(raw_bytes).hexdigest()
-
-                raw_row = await (
-                    await conn.execute(
-                        """
-                        INSERT INTO finance.raw_payloads (
-                            provider, entity_type, external_id, payload_sha256, payload
-                        )
-                        VALUES (%s, 'transaction', %s, %s, %s)
-                        ON CONFLICT (provider, entity_type, external_id, payload_sha256)
-                        DO UPDATE SET provider = EXCLUDED.provider
-                        RETURNING id
-                        """,
-                        (tx.provider, tx.raw_external_id, sha, Jsonb(tx.raw_payload)),
-                    )
-                ).fetchone()
-                raw_id = raw_row["id"] if raw_row else None
-
-                row = await (
-                    await conn.execute(
-                        """
-                        INSERT INTO finance.transactions (
-                            account_id, booked_at, value_date, amount, currency, status,
-                            counterparty_name, counterparty_iban, description, merchant_raw,
-                            dedup_key, raw_payload_id
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (account_id, dedup_key) DO NOTHING
-                        RETURNING id, booked_at, amount, currency, merchant_raw, description
-                        """,
-                        (
-                            account_id,
-                            tx.booked_at,
-                            tx.value_date,
-                            tx.amount,
-                            tx.currency,
-                            tx.status.value,
-                            tx.counterparty_name,
-                            tx.counterparty_iban,
-                            tx.description,
-                            tx.merchant_raw,
-                            tx.dedup_key,
-                            raw_id,
-                        ),
-                    )
-                ).fetchone()
+                raw_row = await _fetchone(
+                    conn,
+                    """
+                    INSERT INTO finance.raw_payloads (
+                        provider, entity_type, external_id, payload_sha256, payload
+                    ) VALUES (%s, 'transaction', %s, %s, %s)
+                    ON CONFLICT (provider, entity_type, external_id, payload_sha256)
+                    DO UPDATE SET provider = EXCLUDED.provider
+                    RETURNING id
+                    """,
+                    (
+                        tx.provider,
+                        tx.raw_external_id,
+                        hashlib.sha256(raw_bytes).hexdigest(),
+                        Jsonb(tx.raw_payload),
+                    ),
+                )
+                row = await _fetchone(
+                    conn,
+                    """
+                    INSERT INTO finance.transactions (
+                        account_id, booked_at, value_date, amount, currency, status,
+                        counterparty_name, counterparty_iban, description, merchant_raw,
+                        dedup_key, raw_payload_id
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (account_id, dedup_key) DO NOTHING
+                    RETURNING id, booked_at, amount, currency, merchant_raw, description
+                    """,
+                    (
+                        account_id,
+                        tx.booked_at,
+                        tx.value_date,
+                        tx.amount,
+                        tx.currency,
+                        tx.status.value,
+                        tx.counterparty_name,
+                        tx.counterparty_iban,
+                        tx.description,
+                        tx.merchant_raw,
+                        tx.dedup_key,
+                        raw_row["id"] if raw_row else None,
+                    ),
+                )
                 if row is not None:
                     inserted.append(dict(row))
         return inserted
@@ -237,8 +277,7 @@ class IngestorRepository:
                 """
                 INSERT INTO finance.balance_snapshots (
                     captured_at, account_id, balance, available_balance, currency, source
-                )
-                VALUES (%s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s)
                 ON CONFLICT (captured_at, account_id, source) DO NOTHING
                 """,
                 (
@@ -260,29 +299,22 @@ class IngestorRepository:
         match_method: str = "deterministic",
     ) -> None:
         async with self._pools.ingestor_conn() as conn, conn.transaction():
-            await conn.execute(
-                """
-                INSERT INTO finance.evidence_links (
-                    transaction_id, evidence_key, source_account, match_method
-                )
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (transaction_id, evidence_key) DO NOTHING
-                """,
-                (transaction_id, evidence_key, source_account, match_method),
+            await _insert_evidence_link(
+                conn,
+                transaction_id=transaction_id,
+                evidence_key=evidence_key,
+                source_account=source_account,
+                match_method=match_method,
             )
 
     async def start_sync_run(self, provider: str, account_id: UUID | None = None) -> UUID:
         async with self._pools.ingestor_conn() as conn, conn.transaction():
-            row = await (
-                await conn.execute(
-                    """
-                    INSERT INTO finance.sync_runs (provider, account_id, status)
-                    VALUES (%s, %s, 'running')
-                    RETURNING id
-                    """,
-                    (provider, account_id),
-                )
-            ).fetchone()
+            row = await _fetchone(
+                conn,
+                "INSERT INTO finance.sync_runs (provider, account_id, status) "
+                "VALUES (%s, %s, 'running') RETURNING id",
+                (provider, account_id),
+            )
             assert row is not None
             return UUID(str(row["id"]))
 
@@ -299,11 +331,8 @@ class IngestorRepository:
             await conn.execute(
                 """
                 UPDATE finance.sync_runs
-                SET finished_at = now(),
-                    status = %s,
-                    fetched_count = %s,
-                    inserted_count = %s,
-                    error_summary = %s
+                SET finished_at = now(), status = %s, fetched_count = %s,
+                    inserted_count = %s, error_summary = %s
                 WHERE id = %s
                 """,
                 (status, fetched_count, inserted_count, error_summary, run_id),
@@ -311,141 +340,108 @@ class IngestorRepository:
 
     async def get_last_successful_sync_at(self, provider: str) -> datetime | None:
         async with self._pools.ingestor_conn() as conn:
-            row = await (
-                await conn.execute(
-                    """
-                    SELECT finished_at FROM finance.sync_runs
-                    WHERE provider = %s AND status = 'ok' AND finished_at IS NOT NULL
-                    ORDER BY finished_at DESC
-                    LIMIT 1
-                    """,
-                    (provider,),
-                )
-            ).fetchone()
+            row = await _fetchone(
+                conn,
+                "SELECT finished_at FROM finance.sync_runs "
+                "WHERE provider = %s AND status = 'ok' AND finished_at IS NOT NULL "
+                "ORDER BY finished_at DESC LIMIT 1",
+                (provider,),
+            )
             return row["finished_at"] if row else None
 
     async def get_unclassified_count(self) -> int:
         async with self._pools.ingestor_conn() as conn:
-            row = await (
-                await conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM finance.v_unclassified_transactions"
-                )
-            ).fetchone()
+            row = await _fetchone(
+                conn, "SELECT COUNT(*) AS cnt FROM finance.v_unclassified_transactions"
+            )
             return int(row["cnt"]) if row else 0
 
     async def get_dashboard_summary(self) -> dict[str, Any]:
-        """Fetch only the data rendered on the Dashboard page (accounts, runs, count)."""
         async with self._pools.ingestor_conn() as conn:
-            accounts = await (
-                await conn.execute(
-                    """
-                    SELECT a.id, a.alias, a.account_type, a.currency, a.is_tracked,
-                           a.provider, a.institution_name,
-                           bs.balance AS latest_balance,
-                           bs.captured_at AS balance_at
-                    FROM finance.accounts a
-                    LEFT JOIN LATERAL (
-                        SELECT s.balance, s.captured_at
-                        FROM finance.balance_snapshots s
-                        WHERE s.account_id = a.id
-                        ORDER BY s.captured_at DESC
-                        LIMIT 1
-                    ) bs ON true
-                    ORDER BY a.is_tracked DESC, a.alias ASC
-                    """
-                )
-            ).fetchall()
-            sync_runs = await (
-                await conn.execute(
-                    """
-                    SELECT id, provider, started_at, finished_at, status,
-                           fetched_count, inserted_count, error_summary
-                    FROM finance.sync_runs
-                    ORDER BY started_at DESC
-                    LIMIT 20
-                    """
-                )
-            ).fetchall()
-            unclassified_row = await (
-                await conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM finance.v_unclassified_transactions"
-                )
-            ).fetchone()
+            accounts = await _fetchall(
+                conn,
+                """
+                SELECT a.id, a.alias, a.account_type, a.currency, a.is_tracked,
+                       a.provider, a.institution_name,
+                       bs.balance AS latest_balance, bs.captured_at AS balance_at
+                FROM finance.accounts a
+                LEFT JOIN LATERAL (
+                    SELECT s.balance, s.captured_at FROM finance.balance_snapshots s
+                    WHERE s.account_id = a.id ORDER BY s.captured_at DESC LIMIT 1
+                ) bs ON true
+                ORDER BY a.is_tracked DESC, a.alias ASC
+                """,
+            )
+            sync_runs = await _fetchall(
+                conn,
+                "SELECT id, provider, started_at, finished_at, status, "
+                "fetched_count, inserted_count, error_summary "
+                "FROM finance.sync_runs ORDER BY started_at DESC LIMIT 20",
+            )
+            unclassified = await _fetchone(
+                conn, "SELECT COUNT(*) AS cnt FROM finance.v_unclassified_transactions"
+            )
         return {
             "accounts": [dict(r) for r in accounts],
             "sync_runs": [dict(r) for r in sync_runs],
-            "unclassified_count": int(unclassified_row["cnt"]) if unclassified_row else 0,
+            "unclassified_count": int(unclassified["cnt"]) if unclassified else 0,
         }
 
     async def get_recent_transactions(self, *, limit: int = 50) -> list[dict[str, Any]]:
         async with self._pools.ingestor_conn() as conn:
-            rows = await (
-                await conn.execute(
-                    """
-                    SELECT t.id, t.booked_at, t.amount, t.currency, t.status,
-                           t.counterparty_name, t.description, a.alias AS account_alias,
-                           (
-                               SELECT COUNT(*) FROM finance.transaction_allocations al
-                               WHERE al.transaction_id = t.id
-                           ) AS allocation_count,
-                           (
-                               SELECT COUNT(*) FROM finance.evidence_links el
-                               WHERE el.transaction_id = t.id
-                           ) AS evidence_count
-                    FROM finance.transactions t
-                    JOIN finance.accounts a ON a.id = t.account_id
-                    ORDER BY t.booked_at DESC, t.ingested_at DESC
-                    LIMIT %s
-                    """,
-                    (limit,),
-                )
-            ).fetchall()
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.booked_at, t.amount, t.currency, t.status,
+                       t.counterparty_name, t.description, a.alias AS account_alias,
+                       (SELECT COUNT(*) FROM finance.transaction_allocations al
+                        WHERE al.transaction_id = t.id) AS allocation_count,
+                       (SELECT COUNT(*) FROM finance.evidence_links el
+                        WHERE el.transaction_id = t.id) AS evidence_count
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                ORDER BY t.booked_at DESC, t.ingested_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
         return [dict(r) for r in rows]
 
     async def get_audit_batches(self, *, limit: int = 20) -> list[dict[str, Any]]:
         async with self._pools.ingestor_conn() as conn:
-            rows = await (
-                await conn.execute(
-                    """
-                    SELECT ca.batch_id, ca.actor, ca.batch_reason,
-                           COUNT(*) AS tx_count, MAX(ca.changed_at) AS changed_at,
-                           EXISTS (
-                               SELECT 1 FROM finance.classification_audit newer
-                               WHERE newer.transaction_id = ANY(array_agg(ca.transaction_id))
-                                 AND newer.changed_at > MAX(ca.changed_at)
-                           ) AS superseded
-                    FROM finance.classification_audit ca
-                    GROUP BY ca.batch_id, ca.actor, ca.batch_reason
-                    ORDER BY changed_at DESC
-                    LIMIT %s
-                    """,
-                    (limit,),
-                )
-            ).fetchall()
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT ca.batch_id, ca.actor, ca.batch_reason,
+                       COUNT(*) AS tx_count, MAX(ca.changed_at) AS changed_at,
+                       EXISTS (
+                           SELECT 1 FROM finance.classification_audit newer
+                           WHERE newer.transaction_id = ANY(array_agg(ca.transaction_id))
+                             AND newer.changed_at > MAX(ca.changed_at)
+                       ) AS superseded
+                FROM finance.classification_audit ca
+                GROUP BY ca.batch_id, ca.actor, ca.batch_reason
+                ORDER BY changed_at DESC LIMIT %s
+                """,
+                (limit,),
+            )
         return [dict(r) for r in rows]
 
     async def rollback_batch(
-        self,
-        batch_id: UUID,
-        *,
-        actor: str = "admin_rollback",
-        force: bool = False,
+        self, batch_id: UUID, *, actor: str = "admin_rollback", force: bool = False
     ) -> dict[str, Any]:
         """Atomically restore prior allocations for batch_id with stale-batch protection."""
         rollback_batch_id = uuid4()
         async with self._pools.ingestor_conn() as conn, conn.transaction():
-            audit_rows = await (
-                await conn.execute(
-                    """
-                    SELECT DISTINCT ON (transaction_id)
-                           transaction_id, previous_allocations, changed_at
-                    FROM finance.classification_audit
-                    WHERE batch_id = %s
-                    ORDER BY transaction_id, changed_at DESC
-                    """,
-                    (batch_id,),
-                )
-            ).fetchall()
+            audit_rows = await _fetchall(
+                conn,
+                """
+                SELECT DISTINCT ON (transaction_id) transaction_id, previous_allocations, changed_at
+                FROM finance.classification_audit
+                WHERE batch_id = %s ORDER BY transaction_id, changed_at DESC
+                """,
+                (batch_id,),
+            )
             if not audit_rows:
                 raise LookupError(f"Audit batch {batch_id} not found")
 
@@ -453,22 +449,22 @@ class IngestorRepository:
             await _lock_transactions(conn, tx_ids)
 
             if not force:
-                for ar in audit_rows:
-                    newer = await (
-                        await conn.execute(
-                            """
-                            SELECT batch_id FROM finance.classification_audit
-                            WHERE transaction_id = %s AND changed_at > %s
-                            LIMIT 1
-                            """,
-                            (ar["transaction_id"], ar["changed_at"]),
-                        )
-                    ).fetchone()
-                    if newer is not None:
-                        raise ValueError(
-                            f"Batch {batch_id} was superseded by newer batch {newer['batch_id']}; "
-                            "roll back the latest batch first or pass force=true"
-                        )
+                newer = await _fetchone(
+                    conn,
+                    """
+                    SELECT ca.batch_id
+                    FROM finance.classification_audit ca
+                    JOIN unnest(%s::uuid[], %s::timestamptz[]) AS b(tx_id, changed_at)
+                      ON ca.transaction_id = b.tx_id AND ca.changed_at > b.changed_at
+                    LIMIT 1
+                    """,
+                    (tx_ids, [ar["changed_at"] for ar in audit_rows]),
+                )
+                if newer is not None:
+                    raise ValueError(
+                        f"Batch {batch_id} was superseded by newer batch {newer['batch_id']}; "
+                        "roll back the latest batch first or pass force=true"
+                    )
 
             for ar in audit_rows:
                 await _replace_allocations_with_audit(
@@ -496,43 +492,32 @@ class AgentRepository:
     async def list_accounts(self, *, include_untracked: bool = True) -> list[dict[str, Any]]:
         where = "" if include_untracked else "WHERE a.is_tracked = true"
         async with self._pools.agent_conn() as conn:
-            # Never select a.metadata or a.external_id (contains IBANs / live session UIDs)
-            rows = await (
-                await conn.execute(
-                    f"""
-                    SELECT a.id, a.alias, a.account_type, a.currency, a.is_tracked,
-                           a.is_active, a.provider, a.institution_name
-                    FROM finance.accounts a
-                    {where}
-                    ORDER BY a.is_tracked DESC, a.alias ASC
-                    """  # noqa: S608
-                )
-            ).fetchall()
+            # Never select a.metadata or a.external_id (contains IBANs / vault metadata)
+            rows = await _fetchall(
+                conn,
+                f"""
+                SELECT a.id, a.alias, a.account_type, a.currency, a.is_tracked,
+                       a.is_active, a.provider, a.institution_name
+                FROM finance.accounts a {where}
+                ORDER BY a.is_tracked DESC, a.alias ASC
+                """,  # noqa: S608
+            )
         return [_serialize_row(dict(r)) for r in rows]
 
     async def list_transactions(self, query: ListTransactionsQuery) -> list[dict[str, Any]]:
-        if query.classified not in _VALID_CLASSIFIED:
-            raise ValueError(
-                f"Invalid classified filter {query.classified!r}; "
-                "must be 'unclassified', 'classified', or 'all'"
-            )
-
         clauses: list[str] = []
         params: list[Any] = []
 
         if query.classified == "unclassified":
             clauses.append(
-                "NOT EXISTS ("
-                "SELECT 1 FROM finance.transaction_allocations al "
+                "NOT EXISTS (SELECT 1 FROM finance.transaction_allocations al "
                 "WHERE al.transaction_id = t.id)"
             )
         elif query.classified == "classified":
             clauses.append(
-                "EXISTS ("
-                "SELECT 1 FROM finance.transaction_allocations al "
+                "EXISTS (SELECT 1 FROM finance.transaction_allocations al "
                 "WHERE al.transaction_id = t.id)"
             )
-
         if query.since is not None:
             clauses.append("t.booked_at >= %s")
             params.append(query.since)
@@ -551,8 +536,7 @@ class AgentRepository:
         if query.category_id is not None:
             if query.include_descendants:
                 clauses.append(
-                    "EXISTS ("
-                    "SELECT 1 FROM finance.transaction_allocations al "
+                    "EXISTS (SELECT 1 FROM finance.transaction_allocations al "
                     "JOIN finance.v_category_paths cp ON cp.id = al.category_id "
                     "WHERE al.transaction_id = t.id AND %s = ANY(cp.id_path))"
                 )
@@ -580,92 +564,66 @@ class AgentRepository:
         params.extend([query.limit, query.offset])
 
         async with self._pools.agent_conn() as conn:
-            rows = await (
-                await conn.execute(
-                    f"""
-                    SELECT t.id, t.account_id, a.alias AS account_alias,
-                           t.booked_at, t.value_date, t.amount, t.currency, t.status,
-                           t.counterparty_name, t.description, t.merchant_raw,
-                           COALESCE(
-                               (
-                                   SELECT json_agg(json_build_object(
-                                       'id', al.id::text,
-                                       'amount', al.amount::text,
-                                       'flow_type', al.flow_type,
-                                       'category_id', al.category_id::text,
-                                       'transfer_group_id', al.transfer_group_id::text,
-                                       'counterparty_account_id', al.counterparty_account_id::text,
-                                       'tags', al.tags,
-                                       'note', al.note,
-                                       'evidence_keys', al.evidence_keys
-                                   ) ORDER BY al.id ASC)
-                                   FROM finance.transaction_allocations al
-                                   WHERE al.transaction_id = t.id
-                               ),
-                               '[]'::json
-                           ) AS allocations,
-                           COALESCE(
-                               (
-                                   SELECT array_agg(el.evidence_key)
-                                   FROM finance.evidence_links el
-                                   WHERE el.transaction_id = t.id
-                               ),
-                               ARRAY[]::text[]
-                           ) AS linked_evidence_keys
-                    FROM finance.transactions t
-                    JOIN finance.accounts a ON a.id = t.account_id
-                    {where_sql}
-                    ORDER BY t.booked_at DESC, t.id ASC
-                    LIMIT %s OFFSET %s
-                    """,  # noqa: S608
-                    params,
-                )
-            ).fetchall()
-
+            rows = await _fetchall(
+                conn,
+                f"""
+                SELECT t.id, t.account_id, a.alias AS account_alias,
+                       t.booked_at, t.value_date, t.amount, t.currency, t.status,
+                       t.counterparty_name, t.description, t.merchant_raw,
+                       COALESCE((
+                           SELECT json_agg(json_build_object(
+                               'id', al.id::text, 'amount', al.amount::text,
+                               'flow_type', al.flow_type, 'category_id', al.category_id::text,
+                               'transfer_group_id', al.transfer_group_id::text,
+                               'counterparty_account_id', al.counterparty_account_id::text,
+                               'tags', al.tags, 'note', al.note, 'evidence_keys', al.evidence_keys
+                           ) ORDER BY al.id ASC)
+                           FROM finance.transaction_allocations al WHERE al.transaction_id = t.id
+                       ), '[]'::json) AS allocations,
+                       COALESCE((
+                           SELECT array_agg(el.evidence_key)
+                           FROM finance.evidence_links el WHERE el.transaction_id = t.id
+                       ), ARRAY[]::text[]) AS linked_evidence_keys
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                {where_sql}
+                ORDER BY t.booked_at DESC, t.id ASC
+                LIMIT %s OFFSET %s
+                """,  # noqa: S608
+                params,
+            )
         return [_serialize_row(dict(r)) for r in rows]
 
-    async def get_transaction(self, tx_id: UUID) -> dict[str, Any] | None:
+    async def get_transaction(self, tx_id: UUID) -> dict[str, Any]:
         async with self._pools.agent_conn() as conn:
-            tx = await (
-                await conn.execute(
-                    """
-                    SELECT t.id, t.account_id, a.alias AS account_alias,
-                           t.booked_at, t.value_date, t.amount, t.currency, t.status,
-                           t.counterparty_name, t.description, t.merchant_raw
-                    FROM finance.transactions t
-                    JOIN finance.accounts a ON a.id = t.account_id
-                    WHERE t.id = %s
-                    """,
-                    (tx_id,),
-                )
-            ).fetchone()
+            tx = await _fetchone(
+                conn,
+                """
+                SELECT t.id, t.account_id, a.alias AS account_alias,
+                       t.booked_at, t.value_date, t.amount, t.currency, t.status,
+                       t.counterparty_name, t.description, t.merchant_raw
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE t.id = %s
+                """,
+                (tx_id,),
+            )
             if not tx:
-                return None
+                raise LookupError(f"Transaction {tx_id} not found")
 
-            allocs = await (
-                await conn.execute(
-                    """
-                    SELECT id, amount, flow_type, category_id, transfer_group_id,
-                           counterparty_account_id, tags, note, evidence_keys, metadata
-                    FROM finance.transaction_allocations
-                    WHERE transaction_id = %s
-                    ORDER BY id ASC
-                    """,
-                    (tx_id,),
-                )
-            ).fetchall()
-
-            ev_rows = await (
-                await conn.execute(
-                    """
-                    SELECT evidence_key, source_account, match_method, matched_at
-                    FROM finance.evidence_links
-                    WHERE transaction_id = %s
-                    ORDER BY matched_at DESC
-                    """,
-                    (tx_id,),
-                )
-            ).fetchall()
+            allocs = await _fetchall(
+                conn,
+                "SELECT id, amount, flow_type, category_id, transfer_group_id, "
+                "counterparty_account_id, tags, note, evidence_keys, metadata "
+                "FROM finance.transaction_allocations WHERE transaction_id = %s ORDER BY id ASC",
+                (tx_id,),
+            )
+            ev_rows = await _fetchall(
+                conn,
+                "SELECT evidence_key, source_account, match_method, matched_at "
+                "FROM finance.evidence_links WHERE transaction_id = %s ORDER BY matched_at DESC",
+                (tx_id,),
+            )
 
         result = _serialize_row(dict(tx))
         result["allocations"] = [_serialize_row(dict(a)) for a in allocs]
@@ -675,107 +633,92 @@ class AgentRepository:
     async def list_categories(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
         where = "" if include_archived else "WHERE cp.is_archived = false"
         async with self._pools.agent_conn() as conn:
-            rows = await (
-                await conn.execute(
-                    f"""
-                    SELECT cp.id, cp.slug, cp.name, cp.parent_id, cp.default_flow_type,
-                           cp.is_archived, cp.depth, cp.full_path, cp.slug_path, c.metadata
-                    FROM finance.v_category_paths cp
-                    JOIN finance.categories c ON c.id = cp.id
-                    {where}
-                    ORDER BY cp.full_path ASC
-                    """  # noqa: S608
-                )
-            ).fetchall()
+            rows = await _fetchall(
+                conn,
+                f"""
+                SELECT cp.id, cp.slug, cp.name, cp.parent_id, cp.default_flow_type,
+                       cp.is_archived, cp.depth, cp.full_path, cp.slug_path, c.metadata
+                FROM finance.v_category_paths cp
+                JOIN finance.categories c ON c.id = cp.id
+                {where} ORDER BY cp.full_path ASC
+                """,  # noqa: S608
+            )
         return [_serialize_row(dict(r)) for r in rows]
 
     @staticmethod
+    async def _lock_category_tree(conn: AsyncConnection[DictRow]) -> None:
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('finance:categories:tree', 0))"
+        )
+
+    @staticmethod
     async def _validate_category_parent(
-        conn: AsyncConnection[DictRow],
-        *,
-        category_id: UUID | None,
-        new_parent_id: UUID | None,
+        conn: AsyncConnection[DictRow], *, category_id: UUID | None, new_parent_id: UUID | None
     ) -> None:
         if new_parent_id is None:
             return
         if category_id is not None and new_parent_id == category_id:
             raise ValueError("A category cannot be its own parent")
-
-        parent = await (
-            await conn.execute("SELECT id FROM finance.categories WHERE id = %s", (new_parent_id,))
-        ).fetchone()
-        if parent is None:
+        if (
+            await _fetchone(
+                conn, "SELECT id FROM finance.categories WHERE id = %s", (new_parent_id,)
+            )
+            is None
+        ):
             raise ValueError(f"Parent category {new_parent_id} does not exist")
-
-        if category_id is not None:
-            desc = await (
-                await conn.execute(
-                    """
-                    SELECT id FROM finance.v_category_paths
-                    WHERE id = %s AND %s = ANY(id_path)
-                    """,
-                    (new_parent_id, category_id),
-                )
-            ).fetchone()
-            if desc is not None:
-                raise ValueError("Cannot move category under one of its own descendants")
+        if category_id is not None and await _fetchone(
+            conn,
+            "SELECT id FROM finance.v_category_paths WHERE id = %s AND %s = ANY(id_path)",
+            (new_parent_id, category_id),
+        ):
+            raise ValueError("Cannot move category under one of its own descendants")
 
     async def upsert_category(self, req: CategoryUpsertRequest) -> dict[str, Any]:
         async with (
             self._pools.agent_conn() as conn,
             conn.transaction(force_rollback=req.dry_run),
         ):
-            existing = await (
-                await conn.execute("SELECT id FROM finance.categories WHERE slug = %s", (req.slug,))
-            ).fetchone()
-            existing_id = UUID(str(existing["id"])) if existing else None
-            await self._validate_category_parent(
-                conn, category_id=existing_id, new_parent_id=req.parent_id
+            await self._lock_category_tree(conn)
+            existing = await _fetchone(
+                conn, "SELECT id FROM finance.categories WHERE slug = %s", (req.slug,)
             )
-
-            row = await (
-                await conn.execute(
-                    """
-                    INSERT INTO finance.categories (
-                        slug, name, parent_id, default_flow_type, metadata
-                    )
-                    VALUES (%s, %s, %s, %s, %s)
-                    ON CONFLICT (slug) DO UPDATE SET
-                        name = EXCLUDED.name,
-                        parent_id = EXCLUDED.parent_id,
-                        default_flow_type = EXCLUDED.default_flow_type,
-                        metadata = EXCLUDED.metadata,
-                        is_archived = false,
-                        updated_at = now()
-                    RETURNING id, slug, name, parent_id, default_flow_type, is_archived, metadata
-                    """,
-                    (
-                        req.slug,
-                        req.name,
-                        req.parent_id,
-                        req.default_flow_type.value if req.default_flow_type else None,
-                        Jsonb(req.metadata),
-                    ),
-                )
-            ).fetchone()
+            await self._validate_category_parent(
+                conn,
+                category_id=UUID(str(existing["id"])) if existing else None,
+                new_parent_id=req.parent_id,
+            )
+            row = await _fetchone(
+                conn,
+                """
+                INSERT INTO finance.categories (slug, name, parent_id, default_flow_type, metadata)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (slug) DO UPDATE SET
+                    name = EXCLUDED.name, parent_id = EXCLUDED.parent_id,
+                    default_flow_type = EXCLUDED.default_flow_type, metadata = EXCLUDED.metadata,
+                    is_archived = false, updated_at = now()
+                RETURNING id, slug, name, parent_id, default_flow_type, is_archived, metadata
+                """,
+                (
+                    req.slug,
+                    req.name,
+                    req.parent_id,
+                    req.default_flow_type.value if req.default_flow_type else None,
+                    Jsonb(req.metadata),
+                ),
+            )
             assert row is not None
-            out = _serialize_row(dict(row))
-            out["dry_run"] = req.dry_run
-            return out
+            return {**_serialize_row(dict(row)), "dry_run": req.dry_run}
 
     async def move_category(self, category_id: UUID, req: CategoryMoveRequest) -> dict[str, Any]:
         async with (
             self._pools.agent_conn() as conn,
             conn.transaction(force_rollback=req.dry_run),
         ):
-            cat = await (
-                await conn.execute(
-                    "SELECT id FROM finance.categories WHERE id = %s", (category_id,)
-                )
-            ).fetchone()
-            if not cat:
+            await self._lock_category_tree(conn)
+            if not await _fetchone(
+                conn, "SELECT id FROM finance.categories WHERE id = %s", (category_id,)
+            ):
                 raise LookupError(f"Category {category_id} not found")
-
             await self._validate_category_parent(
                 conn, category_id=category_id, new_parent_id=req.new_parent_id
             )
@@ -791,108 +734,85 @@ class AgentRepository:
 
     async def archive_category(self, category_id: UUID, *, dry_run: bool = False) -> dict[str, Any]:
         async with self._pools.agent_conn() as conn, conn.transaction(force_rollback=dry_run):
-            cat = await (
-                await conn.execute(
-                    "SELECT id FROM finance.categories WHERE id = %s", (category_id,)
-                )
-            ).fetchone()
-            if not cat:
-                raise LookupError(f"Category {category_id} not found")
-            await conn.execute(
+            updated = await _fetchone(
+                conn,
                 "UPDATE finance.categories SET is_archived = true, updated_at = now() "
-                "WHERE id = %s",
+                "WHERE id = %s RETURNING id",
                 (category_id,),
             )
+            if not updated:
+                raise LookupError(f"Category {category_id} not found")
             return {"dry_run": dry_run, "category_id": str(category_id), "archived": True}
 
     async def upsert_untracked_account(self, req: UntrackedAccountUpsertRequest) -> dict[str, Any]:
-        """Register/update an untracked_own pseudo-account (e.g. pre-sync Trade Republic)."""
         async with (
             self._pools.agent_conn() as conn,
             conn.transaction(force_rollback=req.dry_run),
         ):
-            row = await (
-                await conn.execute(
-                    """
-                    INSERT INTO finance.accounts (
-                        provider, institution_name, external_id, alias,
-                        account_type, currency, is_tracked, metadata
-                    )
-                    VALUES (
-                        'untracked', 'Untracked Own Accounts', %s, %s,
-                        %s, %s, false, %s
-                    )
-                    ON CONFLICT (provider, institution_name, external_id) DO UPDATE SET
-                        alias = EXCLUDED.alias,
-                        currency = EXCLUDED.currency,
-                        metadata = finance.accounts.metadata || EXCLUDED.metadata,
-                        updated_at = now()
-                    RETURNING id, external_id AS slug, alias AS name,
-                              account_type, currency, is_tracked
-                    """,
-                    (
-                        req.slug,
-                        req.name,
-                        AccountType.UNTRACKED_OWN.value,
-                        req.currency,
-                        Jsonb(req.metadata),
-                    ),
-                )
-            ).fetchone()
+            row = await _fetchone(
+                conn,
+                """
+                INSERT INTO finance.accounts (
+                    provider, institution_name, external_id, alias,
+                    account_type, currency, is_tracked, metadata
+                ) VALUES ('untracked', 'Untracked Own Accounts', %s, %s, %s, %s, false, %s)
+                ON CONFLICT (provider, institution_name, external_id) DO UPDATE SET
+                    alias = EXCLUDED.alias, currency = EXCLUDED.currency,
+                    metadata = finance.accounts.metadata || EXCLUDED.metadata, updated_at = now()
+                RETURNING id, external_id AS slug, alias AS name,
+                          account_type, currency, is_tracked
+                """,
+                (
+                    req.slug,
+                    req.name,
+                    AccountType.UNTRACKED_OWN.value,
+                    req.currency,
+                    Jsonb(req.metadata),
+                ),
+            )
             assert row is not None
-            out = _serialize_row(dict(row))
-            out["dry_run"] = req.dry_run
-            return out
+            return {**_serialize_row(dict(row)), "dry_run": req.dry_run}
 
     async def find_transfer_candidates(
         self, tx_id: UUID, query: TransferCandidatesQuery
     ) -> list[dict[str, Any]]:
         async with self._pools.agent_conn() as conn:
-            tx = await (
-                await conn.execute(
-                    "SELECT id, account_id, booked_at, amount, currency "
-                    "FROM finance.transactions WHERE id = %s",
-                    (tx_id,),
-                )
-            ).fetchone()
+            tx = await _fetchone(
+                conn,
+                "SELECT id, account_id, booked_at, amount, currency "
+                "FROM finance.transactions WHERE id = %s",
+                (tx_id,),
+            )
             if not tx:
                 raise LookupError(f"Transaction {tx_id} not found")
 
             target_amount = -Decimal(str(tx["amount"]))
-            start = tx["booked_at"] - timedelta(days=query.days_window)
-            end = tx["booked_at"] + timedelta(days=query.days_window)
-
-            rows = await (
-                await conn.execute(
-                    """
-                    SELECT t.id, t.account_id, a.alias AS account_alias,
-                           t.booked_at, t.amount, t.currency, t.counterparty_name, t.description
-                    FROM finance.transactions t
-                    JOIN finance.accounts a ON a.id = t.account_id
-                    WHERE t.id <> %s
-                      AND t.account_id <> %s
-                      AND t.booked_at BETWEEN %s AND %s
-                      AND (
-                          (t.currency = %s AND ABS(t.amount - %s) <= %s)
-                          OR (t.currency <> %s AND SIGN(t.amount) = SIGN(%s))
-                      )
-                    ORDER BY ABS(EXTRACT(EPOCH FROM (t.booked_at - %s))) ASC
-                    LIMIT 20
-                    """,
-                    (
-                        tx_id,
-                        tx["account_id"],
-                        start,
-                        end,
-                        tx["currency"],
-                        target_amount,
-                        query.amount_tolerance,
-                        tx["currency"],
-                        target_amount,
-                        tx["booked_at"],
-                    ),
-                )
-            ).fetchall()
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, a.alias AS account_alias,
+                       t.booked_at, t.amount, t.currency, t.counterparty_name, t.description
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE t.id <> %s AND t.account_id <> %s AND t.booked_at BETWEEN %s AND %s
+                  AND ((t.currency = %s AND ABS(t.amount - %s) <= %s)
+                       OR (t.currency <> %s AND SIGN(t.amount) = SIGN(%s)))
+                ORDER BY ABS(EXTRACT(EPOCH FROM (t.booked_at - %s))) ASC
+                LIMIT 20
+                """,
+                (
+                    tx_id,
+                    tx["account_id"],
+                    tx["booked_at"] - timedelta(days=query.days_window),
+                    tx["booked_at"] + timedelta(days=query.days_window),
+                    tx["currency"],
+                    target_amount,
+                    query.amount_tolerance,
+                    tx["currency"],
+                    target_amount,
+                    tx["booked_at"],
+                ),
+            )
         return [_serialize_row(dict(r)) for r in rows]
 
     async def _apply_classify_in_conn(
@@ -901,20 +821,23 @@ class AgentRepository:
         *,
         req: ClassifyBatchRequest,
         actor: str,
+        preloaded_tx_map: dict[UUID, DictRow] | None = None,
     ) -> dict[str, Any]:
         tx_ids = [item.tx_id for item in req.items]
         if len(set(tx_ids)) != len(tx_ids):
             raise ValueError("Duplicate tx_id found in classify batch")
 
-        await _lock_transactions(conn, tx_ids)
-
-        tx_rows = await (
-            await conn.execute(
+        if preloaded_tx_map is not None:
+            tx_map = preloaded_tx_map
+        else:
+            await _lock_transactions(conn, tx_ids)
+            tx_rows = await _fetchall(
+                conn,
                 "SELECT id, amount, currency FROM finance.transactions WHERE id = ANY(%s)",
                 (tx_ids,),
             )
-        ).fetchall()
-        tx_map = {UUID(str(r["id"])): r for r in tx_rows}
+            tx_map = {UUID(str(r["id"])): r for r in tx_rows}
+
         missing = [str(tid) for tid in tx_ids if tid not in tx_map]
         if missing:
             raise LookupError(f"Unknown transaction IDs: {', '.join(missing)}")
@@ -926,12 +849,11 @@ class AgentRepository:
         diff_preview: list[dict[str, Any]] = []
         try:
             for item in req.items:
-                serialized_allocs = [a.model_dump(mode="json") for a in item.allocations]
                 diff_preview.append(
                     await _replace_allocations_with_audit(
                         conn,
                         tx_id=item.tx_id,
-                        allocations=serialized_allocs,
+                        allocations=[a.model_dump(mode="json") for a in item.allocations],
                         batch_id=batch_id,
                         actor=actor,
                         batch_reason=req.batch_reason,
@@ -950,9 +872,8 @@ class AgentRepository:
         }
 
     async def classify_transactions(
-        self, req: ClassifyBatchRequest, *, actor: str = "agent"
+        self, req: ClassifyBatchRequest, *, actor: str = "agent_api"
     ) -> dict[str, Any]:
-        """Atomically validate and replace allocations (transactional rollback on dry_run)."""
         async with (
             self._pools.agent_conn() as conn,
             conn.transaction(force_rollback=req.dry_run),
@@ -960,9 +881,8 @@ class AgentRepository:
             return await self._apply_classify_in_conn(conn, req=req, actor=actor)
 
     async def link_transfer(
-        self, req: LinkTransferRequest, *, actor: str = "agent"
+        self, req: LinkTransferRequest, *, actor: str = "agent_api"
     ) -> dict[str, Any]:
-        """Atomically validate and link paired opposite-sign transfer legs in one connection."""
         if req.tx_id_a == req.tx_id_b:
             raise ValueError("tx_id_a and tx_id_b must be distinct transactions")
         if req.fee_tx_id in {req.tx_id_a, req.tx_id_b}:
@@ -974,37 +894,31 @@ class AgentRepository:
         ):
             ids = [req.tx_id_a, req.tx_id_b] + ([req.fee_tx_id] if req.fee_tx_id else [])
             await _lock_transactions(conn, ids)
-
-            rows = await (
-                await conn.execute(
-                    "SELECT id, account_id, amount, currency "
-                    "FROM finance.transactions WHERE id = ANY(%s)",
-                    (ids,),
-                )
-            ).fetchall()
+            rows = await _fetchall(
+                conn,
+                "SELECT id, account_id, amount, currency "
+                "FROM finance.transactions WHERE id = ANY(%s)",
+                (ids,),
+            )
             by_id = {UUID(str(r["id"])): r for r in rows}
             if req.tx_id_a not in by_id or req.tx_id_b not in by_id:
                 raise LookupError("One or both transfer transactions do not exist")
             if req.fee_tx_id and req.fee_tx_id not in by_id:
                 raise LookupError(f"Fee transaction {req.fee_tx_id} does not exist")
 
-            tx_a = by_id[req.tx_id_a]
-            tx_b = by_id[req.tx_id_b]
+            tx_a, tx_b = by_id[req.tx_id_a], by_id[req.tx_id_b]
             if tx_a["account_id"] == tx_b["account_id"]:
                 raise ValueError("Internal transfer legs must belong to different accounts")
 
-            fee_amt = Decimal(str(by_id[req.fee_tx_id]["amount"])) if req.fee_tx_id else None
             validate_transfer_pair(
                 Decimal(str(tx_a["amount"])),
                 str(tx_a["currency"]),
                 Decimal(str(tx_b["amount"])),
                 str(tx_b["currency"]),
-                fee_amount=fee_amt,
+                fee_amount=Decimal(str(by_id[req.fee_tx_id]["amount"])) if req.fee_tx_id else None,
             )
 
             group_id = uuid4()
-            from app.domain.models import ClassifyItemInput
-
             items = [
                 ClassifyItemInput(
                     tx_id=req.tx_id_a,
@@ -1032,13 +946,12 @@ class AgentRepository:
                 ),
             ]
             if req.fee_tx_id:
-                fee_row = by_id[req.fee_tx_id]
                 items.append(
                     ClassifyItemInput(
                         tx_id=req.fee_tx_id,
                         allocations=[
                             AllocationInput(
-                                amount=Decimal(str(fee_row["amount"])),
+                                amount=Decimal(str(by_id[req.fee_tx_id]["amount"])),
                                 flow_type=FlowType.FEE_TAX,
                                 transfer_group_id=group_id,
                                 note=req.note or "Transfer fee",
@@ -1055,16 +968,13 @@ class AgentRepository:
                     items=items,
                 ),
                 actor=actor,
+                preloaded_tx_map=by_id,
             )
             res["transfer_group_id"] = str(group_id)
             return res
 
     async def get_classification_history(
-        self,
-        *,
-        tx_id: UUID | None = None,
-        batch_id: UUID | None = None,
-        limit: int = 50,
+        self, *, tx_id: UUID | None = None, batch_id: UUID | None = None, limit: int = 50
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1078,32 +988,26 @@ class AgentRepository:
         params.append(max(1, min(limit, 200)))
 
         async with self._pools.agent_conn() as conn:
-            rows = await (
-                await conn.execute(
-                    f"""
-                    SELECT id, batch_id, transaction_id, previous_allocations,
-                           new_allocations, actor, batch_reason, changed_at
-                    FROM finance.classification_audit
-                    {where_sql}
-                    ORDER BY changed_at DESC
-                    LIMIT %s
-                    """,  # noqa: S608
-                    params,
-                )
-            ).fetchall()
+            rows = await _fetchall(
+                conn,
+                f"""
+                SELECT id, batch_id, transaction_id, previous_allocations,
+                       new_allocations, actor, batch_reason, changed_at
+                FROM finance.classification_audit {where_sql}
+                ORDER BY changed_at DESC LIMIT %s
+                """,  # noqa: S608
+                params,
+            )
         return [_serialize_row(dict(r)) for r in rows]
 
     async def link_agent_evidence(
         self, *, transaction_id: UUID, evidence_key: str, source_account: str
     ) -> None:
         async with self._pools.agent_conn() as conn, conn.transaction():
-            await conn.execute(
-                """
-                INSERT INTO finance.evidence_links (
-                    transaction_id, evidence_key, source_account, match_method
-                )
-                VALUES (%s, %s, %s, 'agent_search')
-                ON CONFLICT (transaction_id, evidence_key) DO NOTHING
-                """,
-                (transaction_id, evidence_key, source_account),
+            await _insert_evidence_link(
+                conn,
+                transaction_id=transaction_id,
+                evidence_key=evidence_key,
+                source_account=source_account,
+                match_method="agent_search",
             )

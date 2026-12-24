@@ -1,18 +1,36 @@
-"""Unit tests for SecretVault, AgentTokenManager, readonly_http_client, and packaging parity."""
+"""Unit tests for Vault, TokenManager, HTTP guard, Auth/CSRF, Settings, Models, and Packaging."""
 
 from __future__ import annotations
 
 import stat
 import tomllib
+from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
+from pydantic import ValidationError
+from starlette.requests import Request
 
+from app.config import Settings
 from app.connectors.base import WriteMethodBlockedError, readonly_http_client
-from app.security.auth import sanitize_ingress_base_path
+from app.domain.models import AllocationInput, CategoryUpsertRequest, FlowType
+from app.runner import _ManagedUvicornServer
+from app.security.auth import ensure_same_origin_post, sanitize_ingress_base_path
 from app.security.vault import AgentTokenManager, SecretVault, VaultError
+
+
+def _fake_post_request(headers: dict[str, str]) -> Request:
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/admin/agent-token/rotate",
+        "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()],
+    }
+    return Request(scope)
 
 
 def test_vault_encrypts_at_rest_with_strict_permissions(tmp_path: Path) -> None:
@@ -49,7 +67,7 @@ def test_vault_rejects_path_traversal_namespaces(tmp_path: Path) -> None:
             vault.set_json(bad, {"x": 1})
 
 
-def test_agent_token_manager_caches_hash_and_rotates(tmp_path: Path) -> None:
+def test_agent_token_manager_caches_stat_tuple_and_rotates(tmp_path: Path) -> None:
     vault = SecretVault(tmp_path / "vault")
     mgr = AgentTokenManager(vault)
     assert not mgr.is_configured()
@@ -60,6 +78,7 @@ def test_agent_token_manager_caches_hash_and_rotates(tmp_path: Path) -> None:
     assert mgr.is_configured()
     assert mgr.verify(token)
     assert not mgr.verify(token + "x")
+    assert mgr._cached_stat is not None and len(mgr._cached_stat) == 3
 
     stored = vault.get_json(AgentTokenManager.NAMESPACE)
     assert stored is not None
@@ -72,7 +91,17 @@ def test_agent_token_manager_caches_hash_and_rotates(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_readonly_http_client_blocks_mutations_and_traversals() -> None:
+async def test_readonly_http_client_blocks_mutations_http_ports_and_empty_allowlist() -> None:
+    """Regression tests (SEC-8): fail closed on empty allowlist, plaintext http, and non-443."""
+    with pytest.raises(ValueError, match="at least one allowed host"):
+        readonly_http_client()
+
+    with pytest.raises(WriteMethodBlockedError, match="https://"):
+        readonly_http_client(base_url="http://api.enablebanking.com")
+
+    with pytest.raises(WriteMethodBlockedError, match="443"):
+        readonly_http_client(base_url="https://api.enablebanking.com:8443")
+
     with respx.mock(base_url="https://example.test") as mock_api:
         mock_api.post("/auth").mock(return_value=httpx.Response(200, json={"ok": True}))
         mock_api.get("/accounts").mock(return_value=httpx.Response(200, json=[]))
@@ -84,15 +113,17 @@ async def test_readonly_http_client_blocks_mutations_and_traversals() -> None:
             assert (await client.get("/accounts")).status_code == 200
             assert (await client.post("/auth")).status_code == 200
 
-            # Mutating verbs blocked
             with pytest.raises(WriteMethodBlockedError):
                 await client.put("/accounts/1")
             with pytest.raises(WriteMethodBlockedError):
                 await client.patch("/accounts/1")
             with pytest.raises(WriteMethodBlockedError):
                 await client.delete("/accounts/1")
+            with pytest.raises(WriteMethodBlockedError):
+                await client.get("http://example.test/accounts")
+            with pytest.raises(WriteMethodBlockedError):
+                await client.get("https://example.test:8443/accounts")
 
-            # Non-allowlisted POST, prefix spoofing, traversal, and host escape blocked (SEC-6)
             for bad_url in (
                 "/payments",
                 "/auth_transfer",
@@ -104,7 +135,90 @@ async def test_readonly_http_client_blocks_mutations_and_traversals() -> None:
                     await client.post(bad_url)
 
 
-def test_sanitize_ingress_base_path_blocks_open_redirects() -> None:
+def test_csrf_guard_blocks_same_site_and_origin_mismatch_but_allows_lan_http() -> None:
+    """Regression tests (SEC-5): block same-site/cross-site/bad Origin; allow HA OS LAN HTTP."""
+    # Allowed: same-origin fetch metadata + matching Origin
+    ensure_same_origin_post(
+        _fake_post_request(
+            {
+                "Sec-Fetch-Site": "same-origin",
+                "Origin": "https://ha.example.com",
+                "Host": "ha.example.com",
+            }
+        )
+    )
+    # Allowed: same-origin fetch metadata (even if privacy mode/extension sends Origin: null)
+    ensure_same_origin_post(
+        _fake_post_request(
+            {
+                "Sec-Fetch-Site": "same-origin",
+                "Origin": "null",
+                "Host": "127.0.0.1:8099",
+            }
+        )
+    )
+    # Allowed: LAN HTTP HA OS (no Sec-Fetch-Site, Origin matches X-Forwarded-Host)
+    ensure_same_origin_post(
+        _fake_post_request(
+            {
+                "Origin": "http://homeassistant.local:8123",
+                "Host": "172.30.32.1:8099",
+                "X-Forwarded-Host": "homeassistant.local:8123",
+            }
+        )
+    )
+
+    # Blocked: same-site (e.g. sibling port 127.0.0.1:3000 -> 127.0.0.1:8099 or sibling subdomain)
+    for bad_hdrs in (
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+        {"Origin": "null", "Host": "127.0.0.1:8099"},
+        {"Origin": "http://127.0.0.1:3000", "Host": "127.0.0.1:8099"},
+        {"Origin": "https://evil.example.com", "Host": "ha.example.com"},
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            ensure_same_origin_post(_fake_post_request(bad_hdrs))
+        assert exc_info.value.status_code == 403
+
+
+def test_settings_dsn_validation_and_model_payload_bounds() -> None:
+    """Regression tests (SEC-7, SEC-12, SIMP-7): DSN validation, no ',public', payload caps."""
+    ok = Settings(db_name="finance_prod", db_host="db.internal")
+    assert "search_path%3Dfinance" in ok.ingestor_dsn
+    assert "public" not in ok.ingestor_dsn
+
+    for bad_db in ("postgres", "homeassistant", "bad;drop", "123bad"):
+        with pytest.raises(ValidationError):
+            Settings(db_name=bad_db)
+
+    for bad_host in ("host?sslmode=disable", "u@host", "host name", "a/b"):
+        with pytest.raises(ValidationError):
+            Settings(db_host=bad_host)
+
+    with pytest.raises(ValidationError):
+        Settings(gmail_max_search_window_days=15)
+
+    # SEC-12: oversized metadata / tags / note rejected
+    with pytest.raises(ValidationError, match="maximum size"):
+        CategoryUpsertRequest(slug="big", name="Big", metadata={"blob": "x" * 9000})
+    with pytest.raises(ValidationError):
+        AllocationInput(
+            amount=Decimal("-10.00"),
+            flow_type=FlowType.EXPENSE,
+            tags=[f"t{i}" for i in range(30)],
+        )
+    with pytest.raises(ValidationError):
+        AllocationInput(
+            amount=Decimal("-10.00"),
+            flow_type=FlowType.EXPENSE,
+            category_id=uuid4(),
+            note="a" * 1001,
+        )
+
+
+def test_sanitize_ingress_base_path_and_managed_uvicorn_server() -> None:
+    import uvicorn
+
     assert (
         sanitize_ingress_base_path("/api/hassio_ingress/abc-123/") == "/api/hassio_ingress/abc-123"
     )
@@ -118,9 +232,12 @@ def test_sanitize_ingress_base_path_blocks_open_redirects() -> None:
     ):
         assert sanitize_ingress_base_path(bad) == ""
 
+    srv = _ManagedUvicornServer(uvicorn.Config(app=lambda *a: None))
+    with srv.capture_signals():
+        pass
+
 
 def test_requirements_txt_matches_pyproject_dependencies() -> None:
-    """Regression test (SIMP-8 / REL-6): keep requirements.txt in sync with pyproject.toml."""
     root = Path(__file__).resolve().parents[2]
     pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     py_deps = sorted(pyproject["project"]["dependencies"])

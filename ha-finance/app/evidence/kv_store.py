@@ -29,7 +29,21 @@ class EvidenceKVStore:
         conn.execute("PRAGMA busy_timeout=15000;")
         return conn
 
+    def _chmod_db_files(self) -> None:
+        for candidate in (
+            self._path,
+            Path(f"{self._path}-wal"),
+            Path(f"{self._path}-shm"),
+        ):
+            if candidate.is_file():
+                os.chmod(candidate, 0o600)
+
     def _init_db(self) -> None:
+        # Pre-create main DB with 0600 so SQLite clones 0600 onto -wal/-shm sidecars
+        fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        os.chmod(self._path, 0o600)
+
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
@@ -50,8 +64,7 @@ class EvidenceKVStore:
                     ON evidence_items (created_at);
                 """
             )
-        if self._path.is_file():
-            os.chmod(self._path, 0o600)
+        self._chmod_db_files()
 
     def put(self, evidence_key: str, payload: dict[str, Any]) -> None:
         source_type = str(payload.get("source_type") or "gmail_receipt")
@@ -70,17 +83,7 @@ class EvidenceKVStore:
                 """,
                 (evidence_key, source_type, account_alias, encoded, created_at),
             )
-
-    def get(self, evidence_key: str) -> dict[str, Any] | None:
-        with contextlib.closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM evidence_items WHERE evidence_key = ?",
-                (evidence_key,),
-            ).fetchone()
-        if not row:
-            return None
-        parsed = json.loads(row["payload_json"])
-        return parsed if isinstance(parsed, dict) else None
+        self._chmod_db_files()
 
     def get_many(self, evidence_keys: list[str]) -> list[dict[str, Any]]:
         if not evidence_keys:

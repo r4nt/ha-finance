@@ -13,7 +13,12 @@ from urllib.parse import quote, urlencode
 
 import httpx
 
-from app.connectors.base import extract_oauth_code_and_state, readonly_http_client
+from app.connectors.base import (
+    ALIAS_RE,
+    extract_oauth_code_and_state,
+    load_fresh_vault_map,
+    readonly_http_client,
+)
 from app.domain.models import AuthState, AuthStatus
 from app.security.vault import SecretVault
 
@@ -79,14 +84,8 @@ class GmailReadOnlyConnector:
 
     provider_name = "gmail"
 
-    def __init__(
-        self,
-        vault: SecretVault,
-        *,
-        transport: httpx.AsyncBaseTransport | None = None,
-    ) -> None:
+    def __init__(self, vault: SecretVault) -> None:
         self._vault = vault
-        self._transport = transport
         self._token_lock = asyncio.Lock()
 
     def _http(self) -> httpx.AsyncClient:
@@ -95,7 +94,6 @@ class GmailReadOnlyConnector:
         return readonly_http_client(
             allowed_post_urls=(GOOGLE_TOKEN_URL,),
             allowed_hosts=("gmail.googleapis.com", "oauth2.googleapis.com"),
-            transport=self._transport,
         )
 
     def configure_oauth_client(
@@ -117,30 +115,48 @@ class GmailReadOnlyConnector:
         stored = self._vault.get_json(GMAIL_ACCOUNTS_NAMESPACE) or {}
         return sorted(stored.keys())
 
-    def _load_fresh_pending(self) -> dict[str, Any]:
-        raw = self._vault.get_json(GMAIL_PENDING_NAMESPACE) or {}
-        cutoff = datetime.now(UTC) - _PENDING_STATE_TTL
-        fresh: dict[str, Any] = {}
-        for st, meta in raw.items():
-            try:
-                created = datetime.fromisoformat(str(meta.get("created_at", "")))
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=UTC)
-                if created >= cutoff:
-                    fresh[st] = meta
-            except ValueError:
-                continue
-        if len(fresh) != len(raw):
-            self._vault.set_json(GMAIL_PENDING_NAMESPACE, fresh)
-        return fresh
+    def list_accounts_summary(self) -> list[dict[str, Any]]:
+        """Return non-sensitive metadata for Ingress UI display (never returns tokens)."""
+        stored = self._vault.get_json(GMAIL_ACCOUNTS_NAMESPACE) or {}
+        return [
+            {
+                "alias": alias,
+                "needs_reauth": bool(acct.get("needs_reauth") or not acct.get("refresh_token")),
+                "reauth_reason": acct.get("reauth_reason") or "",
+            }
+            for alias, acct in sorted(stored.items())
+        ]
+
+    async def disconnect_account(self, account_alias: str) -> bool:
+        """Delete stored OAuth tokens for one Gmail alias from /data/vault."""
+        alias = account_alias.strip().lower()
+        async with self._token_lock:
+            accounts = dict(self._vault.get_json(GMAIL_ACCOUNTS_NAMESPACE) or {})
+            if alias not in accounts:
+                return False
+            accounts.pop(alias)
+            self._vault.set_json(GMAIL_ACCOUNTS_NAMESPACE, accounts)
+            return True
+
+    def _load_fresh_pending(self) -> dict[str, dict[str, Any]]:
+        return load_fresh_vault_map(self._vault, GMAIL_PENDING_NAMESPACE, _PENDING_STATE_TTL)
+
+    def _mark_account_needs_reauth(self, account_alias: str, reason: str) -> None:
+        accounts = self._vault.get_json(GMAIL_ACCOUNTS_NAMESPACE) or {}
+        if account_alias in accounts:
+            accounts[account_alias]["needs_reauth"] = True
+            accounts[account_alias]["reauth_reason"] = reason
+            self._vault.set_json(GMAIL_ACCOUNTS_NAMESPACE, accounts)
 
     def start_authorization(self, *, account_alias: str) -> dict[str, str]:
         cfg = self.get_oauth_client()
         if not cfg:
             raise GmailConnectorError("Configure Google OAuth client_id and client_secret first")
         alias = account_alias.strip().lower()
-        if not alias:
-            raise GmailConnectorError("account_alias is required")
+        if not ALIAS_RE.match(alias):
+            raise GmailConnectorError(
+                "account_alias must be 1-48 lowercase letters, digits, hyphens, or underscores"
+            )
 
         state = secrets.token_urlsafe(24)
         pending = self._load_fresh_pending()
@@ -176,14 +192,14 @@ class GmailReadOnlyConnector:
             raise GmailConnectorError("Gmail callback URL is missing required 'state' parameter")
 
         pending = self._load_fresh_pending()
-        alias = fallback_alias
+        alias = fallback_alias.strip().lower() if fallback_alias else None
         if state:
             if state not in pending:
                 raise GmailConnectorError("Gmail OAuth state mismatch or expired flow")
             alias = str(pending.pop(state)["account_alias"])
             self._vault.set_json(GMAIL_PENDING_NAMESPACE, pending)
-        if not alias:
-            raise GmailConnectorError("Could not determine Gmail account alias")
+        if not alias or not ALIAS_RE.match(alias):
+            raise GmailConnectorError("Could not determine valid Gmail account alias")
 
         async with self._http() as client:
             resp = await client.post(
@@ -225,6 +241,8 @@ class GmailReadOnlyConnector:
                 "expires_at": expires_at,
                 "scope": GMAIL_READONLY_SCOPE,
                 "connected_at": datetime.now(UTC).isoformat(),
+                "needs_reauth": False,
+                "reauth_reason": None,
             }
             self._vault.set_json(GMAIL_ACCOUNTS_NAMESPACE, accounts)
         return {"account_alias": alias, "scope": GMAIL_READONLY_SCOPE}
@@ -254,9 +272,12 @@ class GmailReadOnlyConnector:
                     },
                 )
                 if resp.status_code >= 400:
-                    raise GmailConnectorError(
-                        f"Gmail token refresh failed for {account_alias!r} ({resp.status_code})"
-                    )
+                    msg = f"Gmail token refresh failed for {account_alias!r} ({resp.status_code})"
+                    if resp.status_code in {400, 401, 403}:
+                        self._mark_account_needs_reauth(
+                            account_alias, f"Google refresh rejected ({resp.status_code})"
+                        )
+                    raise GmailConnectorError(msg)
                 tok = resp.json()
 
             # Reject any broadened scope if returned on refresh
@@ -277,6 +298,8 @@ class GmailReadOnlyConnector:
             latest_acct["expires_at"] = (
                 datetime.now(UTC) + timedelta(seconds=expires_in - 60)
             ).isoformat()
+            latest_acct["needs_reauth"] = False
+            latest_acct["reauth_reason"] = None
             latest_accounts[account_alias] = latest_acct
             self._vault.set_json(GMAIL_ACCOUNTS_NAMESPACE, latest_accounts)
             return str(latest_acct["access_token"])
@@ -301,17 +324,29 @@ class GmailReadOnlyConnector:
                     message="No Gmail accounts connected yet",
                 )
             ]
-        return [
-            AuthStatus(
-                provider=self.provider_name,
-                account_label=alias,
-                state=AuthState.OK if acct.get("refresh_token") else AuthState.AUTH_REQUIRED,
-                message="Connected (gmail.readonly)"
-                if acct.get("refresh_token")
-                else "Missing refresh token",
-            )
-            for alias, acct in sorted(accounts.items())
-        ]
+        statuses: list[AuthStatus] = []
+        for alias, acct in sorted(accounts.items()):
+            if acct.get("needs_reauth") or not acct.get("refresh_token"):
+                statuses.append(
+                    AuthStatus(
+                        provider=self.provider_name,
+                        account_label=alias,
+                        state=AuthState.AUTH_REQUIRED,
+                        message=str(
+                            acct.get("reauth_reason") or "Reconnect Gmail OAuth (gmail.readonly)"
+                        ),
+                    )
+                )
+            else:
+                statuses.append(
+                    AuthStatus(
+                        provider=self.provider_name,
+                        account_label=alias,
+                        state=AuthState.OK,
+                        message="Connected (gmail.readonly)",
+                    )
+                )
+        return statuses
 
     async def search_and_fetch(
         self, *, account_alias: str, query: str, max_results: int = 6
@@ -327,6 +362,11 @@ class GmailReadOnlyConnector:
                 headers=headers,
                 params={"q": query, "maxResults": clamped},
             )
+            if list_resp.status_code == 401:
+                async with self._token_lock:
+                    self._mark_account_needs_reauth(
+                        account_alias, "Gmail API rejected access token (401)"
+                    )
             if list_resp.status_code >= 400:
                 raise GmailConnectorError(f"Gmail search failed ({list_resp.status_code})")
             msg_refs = list_resp.json().get("messages") or []

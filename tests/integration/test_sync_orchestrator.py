@@ -8,6 +8,7 @@ import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import httpx
 import psycopg
@@ -15,7 +16,8 @@ import pytest
 import respx
 
 from app.config import Settings, load_settings
-from app.connectors.enable_banking import EnableBankingAuthRequiredError
+from app.connectors.base import ConnectorAuthRequiredError
+from app.connectors.fints import FinTSAuthRequiredError, FinTSConnector
 from app.connectors.gmail import (
     GMAIL_ACCOUNTS_NAMESPACE,
     GMAIL_READONLY_SCOPE,
@@ -40,15 +42,33 @@ from app.security.vault import SecretVault
 
 
 class _MockBankConnector:
-    provider_name = "enable_banking"
+    provider_name = "mock_bank"
 
-    def __init__(self, *, fail_second_account: bool = False, fail_all_auth: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_second_account: bool = False,
+        fail_all_auth: bool = False,
+        not_configured: bool = False,
+        zero_accounts_auth_required: bool = False,
+    ) -> None:
         self._fail_second = fail_second_account
         self._fail_all_auth = fail_all_auth
+        self._not_configured = not_configured
+        self._zero_accounts_auth_required = zero_accounts_auth_required
         self.requested_windows: list[tuple[str, date, date]] = []
 
     async def auth_status(self) -> list[AuthStatus]:
-        if self._fail_all_auth:
+        if self._not_configured:
+            return [
+                AuthStatus(
+                    provider=self.provider_name,
+                    account_label="app",
+                    state=AuthState.NOT_CONFIGURED,
+                    message="Not configured",
+                )
+            ]
+        if self._fail_all_auth or self._zero_accounts_auth_required:
             return [
                 AuthStatus(
                     provider=self.provider_name,
@@ -68,6 +88,8 @@ class _MockBankConnector:
         ]
 
     async def fetch_accounts(self) -> list[CanonicalAccount]:
+        if self._not_configured or self._zero_accounts_auth_required:
+            return []
         return [
             CanonicalAccount(
                 provider=self.provider_name,
@@ -105,9 +127,9 @@ class _MockBankConnector:
     ) -> list[CanonicalTransaction]:
         self.requested_windows.append((account_external_id, date_from, date_to))
         if self._fail_all_auth:
-            raise EnableBankingAuthRequiredError("Consent expired (401)")
+            raise ConnectorAuthRequiredError("Consent expired (401)")
         if self._fail_second and account_external_id == "DE12200411330123456789":
-            raise EnableBankingAuthRequiredError("comdirect consent expired (401)")
+            raise ConnectorAuthRequiredError("comdirect consent expired (401)")
         if account_external_id == "DE89370400440532013000":
             return [
                 CanonicalTransaction(
@@ -129,10 +151,13 @@ class _MockBankConnector:
 
 
 @pytest.mark.asyncio
-async def test_sync_orchestrator_end_to_end_gmail_match_and_isolation(
-    live_pg_settings: Settings, clean_pools: DualRolePools, tmp_path: Path
+async def test_sync_orchestrator_end_to_end_gmail_match_fints_and_zero_account_guards(
+    live_pg_settings: Settings,
+    clean_pools: DualRolePools,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Tests SyncOrchestrator.sync_all: partial auth failure, Gmail KV auto-match & HA alerts."""
+    """Tests SyncOrchestrator: NOT_CONFIGURED skip, 0-account auth_required, FinTS, & shutdown."""
     settings = live_pg_settings.model_copy(
         update={"data_dir": tmp_path, "supervisor_token": "sup-tok"}
     )
@@ -156,13 +181,14 @@ async def test_sync_orchestrator_end_to_end_gmail_match_and_isolation(
         },
     )
     ev_svc = EvidenceService(gmail, kv)
+    fints = FinTSConnector(vault)  # unconfigured initially -> must be skipped!
     bank = _MockBankConnector(fail_second_account=True)
     ha = HASupervisorClient(settings)
 
     orch = SyncOrchestrator(
         settings=settings,
         ingestor_repo=ingestor,
-        connectors=[bank],
+        connectors=[fints, bank],
         gmail_connector=gmail,
         evidence_service=ev_svc,
         ha_client=ha,
@@ -199,39 +225,86 @@ async def test_sync_orchestrator_end_to_end_gmail_match_and_isolation(
             "http://supervisor/core/api/services/persistent_notification/create"
         ).mock(return_value=httpx.Response(200))
 
-        # 1. Partial failure (comdirect expired) still syncs DKB & auto-matches Gmail receipt!
+        # 1. Unconfigured FinTS is skipped (no bogus sync_runs row!), mock_bank syncs cleanly
         res = await orch.sync_all(lookback_days=None)
-        assert res["enable_banking"]["status"] == "ok"
-        assert res["enable_banking"]["inserted"] == 1
-        assert res["enable_banking"]["matched_evidence"] == 1
+        assert res["fints"]["status"] == "not_configured" and res["fints"]["skipped"] is True
+        assert res["mock_bank"]["status"] == "ok"
+        assert res["mock_bank"]["inserted"] == 1
+        assert res["mock_bank"]["matched_evidence"] == 1
         assert kv.count() == 1
         assert last_sync_route.called
         assert notify_route.called
 
-        # 2. Second sync computes dynamic lookback from last successful sync_runs (14d)
-        res2 = await orch.sync_all(lookback_days=None)
-        assert res2["enable_banking"]["inserted"] == 0  # idempotent dedup
-        _, d_from, d_to = bank.requested_windows[-1]
-        assert (d_to - d_from).days == 14
+        dash = await ingestor.get_dashboard_summary()
+        assert all(r["provider"] != "fints" for r in dash["sync_runs"])
 
-        # 3. Total auth failure marks sync_runs as 'auth_required'
-        orch_expired = SyncOrchestrator(
+        # 2. Second sync computes per-account dynamic lookback (DKB -> 14d)
+        res2 = await orch.sync_all(lookback_days=None)
+        assert res2["mock_bank"]["inserted"] == 0
+        dkb_windows = [w for w in bank.requested_windows if w[0] == "DE89370400440532013000"]
+        assert (dkb_windows[-1][2] - dkb_windows[-1][1]).days == 14
+
+        # 3. PROD-6: 0 active accounts / AUTH_REQUIRED must NOT log 'ok' or advance last_sync
+        last_sync_route.reset()
+        orch_zero = SyncOrchestrator(
             settings=settings,
             ingestor_repo=ingestor,
-            connectors=[_MockBankConnector(fail_all_auth=True)],
+            connectors=[
+                _MockBankConnector(not_configured=True),
+                FinTSConnector(vault),  # also not configured
+            ],
             gmail_connector=gmail,
             evidence_service=ev_svc,
             ha_client=ha,
         )
-        res3 = await orch_expired.sync_provider("enable_banking", lookback_days=7)
-        assert res3["status"] == "auth_required"
+        res_skip = await orch_zero.sync_all()
+        assert res_skip["mock_bank"]["status"] == "not_configured"
+        assert not last_sync_route.called
 
-        # 4. Startup health & background stop_event exit cleanly
+        orch_expired_zero = SyncOrchestrator(
+            settings=settings,
+            ingestor_repo=ingestor,
+            connectors=[_MockBankConnector(zero_accounts_auth_required=True)],
+            gmail_connector=gmail,
+            evidence_service=ev_svc,
+            ha_client=ha,
+        )
+        res_exp0 = await orch_expired_zero.sync_all()
+        assert res_exp0["mock_bank"]["status"] == "auth_required"
+        assert not last_sync_route.called
+
+        # 4. FinTSConnector + FinTSAuthRequiredError handled via base ConnectorAuthRequiredError
+        fints.configure_connection(
+            preset="dkb", conn_id="dkb", user_id="u", pin="p", product_id="PID"
+        )
+        fints._update_connection_state(
+            "dkb",
+            needs_sca=False,
+            last_sca_at=datetime.now(UTC).isoformat(),
+            accounts=[{"stable_id": "DE99120300000000000001", "iban": "DE99120300000000000001"}],
+        )
+
+        async def _fake_fints_balances() -> list[BalanceSnapshot]:
+            return []
+
+        async def _fake_fints_txs(**kwargs: Any) -> list[CanonicalTransaction]:
+            raise FinTSAuthRequiredError("SCA required")
+
+        monkeypatch.setattr(fints, "fetch_balances", _fake_fints_balances)
+        monkeypatch.setattr(fints, "fetch_transactions", _fake_fints_txs)
+        res_fints = await orch.sync_provider("fints", lookback_days=7)
+        assert res_fints["status"] == "auth_required"
+
+        # 5. PROD-17: shutdown() cleanly cancels a running background sync task
+        orch._bg_task = asyncio.create_task(asyncio.sleep(60))
+        await orch.shutdown(timeout=2.0)
+        assert orch._bg_task.done()
+
+        # 6. Startup health & stop_event exit cleanly
         stop = asyncio.Event()
         stop.set()
         await orch.run_forever(stop)
 
-        # Unknown provider raises LookupError
         with pytest.raises(LookupError):
             await orch.sync_provider("nonexistent")
 
@@ -282,8 +355,8 @@ async def test_migration_checksum_drift_is_detected(
             )
 
 
-def test_migration_auto_creates_missing_database_from_roles_only(tmp_path: Path) -> None:
-    """Verify user only needs to create the two roles; ha-finance auto-creates the finance DB."""
+def test_migration_autocreate_delayed_agent_role_and_custom_role_names(tmp_path: Path) -> None:
+    """Regression tests (PROD-10, SEC-7): auto-DB, delayed agent role, & custom role names."""
     import pgserver
 
     pgdata = tmp_path / "pg_autocreate"
@@ -294,30 +367,59 @@ def test_migration_auto_creates_missing_database_from_roles_only(tmp_path: Path)
         host = str(pm.socket_dir) if pm.socket_dir else (pm.hostname or "127.0.0.1")
         port = int(pm.port or 5432)
 
-        # Only run the 2-line role creation (NO CREATE DATABASE, NO CREATE SCHEMA!)
+        # Create ONLY a custom ingestor role first (agent role NOT yet created!)
         with psycopg.connect(server.get_uri(database="postgres"), autocommit=True) as conn:
-            conn.execute("CREATE ROLE ha_finance_ingestor LOGIN CREATEDB PASSWORD 'auto_ing_pw';")
-            conn.execute("CREATE ROLE ha_finance_agent_api LOGIN PASSWORD 'auto_agt_pw';")
+            conn.execute("CREATE ROLE custom_ing LOGIN CREATEDB PASSWORD 'auto_ing_pw';")
 
         settings = Settings(
             data_dir=tmp_path / "data",
             db_host=host,
             db_port=port,
-            db_name="finance",
-            db_ingestor_user="ha_finance_ingestor",
+            db_name="finance_custom",
+            db_ingestor_user="custom_ing",
             db_ingestor_password="auto_ing_pw",
-            db_agent_user="ha_finance_agent_api",
+            db_agent_user="custom_agt",
             db_agent_password="auto_agt_pw",
         )
         applied = run_migrations(settings)
         assert applied == ["0001_initial_schema"]
 
-        # Verify BOTH roles can now connect to auto-created 'finance' DB with proper isolation
+        # Now create the custom agent role AFTER initial migrations ran and re-run run_migrations()
+        with psycopg.connect(server.get_uri(database="postgres"), autocommit=True) as conn:
+            conn.execute("CREATE ROLE custom_agt LOGIN PASSWORD 'auto_agt_pw';")
+
+        applied_second = run_migrations(settings)
+        assert applied_second == []  # no new SQL files, but grants reconciled idempotently!
+
+        # Verify custom_ing can insert tracked accounts (0002_hardening dynamic owner trigger!)
+        with psycopg.connect(settings.ingestor_dsn, autocommit=True) as ing_conn:
+            ing_conn.execute(
+                """
+                INSERT INTO finance.accounts (
+                    provider, institution_name, external_id, alias,
+                    account_type, currency, is_tracked
+                )
+                VALUES ('fints', 'DKB', 'DE89', 'DKB', 'checking', 'EUR', true)
+                """
+            )
+
+        # Verify custom_agt has least-privilege grants & is blocked from tracked mutations
         with psycopg.connect(settings.agent_dsn) as agent_conn:
             row = agent_conn.execute("SELECT COUNT(*) FROM finance.accounts").fetchone()
-            assert row == (0,)
+            assert row == (1,)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 agent_conn.execute("DELETE FROM finance.transactions")
+            agent_conn.rollback()
+            with pytest.raises(psycopg.errors.RaiseException, match="untracked_own"):
+                agent_conn.execute(
+                    """
+                    INSERT INTO finance.accounts (
+                        provider, institution_name, external_id, alias,
+                        account_type, currency, is_tracked
+                    )
+                    VALUES ('fints', 'Evil', 'DE00', 'Evil', 'checking', 'EUR', true)
+                    """
+                )
     finally:
         server.cleanup()
 
@@ -331,21 +433,3 @@ def test_migration_connect_retry_raises_on_unreachable_port() -> None:
     )
     with pytest.raises(psycopg.OperationalError):
         run_migrations(bad, max_wait_sec=0.1)
-
-
-def test_kv_store_get_and_runner_managed_server(tmp_path: Path) -> None:
-    import uvicorn
-
-    from app.runner import _ManagedUvicornServer
-
-    kv = EvidenceKVStore(tmp_path / "kv.sqlite")
-    assert kv.get("missing") is None
-    kv.put("k1", {"source_type": "gmail_receipt", "account_alias": "p", "subject": "Hi"})
-    got = kv.get("k1")
-    assert got is not None and got["subject"] == "Hi"
-    assert kv.get_many([]) == []
-
-    # Verify _ManagedUvicornServer.capture_signals is a clean no-op context manager
-    srv = _ManagedUvicornServer(uvicorn.Config(app=lambda *a: None))
-    with srv.capture_signals():
-        pass

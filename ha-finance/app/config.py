@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+_PG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+_RESERVED_DB_NAMES = frozenset({"postgres", "template0", "template1", "homeassistant"})
+_INVALID_HOST_CHARS_RE = re.compile(r"[\s@?#&]")
 
 
 class Settings(BaseModel):
@@ -16,7 +21,6 @@ class Settings(BaseModel):
     db_host: str = Field(default="77b2833f-timescaledb")
     db_port: int = Field(default=5432, ge=1, le=65535)
     db_name: str = Field(default="finance")
-    db_schema: str = Field(default="finance")
 
     db_ingestor_user: str = Field(default="ha_finance_ingestor")
     db_ingestor_password: str = Field(default="")
@@ -29,7 +33,7 @@ class Settings(BaseModel):
     gmail_match_enabled: bool = Field(default=True)
     gmail_days_before: int = Field(default=7, ge=1, le=14)
     gmail_days_after: int = Field(default=3, ge=0, le=14)
-    gmail_max_search_window_days: int = Field(default=14, ge=1, le=30)
+    gmail_max_search_window_days: int = Field(default=14, ge=1, le=14)
 
     log_level: str = Field(default="info")
 
@@ -40,6 +44,26 @@ class Settings(BaseModel):
 
     dev_mode: bool = Field(default=False)
     supervisor_token: str | None = Field(default=None)
+
+    @field_validator("db_name")
+    @classmethod
+    def _validate_db_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _PG_IDENT_RE.match(cleaned):
+            raise ValueError(f"Invalid PostgreSQL database identifier: {value!r}")
+        if cleaned.lower() in _RESERVED_DB_NAMES:
+            raise ValueError(f"Refusing reserved PostgreSQL database name: {cleaned!r}")
+        return cleaned
+
+    @field_validator("db_host")
+    @classmethod
+    def _validate_db_host(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or _INVALID_HOST_CHARS_RE.search(cleaned):
+            raise ValueError(f"Invalid PostgreSQL host: {value!r}")
+        if not cleaned.startswith("/") and "/" in cleaned:
+            raise ValueError(f"Invalid PostgreSQL hostname: {value!r}")
+        return cleaned
 
     @property
     def vault_dir(self) -> Path:
@@ -60,10 +84,10 @@ class Settings(BaseModel):
     ) -> str:
         u = quote_plus(user)
         p = quote_plus(password)
-        target_db = db_name or self.db_name
+        target_db = quote_plus(db_name or self.db_name)
         opt_parts: list[str] = []
         if include_search_path:
-            opt_parts.append(f"-csearch_path={self.db_schema},public")
+            opt_parts.append("-csearch_path=finance")
         if statement_timeout_ms is not None:
             opt_parts.append(f"-cstatement_timeout={statement_timeout_ms}")
         query_parts: list[str] = []

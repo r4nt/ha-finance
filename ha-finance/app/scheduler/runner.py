@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from app.config import Settings
-from app.connectors.base import FinancialConnector
-from app.connectors.enable_banking import EnableBankingAuthRequiredError
+from app.connectors.base import ConnectorAuthRequiredError, FinancialConnector
 from app.connectors.gmail import GmailReadOnlyConnector
 from app.db.repositories import IngestorRepository
-from app.domain.models import AuthStatus
+from app.domain.models import AuthState, AuthStatus
 from app.evidence.matcher import EvidenceService, should_auto_match_evidence
 from app.ha.supervisor import HASupervisorClient
 
@@ -51,10 +52,16 @@ class SyncOrchestrator:
         statuses.extend(await self._gmail.auth_status())
         return statuses
 
-    async def _compute_lookback_days(self, provider: str, explicit_days: int | None) -> int:
+    async def _compute_account_lookback_days(
+        self,
+        provider: str,
+        account_id: UUID,
+        explicit_days: int | None,
+        provider_last_ok: datetime | None,
+    ) -> int:
         if explicit_days is not None:
             return max(1, min(explicit_days, 365))
-        last_ok = await self._repo.get_last_successful_sync_at(provider)
+        last_ok = await self._repo.get_account_last_synced_at(account_id) or provider_last_ok
         if last_ok is None:
             return 30
         if last_ok.tzinfo is None:
@@ -70,11 +77,35 @@ class SyncOrchestrator:
         async def _runner() -> None:
             try:
                 await self.sync_all(lookback_days=lookback_days)
+            except asyncio.CancelledError:
+                logger.info("Background manual sync cancelled during shutdown")
+                raise
             except Exception:
                 logger.exception("Background manual sync failed")
 
         self._bg_task = asyncio.create_task(_runner())
         return True
+
+    async def shutdown(self, *, timeout: float = 10.0) -> None:
+        """Cancel and await any running background sync before DB pools are closed."""
+        task = self._bg_task
+        if task is None or task.done():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+            await asyncio.wait_for(task, timeout=timeout)
+
+    async def _publish_health(self, *, sync_succeeded: bool) -> None:
+        try:
+            unclassified = await self._repo.get_unclassified_count()
+            statuses = await self.collect_auth_statuses()
+            await self._ha.sync_health_to_ha(
+                unclassified_count=unclassified,
+                auth_statuses=statuses,
+                sync_succeeded=sync_succeeded,
+            )
+        except Exception:
+            logger.exception("Failed to publish health to Home Assistant")
 
     async def sync_all(self, *, lookback_days: int | None = None) -> dict[str, Any]:
         results: dict[str, Any] = {}
@@ -82,19 +113,10 @@ class SyncOrchestrator:
         for provider in self._connectors:
             res = await self.sync_provider(provider, lookback_days=lookback_days)
             results[provider] = res
-            if res.get("status") == "ok":
+            if res.get("status") == "ok" and int(res.get("accounts") or 0) > 0:
                 any_ok = True
 
-        try:
-            unclassified = await self._repo.get_unclassified_count()
-            statuses = await self.collect_auth_statuses()
-            await self._ha.sync_health_to_ha(
-                unclassified_count=unclassified,
-                auth_statuses=statuses,
-                sync_succeeded=any_ok,
-            )
-        except Exception:
-            logger.exception("Failed to publish post-sync health to Home Assistant")
+        await self._publish_health(sync_succeeded=any_ok)
         return results
 
     async def sync_provider(
@@ -105,6 +127,18 @@ class SyncOrchestrator:
             raise LookupError(f"Unknown connector provider: {provider_name}")
 
         async with self._lock:
+            statuses = await connector.auth_status()
+            if statuses and all(st.state == AuthState.NOT_CONFIGURED for st in statuses):
+                return {
+                    "provider": provider_name,
+                    "status": "not_configured",
+                    "skipped": True,
+                    "accounts": 0,
+                    "fetched": 0,
+                    "inserted": 0,
+                    "matched_evidence": 0,
+                }
+
             run_id = await self._repo.start_sync_run(provider_name)
             fetched_total = 0
             inserted_total = 0
@@ -113,11 +147,39 @@ class SyncOrchestrator:
             auth_errors = 0
 
             try:
-                days = await self._compute_lookback_days(provider_name, lookback_days)
+                provider_last_ok = (
+                    None
+                    if lookback_days is not None
+                    else await self._repo.get_last_successful_sync_at(provider_name)
+                )
                 accounts = await connector.fetch_accounts()
-                ext_to_id = {}
-                for acct in accounts:
-                    ext_to_id[acct.external_id] = await self._repo.upsert_account(acct)
+                ext_to_id = {
+                    acct.external_id: await self._repo.upsert_account(acct) for acct in accounts
+                }
+
+                if not ext_to_id:
+                    needs_auth = any(st.state == AuthState.AUTH_REQUIRED for st in statuses)
+                    final_status = "auth_required" if needs_auth else "error"
+                    err_summary = (
+                        "All configured connections require re-authentication"
+                        if needs_auth
+                        else "No active accounts available to sync"
+                    )
+                    await self._repo.finish_sync_run(
+                        run_id,
+                        status=final_status,
+                        fetched_count=0,
+                        inserted_count=0,
+                        error_summary=err_summary,
+                    )
+                    return {
+                        "provider": provider_name,
+                        "status": final_status,
+                        "accounts": 0,
+                        "fetched": 0,
+                        "inserted": 0,
+                        "matched_evidence": 0,
+                    }
 
                 for bal in await connector.fetch_balances():
                     acct_id = ext_to_id.get(bal.account_external_id)
@@ -125,17 +187,20 @@ class SyncOrchestrator:
                         await self._repo.insert_balance_snapshot(acct_id, bal)
 
                 today = date.today()
-                date_from = today - timedelta(days=days)
                 gmail_budget = _MAX_AUTO_GMAIL_MATCHES_PER_RUN
 
                 for ext_id, acct_id in ext_to_id.items():
+                    days = await self._compute_account_lookback_days(
+                        provider_name, acct_id, lookback_days, provider_last_ok
+                    )
+                    date_from = today - timedelta(days=days)
                     try:
                         txs = await connector.fetch_transactions(
                             account_external_id=ext_id,
                             date_from=date_from,
                             date_to=today,
                         )
-                    except EnableBankingAuthRequiredError as exc:
+                    except ConnectorAuthRequiredError as exc:
                         auth_errors += 1
                         account_errors.append(str(exc))
                         logger.warning("Account auth expired during sync: %s", exc)
@@ -148,6 +213,7 @@ class SyncOrchestrator:
                     fetched_total += len(txs)
                     newly_inserted = await self._repo.insert_transactions(acct_id, txs)
                     inserted_total += len(newly_inserted)
+                    await self._repo.mark_account_synced(acct_id)
 
                     if self._settings.gmail_match_enabled and newly_inserted and gmail_budget > 0:
                         matched, used = await self._match_evidence_for_rows(
@@ -163,13 +229,13 @@ class SyncOrchestrator:
                 else:
                     final_status = "ok"
 
-                err_summary = "; ".join(account_errors)[:500] if account_errors else None
+                final_err: str | None = "; ".join(account_errors)[:500] if account_errors else None
                 await self._repo.finish_sync_run(
                     run_id,
                     status=final_status,
                     fetched_count=fetched_total,
                     inserted_count=inserted_total,
-                    error_summary=err_summary,
+                    error_summary=final_err,
                 )
                 return {
                     "provider": provider_name,
@@ -231,20 +297,8 @@ class SyncOrchestrator:
                 logger.warning("Gmail evidence match failed for tx %s", row["id"], exc_info=True)
         return matched_count, queries_used
 
-    async def _publish_startup_health(self) -> None:
-        try:
-            unclassified = await self._repo.get_unclassified_count()
-            statuses = await self.collect_auth_statuses()
-            await self._ha.sync_health_to_ha(
-                unclassified_count=unclassified,
-                auth_statuses=statuses,
-                sync_succeeded=False,
-            )
-        except Exception:
-            logger.exception("Startup HA health publish failed")
-
     async def run_forever(self, stop_event: asyncio.Event) -> None:
-        await self._publish_startup_health()
+        await self._publish_health(sync_succeeded=False)
         interval_sec = max(self._settings.sync_interval_hours, 6) * 3600
         while not stop_event.is_set():
             try:

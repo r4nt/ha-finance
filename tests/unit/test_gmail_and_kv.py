@@ -21,6 +21,7 @@ from app.connectors.gmail import (
     GmailReadOnlyConnector,
     html_to_clean_text,
 )
+from app.domain.models import AuthState
 from app.evidence.kv_store import EvidenceKVStore
 from app.evidence.matcher import (
     EvidenceRateLimitError,
@@ -33,7 +34,7 @@ from app.security.vault import SecretVault
 
 
 def test_amount_variants_and_anti_exfiltration_query_guardrails() -> None:
-    """Regression test (SEC-1 / REL-14): extra_keywords stay anchored, quoted, and operator-free."""
+    """Regression tests (SEC-6): strict amount/platform anchoring, no arbitrary word OR-widening."""
     assert format_amount_variants(Decimal("-19.99")) == ["19,99", "19.99"]
     assert format_amount_variants(Decimal("-1234.56")) == [
         "1234,56",
@@ -45,7 +46,7 @@ def test_amount_variants_and_anti_exfiltration_query_guardrails() -> None:
         amount=Decimal("-12.50"), merchant_text="AMZN Mktp DE", description="Order"
     )
 
-    # SEC-1: '-' negation must be stripped and wrapped in quotes, AND anchored to tx amount/merchant
+    # Curated split-shipment merchant (Amazon) retains "amazon" anchor; negation stripped & quoted
     q_neg = build_deterministic_gmail_query(
         booked_date=date(2026, 12, 20),
         amount=Decimal("-49.90"),
@@ -58,7 +59,20 @@ def test_amount_variants_and_anti_exfiltration_query_guardrails() -> None:
     assert '"OR"' not in q_neg
     assert '"49,90"' in q_neg and '"amazon"' in q_neg
 
-    # REL-14: empty/punctuation-only extra_keywords must fall back to amount filter, never date-only
+    # SEC-6: Generic / personal counterparty ("Own comdirect" / "Manuel Mustermann") MUST NOT
+    # become an OR anchor that widens search beyond the transaction amount!
+    q_personal = build_deterministic_gmail_query(
+        booked_date=date(2026, 12, 20),
+        amount=Decimal("-1000.00"),
+        merchant_text="Own comdirect",
+        description="Internal transfer Manuel",
+        extra_keywords=["password", "salary"],
+    )
+    assert '"own"' not in q_personal
+    assert '"manuel"' not in q_personal
+    assert '"1000,00"' in q_personal and '"password"' in q_personal
+
+    # Empty/punctuation-only extra_keywords must fall back to amount filter, never date-only
     q_empty = build_deterministic_gmail_query(
         booked_date=date(2026, 12, 20),
         amount=Decimal("-49.90"),
@@ -69,7 +83,6 @@ def test_amount_variants_and_anti_exfiltration_query_guardrails() -> None:
 
 
 def test_html_extractor_handles_omitted_head_close_and_table_cells() -> None:
-    """Regression test (REL-14): HTML5 without </head> preserves body; <td> cells don't merge."""
     html = (
         "<html><head><title>Receipt</title><style>body{color:red}</style>"
         "<body><script>alert(1)</script>"
@@ -82,7 +95,6 @@ def test_html_extractor_handles_omitted_head_close_and_table_cells() -> None:
 
 
 def test_gmail_stub_plain_text_falls_back_to_html_invoice() -> None:
-    """Regression test (REL-14): short 'view in HTML' text/plain stub uses HTML body instead."""
     plain_b64 = base64.urlsafe_b64encode(b"Please view this email in HTML.").decode()
     html_b64 = base64.urlsafe_b64encode(
         b"<html><body><h1>Amazon.de Invoice</h1>"
@@ -107,13 +119,16 @@ def test_gmail_stub_plain_text_falls_back_to_html_invoice() -> None:
 
 
 @pytest.mark.asyncio
-async def test_gmail_fails_closed_on_missing_or_broad_scope(tmp_path: Path) -> None:
-    """Regression test (SEC-7): empty/missing scope and broader scopes must both be rejected."""
+async def test_gmail_fails_closed_on_bad_alias_and_scope(tmp_path: Path) -> None:
+    """Regression tests (SEC-9): reject delimiter-bearing aliases & non-readonly scopes."""
     vault = SecretVault(tmp_path / "vault")
     gmail = GmailReadOnlyConnector(vault)
     gmail.configure_oauth_client(
         client_id="cid", client_secret="csec", redirect_url="https://localhost/gmail"
     )
+
+    with pytest.raises(GmailConnectorError, match="account_alias"):
+        gmail.start_authorization(account_alias="bad:alias")
 
     for bad_scope in ("", f"{GMAIL_READONLY_SCOPE} https://www.googleapis.com/auth/gmail.send"):
         start = gmail.start_authorization(account_alias="personal")
@@ -136,8 +151,8 @@ async def test_gmail_fails_closed_on_missing_or_broad_scope(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_gmail_multi_account_isolation_rate_limit_and_refresh_lock(tmp_path: Path) -> None:
-    """Regression tests (SEC-1 / REL-9 / REL-12): vault race, account isolation, rate limiting."""
+async def test_gmail_multi_account_reauth_flag_rate_limit_and_kv_perms(tmp_path: Path) -> None:
+    """Regression tests (SEC-6, SEC-10, PROD-11): per-account rate limit, needs_reauth, 0600 KV."""
     vault = SecretVault(tmp_path / "vault")
     gmail = GmailReadOnlyConnector(vault)
     gmail.configure_oauth_client(
@@ -164,7 +179,12 @@ async def test_gmail_multi_account_isolation_rate_limit_and_refresh_lock(tmp_pat
 
     kv_path = tmp_path / "evidence_kv.sqlite"
     kv = EvidenceKVStore(kv_path)
+    assert kv.get_many([]) == []
     assert stat.S_IMODE(kv_path.stat().st_mode) == 0o600
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{kv_path}{suffix}")
+        if sidecar.is_file():
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
 
     body_b64 = base64.urlsafe_b64encode(b"Amazon.de Order: Mechanical Keyboard 49,90 EUR").decode()
 
@@ -211,9 +231,10 @@ async def test_gmail_multi_account_isolation_rate_limit_and_refresh_lock(tmp_pat
         assert "broken" in stored and "healthy" in stored
         assert stored["healthy"]["refresh_token"] == "rotated-ref"
 
-        # Broken account must NOT abort search on healthy account; rate limit enforces per-tx cap
+        # SEC-6: global budget = 3, with 2 connected accounts -> 1st call consumes 2 units,
+        # 2nd call on a DIFFERENT tx needs 2 more (2+2 > 3) and must be rate-limited!
         svc = EvidenceService(
-            gmail, kv, max_window_days=14, max_searches_per_tx_hour=1, max_searches_global_hour=10
+            gmail, kv, max_window_days=14, max_searches_per_tx_hour=4, max_searches_global_hour=3
         )
         matches = await svc.match_for_transaction(
             booked_at=date(2026, 12, 20),
@@ -225,10 +246,23 @@ async def test_gmail_multi_account_isolation_rate_limit_and_refresh_lock(tmp_pat
         assert matches[0]["evidence_key"] == "gmail:healthy:msg-42"
         assert kv.count() == 1
 
-        with pytest.raises(EvidenceRateLimitError):
+        # PROD-11: 'broken' hit 400 invalid_grant -> auth_status reports AUTH_REQUIRED for broken
+        statuses = {s.account_label: s.state for s in await gmail.auth_status()}
+        assert statuses["broken"] == AuthState.AUTH_REQUIRED
+        assert statuses["healthy"] == AuthState.OK
+
+        # 2nd search on a different tx exceeds multi-account global budget
+        with pytest.raises(EvidenceRateLimitError, match="Global hourly"):
             await svc.match_for_transaction(
                 booked_at=date(2026, 12, 20),
                 amount=Decimal("-49.90"),
                 merchant_text="AMZN Mktp DE",
-                rate_limit_tx_key="tx-1",
+                rate_limit_tx_key="tx-2",
             )
+
+    # Summary hides tokens & disconnect removes only the requested alias
+    summary = gmail.list_accounts_summary()
+    assert len(summary) == 2 and "rotated-ref" not in str(summary)
+    assert await gmail.disconnect_account("broken") is True
+    assert await gmail.disconnect_account("broken") is False
+    assert gmail.list_account_aliases() == ["healthy"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -15,6 +16,14 @@ CurrencyCode = Annotated[str, StringConstraints(min_length=3, max_length=3, to_u
 ClassifiedFilter = Literal["unclassified", "classified", "all"]
 
 _MAX_MONEY_ABS = Decimal("99999999999999.9999")
+_MAX_METADATA_JSON_BYTES = 8192
+
+
+def _validate_metadata_size(value: dict[str, Any]) -> dict[str, Any]:
+    encoded = json.dumps(value, separators=(",", ":"), default=str).encode("utf-8")
+    if len(encoded) > _MAX_METADATA_JSON_BYTES:
+        raise ValueError(f"metadata JSON exceeds maximum size of {_MAX_METADATA_JSON_BYTES} bytes")
+    return value
 
 
 class AccountType(StrEnum):
@@ -113,9 +122,9 @@ class AllocationInput(BaseModel):
     category_id: UUID | None = None
     transfer_group_id: UUID | None = None
     counterparty_account_id: UUID | None = None
-    tags: list[str] = Field(default_factory=list)
-    note: str | None = None
-    evidence_keys: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list, max_length=25)
+    note: str | None = Field(default=None, max_length=1000)
+    evidence_keys: list[str] = Field(default_factory=list, max_length=20)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("amount")
@@ -129,14 +138,33 @@ class AllocationInput(BaseModel):
         seen: list[str] = []
         for raw in values:
             cleaned = raw.strip().lower()
+            if len(cleaned) > 64:
+                raise ValueError("Each tag must be at most 64 characters")
             if cleaned and cleaned not in seen:
                 seen.append(cleaned)
         return seen
 
+    @field_validator("evidence_keys")
+    @classmethod
+    def _check_evidence_keys(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for raw in values:
+            key = raw.strip()
+            if len(key) > 160:
+                raise ValueError("Each evidence_key must be at most 160 characters")
+            if key:
+                cleaned.append(key)
+        return cleaned
+
+    @field_validator("metadata")
+    @classmethod
+    def _check_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_metadata_size(value)
+
 
 class ClassifyItemInput(BaseModel):
     tx_id: UUID
-    allocations: list[AllocationInput] = Field(min_length=1)
+    allocations: list[AllocationInput] = Field(min_length=1, max_length=50)
 
 
 class ClassifyBatchRequest(BaseModel):
@@ -149,7 +177,7 @@ class LinkTransferRequest(BaseModel):
     tx_id_a: UUID
     tx_id_b: UUID
     fee_tx_id: UUID | None = None
-    note: str | None = None
+    note: str | None = Field(default=None, max_length=500)
     dry_run: bool = False
 
 
@@ -160,6 +188,11 @@ class CategoryUpsertRequest(BaseModel):
     default_flow_type: FlowType | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     dry_run: bool = False
+
+    @field_validator("metadata")
+    @classmethod
+    def _check_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_metadata_size(value)
 
 
 class CategoryMoveRequest(BaseModel):
@@ -174,6 +207,11 @@ class UntrackedAccountUpsertRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     dry_run: bool = False
 
+    @field_validator("metadata")
+    @classmethod
+    def _check_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_metadata_size(value)
+
 
 class ListTransactionsQuery(BaseModel):
     classified: ClassifiedFilter = "unclassified"
@@ -183,8 +221,8 @@ class ListTransactionsQuery(BaseModel):
     flow_type: FlowType | None = None
     category_id: UUID | None = None
     include_descendants: bool = True
-    tag: str | None = None
-    search: str | None = None
+    tag: str | None = Field(default=None, max_length=64)
+    search: str | None = Field(default=None, max_length=200)
     limit: int = Field(default=100, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 

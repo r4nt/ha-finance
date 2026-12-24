@@ -24,10 +24,7 @@ def _is_missing_database_error(exc: psycopg.OperationalError) -> bool:
 
 
 def _ensure_database_exists(cfg: Settings, *, max_wait_sec: float = 60.0) -> bool:
-    """Create cfg.db_name via the maintenance 'postgres' DB if missing (requires CREATEDB).
-
-    Returns True if a new database was created.
-    """
+    """Create cfg.db_name via the maintenance 'postgres' DB if missing (requires CREATEDB)."""
     logger.info(
         "Database %r does not exist; attempting auto-creation as %r",
         cfg.db_name,
@@ -82,7 +79,7 @@ def _connect_or_bootstrap(cfg: Settings, *, max_wait_sec: float = 60.0) -> psyco
 
 
 def _ensure_db_grants_and_schema(conn: psycopg.Connection, cfg: Settings) -> None:
-    """Lock down database PUBLIC access, grant agent CONNECT, and create schema if owned."""
+    """Lock down database/public schema access when owned, grant agent CONNECT, create schema."""
     owner_row = conn.execute(
         "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()"
     ).fetchone()
@@ -90,6 +87,13 @@ def _ensure_db_grants_and_schema(conn: psycopg.Connection, cfg: Settings) -> Non
         conn.execute(
             sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(cfg.db_name))
         )
+        # PG 15+ lets DB owner revoke public schema; PG 14 may raise InsufficientPrivilege
+        try:
+            with conn.transaction():
+                conn.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
+        except pg_errors.InsufficientPrivilege:
+            logger.debug("Skipping REVOKE ON SCHEMA public (not owner on this PostgreSQL version)")
+
         agent_exists = conn.execute(
             "SELECT 1 FROM pg_roles WHERE rolname = %s", (cfg.db_agent_user,)
         ).fetchone()
@@ -100,13 +104,69 @@ def _ensure_db_grants_and_schema(conn: psycopg.Connection, cfg: Settings) -> Non
                     sql.Identifier(cfg.db_agent_user),
                 )
             )
+    else:
+        logger.warning(
+            "Database %r is owned by %r (not %r); skipping automatic PUBLIC lockdown — "
+            "verify REVOKE ALL ON DATABASE %s FROM PUBLIC manually.",
+            cfg.db_name,
+            str(owner_row[0]) if owner_row else "unknown",
+            cfg.db_ingestor_user,
+            cfg.db_name,
+        )
 
     schema_exists = conn.execute(
-        "SELECT 1 FROM information_schema.schemata WHERE schema_name = %s",
-        (cfg.db_schema,),
+        "SELECT 1 FROM information_schema.schemata WHERE schema_name = 'finance'"
     ).fetchone()
     if not schema_exists:
-        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(cfg.db_schema)))
+        conn.execute("CREATE SCHEMA finance")
+
+
+def _ensure_agent_grants(conn: psycopg.Connection, cfg: Settings) -> None:
+    """Idempotently reconcile least-privilege object grants for cfg.db_agent_user on every boot.
+
+    Handles both delayed agent role creation (role added after first boot) and custom
+    db_agent_user role names configured in options.json.
+    """
+    if cfg.db_agent_user == cfg.db_ingestor_user:
+        return
+    agent_exists = conn.execute(
+        "SELECT 1 FROM pg_roles WHERE rolname = %s", (cfg.db_agent_user,)
+    ).fetchone()
+    if not agent_exists:
+        logger.warning(
+            "Agent DB role %r does not exist yet; skipping agent object grants",
+            cfg.db_agent_user,
+        )
+        return
+
+    role = sql.Identifier(cfg.db_agent_user)
+    conn.execute(sql.SQL("GRANT USAGE ON SCHEMA finance TO {}").format(role))
+    conn.execute(
+        sql.SQL(
+            """
+            GRANT SELECT ON
+                finance.accounts,
+                finance.transactions,
+                finance.balance_snapshots,
+                finance.fx_rates,
+                finance.v_category_paths,
+                finance.v_spending_clean,
+                finance.v_cashflow_by_flow_type,
+                finance.v_net_worth_daily,
+                finance.v_unclassified_transactions
+            TO {}
+            """
+        ).format(role)
+    )
+    conn.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON finance.categories TO {}").format(role))
+    conn.execute(
+        sql.SQL(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON finance.transaction_allocations TO {}"
+        ).format(role)
+    )
+    conn.execute(sql.SQL("GRANT SELECT, INSERT ON finance.classification_audit TO {}").format(role))
+    conn.execute(sql.SQL("GRANT SELECT, INSERT ON finance.evidence_links TO {}").format(role))
+    conn.execute(sql.SQL("GRANT INSERT, UPDATE ON finance.accounts TO {}").format(role))
 
 
 def run_migrations(
@@ -114,7 +174,7 @@ def run_migrations(
     *,
     max_wait_sec: float = 60.0,
 ) -> list[str]:
-    """Auto-create DB if absent, then apply pending *.sql migrations inside a transaction."""
+    """Auto-create DB if absent, apply pending *.sql migrations, and reconcile role grants."""
     cfg = settings or load_settings()
     sql_files = sorted(MIGRATIONS_DIR.glob("*.sql"))
     applied_now: list[str] = []
@@ -158,6 +218,8 @@ def run_migrations(
                 (version, digest),
             )
             applied_now.append(version)
+
+        _ensure_agent_grants(conn, cfg)
 
     return applied_now
 

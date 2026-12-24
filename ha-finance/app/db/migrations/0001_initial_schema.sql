@@ -333,7 +333,7 @@ latest_per_account AS (
         SELECT s.balance, s.currency
         FROM finance.balance_snapshots s
         WHERE s.account_id = a.id
-          AND (s.captured_at AT TIME ZONE 'UTC')::date <= d.day
+          AND s.captured_at < ((d.day + 1)::timestamp AT TIME ZONE 'UTC')
         ORDER BY s.captured_at DESC
         LIMIT 1
     ) bs ON true
@@ -372,45 +372,20 @@ WHERE t.status = 'booked'
       WHERE al.transaction_id = t.id
   );
 
--- --- 5. Strict least-privilege grants & fail-closed triggers ---
--- Note: sync_runs and raw_payloads are intentionally NOT granted to ha_finance_agent_api.
+-- --- 5. Fail-closed trigger (least-privilege role grants applied idempotently by migrate.py) ---
+-- Note: sync_runs and raw_payloads are intentionally NOT granted to the agent DB role.
 
-DO $$
-BEGIN
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ha_finance_agent_api') THEN
-        GRANT USAGE ON SCHEMA finance TO ha_finance_agent_api;
-
-        -- Read-only on financial facts & analytical views
-        GRANT SELECT ON
-            finance.accounts,
-            finance.transactions,
-            finance.balance_snapshots,
-            finance.fx_rates,
-            finance.v_category_paths,
-            finance.v_spending_clean,
-            finance.v_cashflow_by_flow_type,
-            finance.v_net_worth_daily,
-            finance.v_unclassified_transactions
-        TO ha_finance_agent_api;
-
-        -- Agent-managed classification & evidence-link tables
-        GRANT SELECT, INSERT, UPDATE ON finance.categories TO ha_finance_agent_api;
-        GRANT SELECT, INSERT, UPDATE, DELETE ON finance.transaction_allocations
-            TO ha_finance_agent_api;
-        GRANT SELECT, INSERT ON finance.classification_audit TO ha_finance_agent_api;
-        GRANT SELECT, INSERT ON finance.evidence_links TO ha_finance_agent_api;
-
-        -- Allow untracked_own pseudo-accounts only (enforced fail-closed by trigger below)
-        GRANT INSERT, UPDATE ON finance.accounts TO ha_finance_agent_api;
-    END IF;
-END
-$$;
-
--- Fail-closed DB trigger: ANY non-ingestor role may ONLY insert/update untracked_own rows
 CREATE OR REPLACE FUNCTION finance.guard_agent_accounts_mutation()
 RETURNS TRIGGER AS $$
+DECLARE
+    table_owner TEXT;
 BEGIN
-    IF current_user <> 'ha_finance_ingestor' THEN
+    SELECT pg_get_userbyid(relowner)
+    INTO table_owner
+    FROM pg_class
+    WHERE oid = TG_RELID;
+
+    IF current_user <> table_owner THEN
         IF NEW.provider <> 'untracked'
            OR NEW.account_type <> 'untracked_own'
            OR NEW.is_tracked IS TRUE THEN

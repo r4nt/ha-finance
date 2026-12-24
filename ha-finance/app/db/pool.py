@@ -27,6 +27,7 @@ class DualRolePools:
             max_size=6,
             connection_class=AsyncConnection[DictRow],
             kwargs={"row_factory": dict_row},
+            check=AsyncConnectionPool.check_connection,
             open=False,
         )
         self.agent = AsyncConnectionPool(
@@ -35,6 +36,7 @@ class DualRolePools:
             max_size=6,
             connection_class=AsyncConnection[DictRow],
             kwargs={"row_factory": dict_row},
+            check=AsyncConnectionPool.check_connection,
             open=False,
         )
         await self.ingestor.open(wait=True, timeout=30.0)

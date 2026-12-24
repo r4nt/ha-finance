@@ -3,77 +3,281 @@
 {% if auth_url %}
 <div class="card" style="border-color: var(--accent);">
   <h2>Authorization Link Ready</h2>
-  <p class="muted">Open the link in a new browser tab, complete read-only approval, then paste the resulting callback URL into the matching completion form below.</p>
+  <ol style="margin: 0.4rem 0 0.75rem 1.2rem; padding: 0; font-size: 0.9rem;">
+    <li>Click <strong>Open Provider Authorization Page</strong> below and approve read-only access.</li>
+    <li>Your browser will redirect to <code>https://localhost/...</code> and show a <strong>"This site can't be reached"</strong> error page — <strong>that is expected</strong> (no public server is exposed).</li>
+    <li>Copy the <strong>full URL from that tab's address bar</strong> (<code>https://localhost/...?code=...&amp;state=...</code>) and paste it into <strong>Step B</strong> below.</li>
+  </ol>
   <a class="btn" href="{{ auth_url }}" target="_blank" rel="noopener noreferrer">Open Provider Authorization Page</a>
   <p style="margin-top:0.75rem;"><code>{{ auth_url }}</code></p>
 </div>
 {% endif %}
 
-<div class="grid">
-  <div class="card">
-    <h2>1. Enable Banking (PSD2 — DKB &amp; comdirect)</h2>
-    <p class="muted">Free Restricted/Personal Mode. Bank-enforced read-only AIS consent (up to 180 days). RSA key is encrypted inside private <code>/data/vault</code>.</p>
-    <form method="post" action="{{ base }}/reauth/enable-banking/config">
-      <label>Application ID</label>
-      <input name="application_id" value="{{ eb_app_id }}" required>
-      <label>Redirect URL (e.g. https://localhost/callback for no public exposure)</label>
-      <input name="redirect_url" value="{{ eb_redirect_url }}" required>
-      <label>RSA Private Key (PEM)</label>
-      <textarea name="private_key_pem" rows="4" placeholder="-----BEGIN PRIVATE KEY-----" required></textarea>
-      <button type="submit">Save Enable Banking App Config</button>
-    </form>
-
-    {% if eb_configured %}
-    <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
-    <h3>Connect / Renew Bank Session</h3>
-    <form method="post" action="{{ base }}/reauth/enable-banking/start">
-      <label>Bank (ASPSP Name)</label>
-      <input name="aspsp_name" placeholder="DKB or comdirect" required>
-      <label>Country</label>
-      <input name="aspsp_country" value="DE" maxlength="2" required>
-      <label>Consent Days (max 180)</label>
-      <input name="valid_days" type="number" min="1" max="180" value="180">
-      <button type="submit">Generate Bank Redirect Link</button>
-    </form>
-
-    <form method="post" action="{{ base }}/reauth/enable-banking/complete" style="margin-top:1rem;">
-      <label>Paste Callback URL (or raw code)</label>
-      <input name="callback_input" placeholder="https://localhost/callback?code=...&state=..." required>
-      <button type="submit">Complete Bank Connection</button>
-    </form>
+{% if fints_pending_tan %}
+<div class="card" style="border-color: var(--warn);">
+  <h2>FinTS 2FA / SCA Approval Required ({{ fints_pending_tan.conn_id }})</h2>
+  <p>{{ fints_pending_tan.challenge }}</p>
+  {% if fints_pending_tan.matrix_b64 and fints_pending_tan.matrix_mime %}
+    <p>
+      <img
+        src="data:{{ fints_pending_tan.matrix_mime }};base64,{{ fints_pending_tan.matrix_b64 }}"
+        alt="photoTAN Challenge Matrix"
+        style="max-width: 260px; background: #fff; padding: 8px; border-radius: 6px;"
+      >
+    </p>
+  {% endif %}
+  <form method="post" action="{{ base }}/reauth/fints/tan">
+    <input type="hidden" name="conn_id" value="{{ fints_pending_tan.conn_id }}">
+    {% if fints_pending_tan.decoupled %}
+      <p class="muted">Approve the prompt in your banking app (DKB-App / photoTAN push), then click below.</p>
+      <input type="hidden" name="tan_code" value="">
+      <button type="submit">I Approved in Banking App</button>
+    {% else %}
+      <label>TAN Code</label>
+      <input name="tan_code" placeholder="123456" autocomplete="one-time-code" required>
+      <button type="submit">Submit TAN</button>
     {% endif %}
+  </form>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>Direct FinTS 3.0 / HBCI (DKB &amp; comdirect)</h2>
+  <p class="muted">
+    Connects directly to hardcoded DKB / comdirect FinTS servers with wire-enforced read-only HBCI queries
+    (accounts, balances, booked transactions — zero payment capability). Credentials and ~90-day client state are encrypted in private <code>/data/vault</code>.
+  </p>
+
+  <div class="steps">
+    <strong>Quick Setup (4 steps):</strong>
+    <ol>
+      <li>
+        <strong>One-time FinTS Product ID (free):</strong> Since PSD2, German banks require a registered Deutsche Kreditwirtschaft (DK) <code>product_id</code>.
+        Open <a href="https://www.fints.org/de/hersteller/produktregistrierung" target="_blank" rel="noopener noreferrer">fints.org/de/hersteller/produktregistrierung</a>,
+        download the registration PDF, fill it out for your personal/self-hosted instance, and email it to <code>registrierung@hbci-zka.de</code>
+        (free; DK emails back your 25-character ID in ~1–2 weeks — reuse the same ID for both DKB and comdirect).
+      </li>
+      <li>Fill in the 5 required fields below and click <strong>Save FinTS Connection</strong>.</li>
+      <li>Click <strong>Connect / Re-Auth</strong> in the table below and approve the push / photoTAN prompt on your phone.</li>
+      <li>Open <a href="{{ base }}/">Dashboard</a> and click <strong>Sync Now</strong>.</li>
+    </ol>
   </div>
 
-  <div class="card">
-    <h2>2. Gmail Read-Only Evidence (Multi-Account)</h2>
-    <p class="muted">Strictly enforces <code>gmail.readonly</code> scope. Set Google Cloud OAuth consent screen to Production (personal click-through) so refresh tokens do not expire every 7 days.</p>
-    <form method="post" action="{{ base }}/reauth/gmail/config">
-      <label>Google OAuth Client ID</label>
-      <input name="client_id" value="{{ gmail_client_id }}" required>
-      <label>Google OAuth Client Secret</label>
-      <input name="client_secret" type="password" required>
-      <label>Redirect URL</label>
-      <input name="redirect_url" value="{{ gmail_redirect_url }}" required>
-      <button type="submit">Save Gmail OAuth Client</button>
-    </form>
+  {% if fints_connections %}
+  <table style="margin-bottom: 1rem;">
+    <thead>
+      <tr><th>Alias</th><th>Bank</th><th>BLZ</th><th>Accounts</th><th>Status</th><th>Action</th></tr>
+    </thead>
+    <tbody>
+      {% for fc in fints_connections %}
+      <tr>
+        <td><code>{{ fc.conn_id }}</code></td>
+        <td>{{ fc.institution_name }}</td>
+        <td>{{ fc.blz }}</td>
+        <td>{{ fc.account_count }}</td>
+        <td>
+          {% if fc.needs_sca %}
+            <span class="pill pill-warn">SCA needed</span>
+          {% else %}
+            <span class="pill pill-ok">Connected</span>
+          {% endif %}
+        </td>
+        <td style="display:flex; gap:0.4rem; flex-wrap:wrap;">
+          <form method="post" action="{{ base }}/reauth/fints/connect" style="margin:0;">
+            <input type="hidden" name="conn_id" value="{{ fc.conn_id }}">
+            <button type="submit" style="margin:0; padding:0.3rem 0.7rem;">Connect / Re-Auth</button>
+          </form>
+          <form method="post" action="{{ base }}/reauth/fints/disconnect" style="margin:0;">
+            <input type="hidden" name="conn_id" value="{{ fc.conn_id }}">
+            <button type="submit" class="danger" style="margin:0; padding:0.3rem 0.7rem;">Remove</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
 
-    {% if gmail_configured %}
-    <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
-    <h3>Connected Accounts: {{ gmail_aliases | join(', ') or 'none' }}</h3>
+  <form method="post" action="{{ base }}/reauth/fints/config">
+    <div class="grid">
+      <div>
+        <label>1. Bank</label>
+        <select name="preset">
+          <option value="dkb">DKB (BLZ 12030000 — fints.dkb.de)</option>
+          <option value="comdirect">comdirect (BLZ 20041133 — fints.comdirect.de)</option>
+        </select>
+        <div class="hint">Hardcoded official bank FinTS endpoint.</div>
+
+        <label>2. Connection Alias</label>
+        <input name="conn_id" placeholder="dkb" required>
+        <div class="hint">Any short lowercase label you choose, e.g. <code>dkb</code> or <code>comdirect</code>.</div>
+
+        <label>3. FinTS Product ID (from Deutsche Kreditwirtschaft)</label>
+        <input name="product_id" placeholder="25-character DK FinTS Produkt-ID" required>
+        <div class="hint">
+          Required by German banks. Free PDF form at
+          <a href="https://www.fints.org/de/hersteller/produktregistrierung" target="_blank" rel="noopener noreferrer">fints.org/de/hersteller/produktregistrierung</a>
+          (email to <code>registrierung@hbci-zka.de</code>) — reuse the same ID for both DKB and comdirect.
+        </div>
+      </div>
+
+      <div>
+        <label>4. Bank Login (User ID)</label>
+        <input name="user_id" placeholder="DKB Anmeldename or comdirect Zugangsnummer" required>
+        <div class="hint"><strong>DKB:</strong> your <em>Anmeldename</em> &middot; <strong>comdirect:</strong> your 8-digit <em>Zugangsnummer</em>.</div>
+
+        <label>5. Online-Banking PIN / Password</label>
+        <input name="pin" type="password" placeholder="Online-banking password / PIN" required>
+        <div class="hint"><strong>DKB:</strong> your <em>Passwort</em> &middot; <strong>comdirect:</strong> your 6-digit <em>PIN</em>. Encrypted locally in <code>/data/vault</code>.</div>
+      </div>
+    </div>
+
+    <details class="advanced">
+      <summary>Advanced (optional — leave blank for auto-detection)</summary>
+      <div class="grid" style="margin-top:0.5rem; margin-bottom:0.25rem;">
+        <div>
+          <label>Customer ID (Kunden-ID)</label>
+          <input name="customer_id" placeholder="Leave blank for normal personal accounts">
+          <div class="hint">Only needed for joint/business accounts with a separate Kunden-ID.</div>
+        </div>
+        <div>
+          <label>TAN Mechanism &amp; Medium</label>
+          <div style="display:flex; gap:0.5rem;">
+            <input name="tan_mechanism" placeholder="Auto (e.g. 940 DKB, 902 comdirect)">
+            <input name="tan_medium" placeholder="Auto (device name)">
+          </div>
+          <div class="hint">Leave both blank; only set if auto-detection picks the wrong TAN method.</div>
+        </div>
+      </div>
+    </details>
+
+    <button type="submit">Save FinTS Connection</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Gmail Read-Only Evidence (Multi-Account)</h2>
+  <p class="muted">
+    Connects one or more Gmail accounts strictly with <code>gmail.readonly</code> scope (enforced fail-closed on token exchange &amp; refresh — zero send/draft/delete/SMTP capability).
+    Used to match opaque bank charges (e.g. Amazon, PayPal) to item-level email receipts stored privately in <code>/data/evidence_kv.sqlite</code>.
+  </p>
+
+  <details class="advanced" {% if not gmail_configured %}open{% endif %}>
+    <summary>One-Time Setup: Google Cloud OAuth Client (do once for the whole household)</summary>
+    <div class="steps" style="margin-bottom: 0.25rem;">
+      <ol>
+        <li>
+          Open <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer">Google Cloud Console</a>,
+          create a project (e.g. <code>ha-finance</code>), and enable the
+          <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noopener noreferrer">Gmail API</a>.
+        </li>
+        <li>
+          Open <a href="https://console.cloud.google.com/auth/branding" target="_blank" rel="noopener noreferrer">Google Auth Platform &rarr; Branding</a>:
+          set App name, User support email, Developer email, plus a Home page URL, Privacy policy URL, and matching Authorized domain (a domain you own), and click <strong>Save</strong>.
+          Then open <a href="https://console.cloud.google.com/auth/audience" target="_blank" rel="noopener noreferrer">Audience</a>,
+          select <strong>External</strong>, and click <strong>Publish App</strong> (Production mode) so refresh tokens do <strong>not</strong> expire every 7 days
+          — no Google verification needed for personal use.
+        </li>
+        <li>
+          Open <a href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noopener noreferrer">Google Auth Platform &rarr; Clients</a>
+          &rarr; <strong>Create Client</strong> &rarr; Application type: <strong>Web application</strong>.
+          Under <strong>Authorized redirect URIs</strong>, add exactly <code>https://localhost/gmail-callback</code>
+          (no public domain needed).
+        </li>
+        <li>
+          Paste the generated <strong>Client ID</strong> and <strong>Client Secret</strong> below and click <strong>Save Gmail OAuth Client</strong>.
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <form method="post" action="{{ base }}/reauth/gmail/config" style="margin-top:0.75rem;">
+    <div class="grid">
+      <div>
+        <label>1. Google OAuth Client ID</label>
+        <input name="client_id" value="{{ gmail_client_id }}" placeholder="1234567890-xxxx.apps.googleusercontent.com" required>
+        <div class="hint">From Google Cloud &rarr; Clients &rarr; your Web application client.</div>
+
+        <label>2. Google OAuth Client Secret</label>
+        <input name="client_secret" type="password" placeholder="GOCSPX-..." required>
+        <div class="hint">Encrypted locally in private <code>/data/vault</code>.</div>
+      </div>
+      <div>
+        <label>3. Redirect URL</label>
+        <input name="redirect_url" value="{{ gmail_redirect_url }}" required>
+        <div class="hint">Must match the Authorized redirect URI in Google Cloud (default <code>https://localhost/gmail-callback</code> needs zero port exposure).</div>
+      </div>
+    </div>
+    <button type="submit">Save Gmail OAuth Client</button>
+  </form>
+
+  {% if gmail_configured %}
+  <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
+  <h3>Connected Gmail Accounts</h3>
+  {% if gmail_accounts %}
+  <table style="margin-bottom: 0.75rem;">
+    <thead>
+      <tr><th>Alias</th><th>Status</th><th>Action</th></tr>
+    </thead>
+    <tbody>
+      {% for ga in gmail_accounts %}
+      <tr>
+        <td><code>{{ ga.alias }}</code></td>
+        <td>
+          {% if ga.needs_reauth %}
+            <span class="pill pill-warn">Re-auth needed</span>
+            {% if ga.reauth_reason %}<span class="muted"> {{ ga.reauth_reason }}</span>{% endif %}
+          {% else %}
+            <span class="pill pill-ok">Connected (gmail.readonly)</span>
+          {% endif %}
+        </td>
+        <td>
+          <form method="post" action="{{ base }}/reauth/gmail/disconnect" style="margin:0;">
+            <input type="hidden" name="account_alias" value="{{ ga.alias }}">
+            <button type="submit" class="danger" style="margin:0; padding:0.3rem 0.7rem;">Disconnect</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div class="hint" style="margin-bottom:0.85rem;">
+    Disconnecting deletes the stored OAuth tokens from local <code>/data/vault</code> (historical synced data stays intact).
+    To also revoke access on Google's side, visit <a href="https://myaccount.google.com/connections" target="_blank" rel="noopener noreferrer">myaccount.google.com/connections</a>.
+  </div>
+  {% else %}
+  <p class="muted">No Gmail accounts connected yet.</p>
+  {% endif %}
+
+  <div class="steps">
+    <strong>How to add each Gmail account (repeat once per person / inbox — shares the same OAuth client above):</strong>
+    <ol>
+      <li><strong>Step A:</strong> Pick a short alias (e.g. <code>personal</code>, <code>wife</code>, <code>amazon_de</code>) and click <strong>Generate Gmail Read-Only Link</strong>.</li>
+      <li>Open the generated link in a tab signed into <strong>that person's Gmail account</strong>, click <em>Advanced &rarr; Go to app (unsafe)</em>, check the <strong>read-only Gmail</strong> box, and click <strong>Continue</strong>.</li>
+      <li><strong>Step B:</strong> The browser will redirect to <code>https://localhost/gmail-callback?code=...&amp;state=...</code> and show a <strong>"This site can't be reached"</strong> error page (expected!). Copy the <strong>full URL from the address bar</strong>, paste it into Step B below, and click <strong>Complete Gmail Connection</strong>.</li>
+    </ol>
+  </div>
+
+  <div class="grid">
     <form method="post" action="{{ base }}/reauth/gmail/start">
-      <label>Account Alias (e.g. personal, amazon_de, partner)</label>
+      <label>Step A: Account Alias</label>
       <input name="account_alias" placeholder="personal" required>
+      <div class="hint">Short lowercase label (e.g. <code>personal</code>, <code>wife</code>, <code>amazon_de</code>).</div>
       <button type="submit">Generate Gmail Read-Only Link</button>
     </form>
 
-    <form method="post" action="{{ base }}/reauth/gmail/complete" style="margin-top:1rem;">
-      <label>Paste Gmail Callback URL (or raw code)</label>
+    <form method="post" action="{{ base }}/reauth/gmail/complete">
+      <label>Step B: Paste Final Callback URL</label>
       <input name="callback_input" placeholder="https://localhost/gmail-callback?code=...&state=..." required>
-      <label>Fallback Alias (only if pasting raw code without state)</label>
-      <input name="fallback_alias" placeholder="optional">
+      <div class="hint">Copy the full <code>https://localhost/gmail-callback?code=...&amp;state=...</code> URL from the error tab's address bar.</div>
+      <details class="advanced">
+        <summary>Advanced (only if pasting a raw code without state)</summary>
+        <label>Fallback Alias</label>
+        <input name="fallback_alias" placeholder="Leave blank when pasting full URL">
+      </details>
       <button type="submit">Complete Gmail Connection</button>
     </form>
-    {% endif %}
   </div>
+  {% endif %}
 </div>
 {% endblock %}

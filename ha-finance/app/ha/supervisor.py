@@ -18,15 +18,9 @@ SUPERVISOR_CORE_API = "http://supervisor/core/api"
 class HASupervisorClient:
     """Thin client for HA Supervisor Core API; becomes a clean no-op outside HA OS."""
 
-    def __init__(
-        self,
-        settings: Settings,
-        *,
-        transport: httpx.AsyncBaseTransport | None = None,
-    ) -> None:
+    def __init__(self, settings: Settings) -> None:
         self._token = settings.supervisor_token
         self._enabled = bool(self._token)
-        self._transport = transport
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -34,53 +28,70 @@ class HASupervisorClient:
             "Content-Type": "application/json",
         }
 
-    async def publish_sensor(
-        self, entity_id: str, state: Any, attributes: dict[str, Any] | None = None
+    async def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        action_desc: str,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
         if not self._enabled:
             return
         try:
-            async with httpx.AsyncClient(timeout=10.0, transport=self._transport) as client:
+            if client is not None:
                 resp = await client.post(
-                    f"{SUPERVISOR_CORE_API}/states/{entity_id}",
-                    headers=self._headers(),
-                    json={"state": str(state), "attributes": attributes or {}},
+                    f"{SUPERVISOR_CORE_API}{path}", headers=self._headers(), json=payload
                 )
                 resp.raise_for_status()
+            else:
+                async with httpx.AsyncClient(timeout=10.0) as local_client:
+                    resp = await local_client.post(
+                        f"{SUPERVISOR_CORE_API}{path}", headers=self._headers(), json=payload
+                    )
+                    resp.raise_for_status()
         except Exception:
-            logger.warning("Failed to publish HA sensor %s", entity_id, exc_info=True)
+            logger.warning("Failed to %s", action_desc, exc_info=True)
 
-    async def notify_persistent(self, notification_id: str, title: str, message: str) -> None:
-        if not self._enabled:
-            return
-        try:
-            async with httpx.AsyncClient(timeout=10.0, transport=self._transport) as client:
-                resp = await client.post(
-                    f"{SUPERVISOR_CORE_API}/services/persistent_notification/create",
-                    headers=self._headers(),
-                    json={
-                        "notification_id": notification_id,
-                        "title": title,
-                        "message": message,
-                    },
-                )
-                resp.raise_for_status()
-        except Exception:
-            logger.warning("Failed to send HA persistent notification", exc_info=True)
+    async def publish_sensor(
+        self,
+        entity_id: str,
+        state: Any,
+        attributes: dict[str, Any] | None = None,
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        await self._post(
+            f"/states/{entity_id}",
+            {"state": str(state), "attributes": attributes or {}},
+            action_desc=f"publish HA sensor {entity_id}",
+            client=client,
+        )
 
-    async def dismiss_persistent(self, notification_id: str) -> None:
-        if not self._enabled:
-            return
-        try:
-            async with httpx.AsyncClient(timeout=10.0, transport=self._transport) as client:
-                resp = await client.post(
-                    f"{SUPERVISOR_CORE_API}/services/persistent_notification/dismiss",
-                    headers=self._headers(),
-                    json={"notification_id": notification_id},
-                )
-                resp.raise_for_status()
-        except Exception:
-            logger.warning("Failed to dismiss HA persistent notification", exc_info=True)
+    async def notify_persistent(
+        self,
+        notification_id: str,
+        title: str,
+        message: str,
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        await self._post(
+            "/services/persistent_notification/create",
+            {"notification_id": notification_id, "title": title, "message": message},
+            action_desc="send HA persistent notification",
+            client=client,
+        )
+
+    async def dismiss_persistent(
+        self, notification_id: str, *, client: httpx.AsyncClient | None = None
+    ) -> None:
+        await self._post(
+            "/services/persistent_notification/dismiss",
+            {"notification_id": notification_id},
+            action_desc="dismiss HA persistent notification",
+            client=client,
+        )
 
     async def sync_health_to_ha(
         self,
@@ -89,25 +100,8 @@ class HASupervisorClient:
         auth_statuses: list[AuthStatus],
         sync_succeeded: bool = False,
     ) -> None:
-        await self.publish_sensor(
-            "sensor.ha_finance_unclassified_count",
-            unclassified_count,
-            {
-                "friendly_name": "ha-finance Unclassified Transactions",
-                "icon": "mdi:tag-outline",
-                "state_class": "measurement",
-            },
-        )
-        if sync_succeeded:
-            await self.publish_sensor(
-                "sensor.ha_finance_last_sync",
-                datetime.now(UTC).isoformat(),
-                {
-                    "friendly_name": "ha-finance Last Sync",
-                    "device_class": "timestamp",
-                    "icon": "mdi:bank-transfer",
-                },
-            )
+        if not self._enabled:
+            return
 
         overall = "ok"
         alerts: list[str] = []
@@ -126,21 +120,44 @@ class HASupervisorClient:
                 overall = "expiring_soon"
                 alerts.append(f"{key}: {st.message}")
 
-        await self.publish_sensor(
-            "sensor.ha_finance_auth_status",
-            overall,
-            {
-                "friendly_name": "ha-finance Auth Status",
-                "icon": "mdi:shield-key-outline",
-                "connectors": details,
-            },
-        )
-
-        if alerts:
-            await self.notify_persistent(
-                "ha_finance_reauth",
-                "ha-finance: Re-authentication needed",
-                "\n".join(f"- {a}" for a in alerts),
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            await self.publish_sensor(
+                "sensor.ha_finance_unclassified_count",
+                unclassified_count,
+                {
+                    "friendly_name": "ha-finance Unclassified Transactions",
+                    "icon": "mdi:tag-outline",
+                    "state_class": "measurement",
+                },
+                client=client,
             )
-        else:
-            await self.dismiss_persistent("ha_finance_reauth")
+            if sync_succeeded:
+                await self.publish_sensor(
+                    "sensor.ha_finance_last_sync",
+                    datetime.now(UTC).isoformat(),
+                    {
+                        "friendly_name": "ha-finance Last Sync",
+                        "device_class": "timestamp",
+                        "icon": "mdi:bank-transfer",
+                    },
+                    client=client,
+                )
+            await self.publish_sensor(
+                "sensor.ha_finance_auth_status",
+                overall,
+                {
+                    "friendly_name": "ha-finance Auth Status",
+                    "icon": "mdi:shield-key-outline",
+                    "connectors": details,
+                },
+                client=client,
+            )
+            if alerts:
+                await self.notify_persistent(
+                    "ha_finance_reauth",
+                    "ha-finance: Re-authentication needed",
+                    "\n".join(f"- {a}" for a in alerts),
+                    client=client,
+                )
+            else:
+                await self.dismiss_persistent("ha_finance_reauth", client=client)

@@ -29,9 +29,6 @@ _OPAQUE_MERCHANT_HINTS = (
     "ebay",
 )
 _GMAIL_RESERVED_OPERATORS = frozenset({"or", "and", "not", "around"})
-_MERCHANT_STOPWORDS = frozenset(
-    {"gmbh", "sarl", "ltd", "inc", "ag", "kg", "ohg", "co", "mktp", "eu", "de", "com", "www"}
-)
 
 
 class EvidenceRateLimitError(RuntimeError):
@@ -67,16 +64,21 @@ def should_auto_match_evidence(*, amount: Decimal, merchant_text: str, descripti
     return abs(amount) >= Decimal("25.00")
 
 
-def _extract_server_merchant_token(merchant_text: str, description: str) -> str | None:
+def _extract_opaque_platform_anchor(merchant_text: str, description: str) -> str | None:
+    """Return a curated receipt-platform anchor ONLY for split-shipment/opaque merchants.
+
+    Never returns arbitrary first words (like a user's own name or 'Own') that could widen
+    on-demand Gmail queries across unrelated personal emails.
+    """
     haystack = f"{merchant_text} {description}".lower()
     if "amzn" in haystack or "amazon" in haystack:
         return "amazon"
     if "paypal" in haystack:
         return "paypal"
-    for raw in re.findall(r"[a-zA-ZäöüÄÖÜß]{3,}", merchant_text):
-        tok = str(raw).lower()
-        if tok not in _MERCHANT_STOPWORDS:
-            return tok
+    if "ebay" in haystack:
+        return "ebay"
+    if "klarna" in haystack:
+        return "klarna"
     return None
 
 
@@ -104,15 +106,15 @@ def build_deterministic_gmail_query(
     """Build a strictly date-bounded, transaction-anchored Gmail search query.
 
     Security invariant: extra_keywords can NEVER detach the query from the transaction's
-    server-derived anchor (amount variants or server-derived merchant token), and every
-    keyword is stripped of operators/negation and unconditionally double-quoted.
+    server-derived anchor (exact amount variants, or curated split-shipment platform
+    amazon/paypal/ebay/klarna), and every keyword is stripped of operators and quoted.
     """
     start = (booked_date - timedelta(days=days_before)).strftime("%Y/%m/%d")
     end = (booked_date + timedelta(days=days_after + 1)).strftime("%Y/%m/%d")
     parts = [f"after:{start}", f"before:{end}"]
 
     amount_terms = [f'"{v}"' for v in format_amount_variants(amount)]
-    merchant_tok = _extract_server_merchant_token(merchant_text, description)
+    platform_anchor = _extract_opaque_platform_anchor(merchant_text, description)
 
     sanitized_kws: list[str] = []
     if extra_keywords:
@@ -122,16 +124,15 @@ def build_deterministic_gmail_query(
                 sanitized_kws.append(quoted)
 
     if sanitized_kws:
-        # Anchor extra_keywords to either the transaction's amount OR server-derived merchant
         anchor_terms = list(amount_terms)
-        if merchant_tok:
-            anchor_terms.append(f'"{merchant_tok}"')
+        if platform_anchor:
+            anchor_terms.append(f'"{platform_anchor}"')
         parts.append("(" + " OR ".join(anchor_terms) + ")")
         parts.append("(" + " OR ".join(sanitized_kws) + ")")
     else:
         parts.append("(" + " OR ".join(amount_terms) + ")")
-        if merchant_tok in {"amazon", "paypal"}:
-            parts.append(f'"{merchant_tok}"')
+        if platform_anchor in {"amazon", "paypal"}:
+            parts.append(f'"{platform_anchor}"')
 
     return " ".join(parts)
 
@@ -154,18 +155,21 @@ class EvidenceService:
         self._kv = kv_store
         self._default_days_before = default_days_before
         self._default_days_after = default_days_after
-        self._max_window_days = max_window_days
+        self._max_window_days = min(max(max_window_days, 1), 14)
         self._max_per_tx_hour = max_searches_per_tx_hour
         self._max_global_hour = max_searches_global_hour
         self._global_hits: deque[float] = deque()
         self._per_tx_hits: dict[str, deque[float]] = {}
 
-    def _enforce_rate_limit(self, tx_key: str) -> None:
+    def _enforce_rate_limit(self, tx_key: str, *, account_count: int = 1) -> None:
         now = time.monotonic()
         cutoff = now - 3600.0
+        units = max(1, account_count)
 
         while self._global_hits and self._global_hits[0] < cutoff:
             self._global_hits.popleft()
+        if self._global_hits and len(self._global_hits) + units > self._max_global_hour:
+            raise EvidenceRateLimitError("Global hourly Gmail evidence search limit exceeded")
         if len(self._global_hits) >= self._max_global_hour:
             raise EvidenceRateLimitError("Global hourly Gmail evidence search limit exceeded")
 
@@ -177,7 +181,8 @@ class EvidenceService:
                 f"Per-transaction hourly Gmail search limit exceeded for {tx_key}"
             )
 
-        self._global_hits.append(now)
+        for _ in range(units):
+            self._global_hits.append(now)
         tx_q.append(now)
 
     async def match_for_transaction(
@@ -199,7 +204,7 @@ class EvidenceService:
             return []
 
         if rate_limit_tx_key is not None:
-            self._enforce_rate_limit(rate_limit_tx_key)
+            self._enforce_rate_limit(rate_limit_tx_key, account_count=len(aliases))
 
         b_date = booked_at.date() if isinstance(booked_at, datetime) else booked_at
         d_before = min(
@@ -214,8 +219,8 @@ class EvidenceService:
         # Validate keywords via shared EvidenceSearchRequest guardrail (covers both REST & MCP)
         validated = EvidenceSearchRequest(
             keywords=extra_keywords or [],
-            days_before=min(d_before, 14),
-            days_after=min(d_after, 14),
+            days_before=d_before,
+            days_after=d_after,
             max_per_account=max(1, min(max_per_account, 10)),
         )
 
