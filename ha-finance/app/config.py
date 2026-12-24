@@ -54,28 +54,42 @@ class Settings(BaseModel):
         user: str,
         password: str,
         *,
+        db_name: str | None = None,
+        include_search_path: bool = True,
         statement_timeout_ms: int | None = None,
     ) -> str:
         u = quote_plus(user)
         p = quote_plus(password)
-        opts = f"-csearch_path={self.db_schema},public"
+        target_db = db_name or self.db_name
+        opt_parts: list[str] = []
+        if include_search_path:
+            opt_parts.append(f"-csearch_path={self.db_schema},public")
         if statement_timeout_ms is not None:
-            opts += f" -cstatement_timeout={statement_timeout_ms}"
-        encoded_opts = quote_plus(opts)
+            opt_parts.append(f"-cstatement_timeout={statement_timeout_ms}")
+        query_parts: list[str] = []
         if self.db_host.startswith("/"):
-            h = quote_plus(self.db_host)
-            return (
-                f"postgresql://{u}:{p}@/{self.db_name}"
-                f"?host={h}&port={self.db_port}&options={encoded_opts}"
-            )
-        return (
-            f"postgresql://{u}:{p}@{self.db_host}:{self.db_port}/{self.db_name}"
-            f"?options={encoded_opts}"
-        )
+            query_parts.append(f"host={quote_plus(self.db_host)}")
+            query_parts.append(f"port={self.db_port}")
+            base = f"postgresql://{u}:{p}@/{target_db}"
+        else:
+            base = f"postgresql://{u}:{p}@{self.db_host}:{self.db_port}/{target_db}"
+        if opt_parts:
+            query_parts.append(f"options={quote_plus(' '.join(opt_parts))}")
+        return f"{base}?{'&'.join(query_parts)}" if query_parts else base
 
     @property
     def ingestor_dsn(self) -> str:
         return self._build_dsn(self.db_ingestor_user, self.db_ingestor_password)
+
+    @property
+    def ingestor_maintenance_dsn(self) -> str:
+        """Connect to the maintenance 'postgres' DB to auto-create db_name on first boot."""
+        return self._build_dsn(
+            self.db_ingestor_user,
+            self.db_ingestor_password,
+            db_name="postgres",
+            include_search_path=False,
+        )
 
     @property
     def agent_dsn(self) -> str:

@@ -282,6 +282,46 @@ async def test_migration_checksum_drift_is_detected(
             )
 
 
+def test_migration_auto_creates_missing_database_from_roles_only(tmp_path: Path) -> None:
+    """Verify user only needs to create the two roles; ha-finance auto-creates the finance DB."""
+    import pgserver
+
+    pgdata = tmp_path / "pg_autocreate"
+    server = pgserver.get_server(pgdata, cleanup_mode="delete")
+    try:
+        pm = server.get_postmaster_info()
+        assert pm is not None
+        host = str(pm.socket_dir) if pm.socket_dir else (pm.hostname or "127.0.0.1")
+        port = int(pm.port or 5432)
+
+        # Only run the 2-line role creation (NO CREATE DATABASE, NO CREATE SCHEMA!)
+        with psycopg.connect(server.get_uri(database="postgres"), autocommit=True) as conn:
+            conn.execute("CREATE ROLE ha_finance_ingestor LOGIN CREATEDB PASSWORD 'auto_ing_pw';")
+            conn.execute("CREATE ROLE ha_finance_agent_api LOGIN PASSWORD 'auto_agt_pw';")
+
+        settings = Settings(
+            data_dir=tmp_path / "data",
+            db_host=host,
+            db_port=port,
+            db_name="finance",
+            db_ingestor_user="ha_finance_ingestor",
+            db_ingestor_password="auto_ing_pw",
+            db_agent_user="ha_finance_agent_api",
+            db_agent_password="auto_agt_pw",
+        )
+        applied = run_migrations(settings)
+        assert applied == ["0001_initial_schema"]
+
+        # Verify BOTH roles can now connect to auto-created 'finance' DB with proper isolation
+        with psycopg.connect(settings.agent_dsn) as agent_conn:
+            row = agent_conn.execute("SELECT COUNT(*) FROM finance.accounts").fetchone()
+            assert row == (0,)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                agent_conn.execute("DELETE FROM finance.transactions")
+    finally:
+        server.cleanup()
+
+
 def test_migration_connect_retry_raises_on_unreachable_port() -> None:
     bad = Settings(
         db_host="127.0.0.1",

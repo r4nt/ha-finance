@@ -1,4 +1,4 @@
-"""Pure-psycopg forward-only SQL migration runner with Postgres readiness backoff."""
+"""Pure-psycopg forward-only SQL migration runner with auto-DB creation and readiness backoff."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 
 import psycopg
+from psycopg import errors as pg_errors
+from psycopg import sql
 
 from app.config import Settings, load_settings
 
@@ -16,14 +18,49 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 _MIGRATION_LOCK_KEY = 9482716354
 
 
-def _connect_with_retry(dsn: str, *, max_wait_sec: float = 60.0) -> psycopg.Connection:
+def _is_missing_database_error(exc: psycopg.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "does not exist" in msg and "database" in msg
+
+
+def _ensure_database_exists(cfg: Settings, *, max_wait_sec: float = 60.0) -> bool:
+    """Create cfg.db_name via the maintenance 'postgres' DB if missing (requires CREATEDB).
+
+    Returns True if a new database was created.
+    """
+    logger.info(
+        "Database %r does not exist; attempting auto-creation as %r",
+        cfg.db_name,
+        cfg.db_ingestor_user,
+    )
+    with _connect_with_retry(
+        cfg.ingestor_maintenance_dsn, max_wait_sec=max_wait_sec, autocommit=True
+    ) as maint_conn:
+        try:
+            maint_conn.execute(
+                sql.SQL("CREATE DATABASE {} OWNER {}").format(
+                    sql.Identifier(cfg.db_name),
+                    sql.Identifier(cfg.db_ingestor_user),
+                )
+            )
+            logger.info("Created PostgreSQL database %r", cfg.db_name)
+            return True
+        except pg_errors.DuplicateDatabase:
+            return False
+
+
+def _connect_with_retry(
+    dsn: str, *, max_wait_sec: float = 60.0, autocommit: bool = False
+) -> psycopg.Connection:
     """Wait for PostgreSQL readiness with bounded exponential backoff (HA OS boot race)."""
     deadline = time.monotonic() + max(0.0, max_wait_sec)
     delay = 0.5
     while True:
         try:
-            return psycopg.connect(dsn)
-        except psycopg.OperationalError:
+            return psycopg.connect(dsn, autocommit=autocommit)
+        except psycopg.OperationalError as exc:
+            if _is_missing_database_error(exc):
+                raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise
@@ -33,21 +70,58 @@ def _connect_with_retry(dsn: str, *, max_wait_sec: float = 60.0) -> psycopg.Conn
             delay = min(delay * 2.0, 5.0)
 
 
+def _connect_or_bootstrap(cfg: Settings, *, max_wait_sec: float = 60.0) -> psycopg.Connection:
+    """Connect to cfg.db_name, auto-creating the database first if it does not exist yet."""
+    try:
+        return _connect_with_retry(cfg.ingestor_dsn, max_wait_sec=max_wait_sec)
+    except psycopg.OperationalError as exc:
+        if not _is_missing_database_error(exc):
+            raise
+        _ensure_database_exists(cfg, max_wait_sec=max_wait_sec)
+        return _connect_with_retry(cfg.ingestor_dsn, max_wait_sec=max_wait_sec)
+
+
+def _ensure_db_grants_and_schema(conn: psycopg.Connection, cfg: Settings) -> None:
+    """Lock down database PUBLIC access, grant agent CONNECT, and create schema if owned."""
+    owner_row = conn.execute(
+        "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()"
+    ).fetchone()
+    if owner_row and str(owner_row[0]) == cfg.db_ingestor_user:
+        conn.execute(
+            sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(cfg.db_name))
+        )
+        agent_exists = conn.execute(
+            "SELECT 1 FROM pg_roles WHERE rolname = %s", (cfg.db_agent_user,)
+        ).fetchone()
+        if agent_exists:
+            conn.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier(cfg.db_name),
+                    sql.Identifier(cfg.db_agent_user),
+                )
+            )
+
+    schema_exists = conn.execute(
+        "SELECT 1 FROM information_schema.schemata WHERE schema_name = %s",
+        (cfg.db_schema,),
+    ).fetchone()
+    if not schema_exists:
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(cfg.db_schema)))
+
+
 def run_migrations(
     settings: Settings | None = None,
     *,
     max_wait_sec: float = 60.0,
 ) -> list[str]:
-    """Apply pending *.sql migrations in lexical order inside per-file transactions."""
+    """Auto-create DB if absent, then apply pending *.sql migrations inside a transaction."""
     cfg = settings or load_settings()
     sql_files = sorted(MIGRATIONS_DIR.glob("*.sql"))
     applied_now: list[str] = []
 
-    with (
-        _connect_with_retry(cfg.ingestor_dsn, max_wait_sec=max_wait_sec) as conn,
-        conn.transaction(),
-    ):
+    with _connect_or_bootstrap(cfg, max_wait_sec=max_wait_sec) as conn, conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (_MIGRATION_LOCK_KEY,))
+        _ensure_db_grants_and_schema(conn, cfg)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS finance.schema_migrations (
