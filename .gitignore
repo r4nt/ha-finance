@@ -1,0 +1,63 @@
+# Strictly exclude all financial data, credentials, tokens, and exports
+data/
+private/
+secrets/
+credentials/
+tokens/
+exports/
+statements/
+invoices/
+cache/
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*secret*
+*token*
+*credentials*.json
+client_secret*.json
+
+# Bank, brokerage, Amazon & email exports / databases
+*.csv
+*.tsv
+*.ofx
+*.qfx
+*.qif
+*.mt940
+*.sta
+*.xml
+*.pdf
+*.eml
+*.mbox
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sql
+*.dump
+
+# Language & build artifacts
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+dist/
+build/
+target/
+
+# OS & editor files
+*.log
+.DS_Store
+Thumbs.db
+*.local
