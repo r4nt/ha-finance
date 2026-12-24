@@ -1,0 +1,45 @@
+name: ha-finance
+version: "0.1.0"
+slug: ha-finance
+description: Strictly read-only banking and Gmail receipt ingestion into PostgreSQL with a scoped Agent REST/MCP API.
+url: https://github.com/r4nt/ha-finance
+arch:
+  - amd64
+  - aarch64
+startup: services
+boot: auto
+init: false
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:bank-outline
+panel_title: Finance
+homeassistant_api: true
+# NOTE: No host 'ports:' are published intentionally.
+# The Agent REST/MCP API listens only on internal container port 8080,
+# reachable solely over the internal hassio Docker network with AGENT_TOKEN.
+options:
+  db_host: "77b2833f-timescaledb"
+  db_port: 5432
+  db_name: "finance"
+  db_ingestor_user: "ha_finance_ingestor"
+  db_ingestor_password: ""
+  db_agent_user: "ha_finance_agent_api"
+  db_agent_password: ""
+  sync_interval_hours: 12
+  gmail_match_enabled: true
+  gmail_days_before: 7
+  gmail_days_after: 3
+  log_level: "info"
+schema:
+  db_host: str
+  db_port: port
+  db_name: str
+  db_ingestor_user: str
+  db_ingestor_password: password
+  db_agent_user: str
+  db_agent_password: password
+  sync_interval_hours: int(6,168)
+  gmail_match_enabled: bool
+  gmail_days_before: int(1,14)
+  gmail_days_after: int(0,14)
+  log_level: list(debug|info|warning|error)

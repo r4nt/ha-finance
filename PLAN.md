@@ -70,17 +70,17 @@ flowchart LR
    * `ha-finance` exposes the Agent API on an internal container port (`:8080`, **not** published to host/LAN), reachable only over the internal `hassio` Docker network with `Authorization: Bearer <AGENT_TOKEN>`.
    * The Agent API **cannot** access `/admin/*` or `/auth/*` (Ingress-only), cannot read secrets, cannot mutate raw transactions/balances/positions, and cannot dump arbitrary emails (on-demand Gmail search is strictly bounded to a specific `tx_id` and date window).
    * The core contains **zero LLM, prompt, or confidence-scoring logic** — keeping the security-critical codebase small and auditable.
-4. **PostgreSQL / TimescaleDB Isolation (Dual-Role Enforcement)**
-   * Dedicated `finance` database on the existing **Expaso TimescaleDB** add-on (`77b2833f-timescaledb`), with `timescaledb` enabled.
+4. **PostgreSQL Isolation (Dual-Role Enforcement, Pure Standard SQL)**
+   * Dedicated `finance` database hosted on your existing **Expaso TimescaleDB / PostgreSQL** add-on (`77b2833f-timescaledb`) — using **pure standard PostgreSQL** (no TimescaleDB extension or hypertables required, ensuring 100% parity with local `pgserver` testing and trouble-free Postgres upgrades).
    * **Two restricted Postgres roles** scoped exclusively to `finance` (zero access to Home Assistant's `homeassistant` database):
-     * `ha_finance_ingestor` — used only by deterministic ingestion workers; can insert into immutable fact tables (`accounts`, `raw_payloads`, `transactions`, `brokerage_events`, `brokerage_tax_lines`, hypertables).
+     * `ha_finance_ingestor` — used only by deterministic ingestion workers; can insert into immutable fact tables (`accounts`, `raw_payloads`, `transactions`, `brokerage_events`, `brokerage_tax_lines`, timeline tables).
      * `ha_finance_agent_api` — used exclusively by the Agent REST/MCP routes; granted **`SELECT`-only** on all fact & brokerage tables, and **`INSERT`/`UPDATE` only** on `categories`, `transaction_allocations`, `classification_audit`, and `untracked_own` accounts. Even a bug in the Agent API handler is physically blocked by Postgres from modifying ingested facts.
 
 ---
 
-## 2. Database Schema Design (`finance` DB)
+## 2. Database Schema Design (`finance` DB — Pure PostgreSQL)
 
-> **Key TimescaleDB Design Rule:** PostgreSQL/TimescaleDB does not permit foreign keys *referencing into* a hypertable. Therefore, **relational ledger & classification tables** (`accounts`, `transactions`, `categories`, `transaction_allocations`, `classification_audit`) are standard B-tree indexed Postgres tables (preserving strict FK integrity for splits, transfers, and audits), while **append-only timeline tables** (`balance_snapshots`, `position_snapshots`, `fx_rates`, `security_prices`) are **TimescaleDB hypertables** (enabling `time_bucket_gapfill`, compression, and fast net-worth queries).
+> **Design Note:** Personal finance timelines stay well under 1M rows (~100 MB over 30 years), so pure standard PostgreSQL with B-tree indexes and standard SQL `generate_series` + `LATERAL` views gives single-digit-millisecond performance, full foreign-key integrity everywhere, effortless HA Postgres upgrades, and 100% dev/prod parity via embedded `pgserver` in `pytest` — while running directly on your existing Expaso Postgres/TimescaleDB add-on.
 
 ### 2.1 Immutable Financial Facts & Sync Metadata
 
@@ -95,9 +95,9 @@ flowchart LR
 | `brokerage_events` | Relational | Immutable security & corporate-action facts written strictly by **deterministic API & PDF parsers** (`ha_finance_ingestor`, never by the agent): `id UUID`, `account_id FK`, `cash_transaction_id UUID REFERENCES transactions(id)` (nullable for non-cash events like stock splits or depot transfers), `event_type` (`buy`, `sell`, `dividend`, `distribution`, `interest`, `vorabpauschale`, `tax_adjustment`, `split`, `spinoff`, `merger`, `transfer_in`, `transfer_out`, `fee`, `fx_conversion`), `isin`, `wkn`, `ticker`, `quantity NUMERIC(20,8)`, `unit_price NUMERIC(18,6)`, `gross_amount NUMERIC(18,4)`, `net_amount NUMERIC(18,4)`, `fees NUMERIC(18,4)`, `trade_currency CHAR(3)`, `settlement_currency CHAR(3)`, `fx_rate NUMERIC(18,8)`, `trade_date DATE`, `settlement_date DATE`, `tax_year SMALLINT`, `realized_gain_loss NUMERIC(18,4)`, `dedup_key TEXT`, `raw_payload_id FK`, `source_doc_key TEXT` (pointer to raw PDF in `/data/evidence_kv.sqlite` if parsed from PDF). Deterministic parsers enforce `gross ± fees ± SUM(cash_tax_lines) == net_amount` (and exact match to `cash_transaction_id.amount` when cash-linked). |
 | `brokerage_tax_lines` | Relational | 1-to-many normalized German/US tax breakdown per `brokerage_event`: `id UUID`, `brokerage_event_id UUID REFERENCES brokerage_events(id)`, `tax_type` (`withholding_tax`, `capital_gains_tax`, `solidarity_surcharge`, `church_tax`, `vorabpauschale_tax`, `tax_refund`, `exemption_used`, `loss_pool_delta`), `jurisdiction CHAR(2)` (`DE`, `US`, etc.), `amount NUMERIC(18,4)`, `currency CHAR(3)`, `taxable_base NUMERIC(18,4)`, `rate NUMERIC(8,6)`, `teilfreistellung_rate NUMERIC(8,6)`. Enables direct SQL tax-year rollups (`SUM(amount) GROUP BY tax_year, jurisdiction, tax_type`). |
 
-### 2.2 Time-Series Hypertables (TimescaleDB)
+### 2.2 Append-Only Time-Series Tables (B-Tree Indexed Standard Postgres)
 
-| Hypertable | Time Column | Key Columns & Purpose |
+| Table | Time Column | Key Columns & Purpose |
 | :--- | :--- | :--- |
 | `balance_snapshots` | `captured_at` | `account_id`, `balance NUMERIC(18,4)`, `available_balance NUMERIC(18,4)`, `currency CHAR(3)`, `source` |
 | `position_snapshots` | `captured_at` | `account_id`, `isin`, `wkn`, `ticker`, `name`, `quantity NUMERIC(20,8)`, `unit_price NUMERIC(18,6)`, `market_value NUMERIC(18,4)`, `cost_basis NUMERIC(18,4)`, `currency CHAR(3)` |
@@ -118,7 +118,7 @@ flowchart LR
 * `v_category_paths`: recursive CTE resolving full hierarchical paths (`Living > Housing > Utilities`) at any depth.
 * `v_spending_clean`: joins `transactions` + `transaction_allocations` + `v_category_paths` + `fx_rates`, filtering strictly to `flow_type = 'expense'` (so internal transfers, PayPal funding legs, and €100k moves to an untracked Trade Republic account never distort spending).
 * `v_cashflow_by_flow_type`: monthly rollups grouped by `flow_type`, category path, and tags.
-* `v_net_worth_daily`: TimescaleDB `time_bucket_gapfill` + `locf` combining `balance_snapshots` and `position_snapshots` converted to EUR.
+* `v_net_worth_daily`: standard SQL `generate_series` + `LATERAL` carry-forward combining `balance_snapshots` converted to EUR via `fx_rates`.
 * `v_tax_summary_annual`: rollups over `brokerage_events` + `brokerage_tax_lines` grouped by `tax_year`, `jurisdiction`, `tax_type`, and `account_id` (Abgeltungsteuer, SolZ, Quellensteuer, Vorabpauschale, Freistellungsauftrag).
 * `v_unclassified_transactions`: transactions currently having zero rows in `transaction_allocations`.
 

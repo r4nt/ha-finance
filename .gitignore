@@ -41,11 +41,14 @@ client_secret*.json
 *.sqlite3-wal
 *.sqlite3-shm
 *.sql
+!docs/timescaledb-setup.sql
+!ha-finance/app/db/migrations/*.sql
 *.dump
 
 # Language & build artifacts
 __pycache__/
 *.pyc
+*.egg-info/
 .venv/
 venv/
 .pytest_cache/

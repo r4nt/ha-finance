@@ -1,0 +1,46 @@
+# Local development stack (TimescaleDB + ha-finance)
+# Never store real financial credentials or exports in this repo.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: dev_postgres_password
+      POSTGRES_DB: finance
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - ./docs/timescaledb-setup.sql:/docker-entrypoint-initdb.d/01-setup.sql:ro
+      - pg_dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d finance"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ha-finance:
+    build:
+      context: ./ha-finance
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HA_FINANCE_DATA_DIR: /data
+      HA_FINANCE_DB_HOST: postgres
+      HA_FINANCE_DB_PORT: "5432"
+      HA_FINANCE_DB_NAME: finance
+      HA_FINANCE_DB_INGESTOR_USER: ha_finance_ingestor
+      HA_FINANCE_DB_INGESTOR_PASSWORD: change_me_ingestor
+      HA_FINANCE_DB_AGENT_USER: ha_finance_agent_api
+      HA_FINANCE_DB_AGENT_PASSWORD: change_me_agent
+      HA_FINANCE_DEV_MODE: "true"
+    ports:
+      - "127.0.0.1:8099:8099"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - haf_dev_data:/data
+
+volumes:
+  pg_dev_data:
+  haf_dev_data:

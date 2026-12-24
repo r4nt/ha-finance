@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>Scoped Agent API &amp; MCP Token</h2>
+  <p class="muted">
+    The Agent REST + MCP API listens only on internal container port <code>:{{ agent_port }}</code>
+    (reachable from your protected HA Terminal add-on on the internal <code>hassio</code> Docker network,
+    never exposed to the host/LAN). It uses the restricted <code>ha_finance_agent_api</code> Postgres role
+    and cannot access credentials, admin routes, or mutate raw ledger facts.
+  </p>
+
+  {% if new_token %}
+  <div class="alert alert-ok">
+    <strong>New AGENT_TOKEN (copy now — shown once):</strong><br>
+    <code>{{ new_token }}</code>
+  </div>
+  {% endif %}
+
+  <p>
+    Status:
+    {% if token_configured %}
+      <span class="pill pill-ok">Configured (prefix {{ token_prefix }}...)</span>
+    {% else %}
+      <span class="pill pill-warn">Not generated yet</span>
+    {% endif %}
+  </p>
+  <form method="post" action="{{ base }}/admin/agent-token/rotate">
+    <button type="submit">{% if token_configured %}Rotate AGENT_TOKEN{% else %}Generate AGENT_TOKEN{% endif %}</button>
+  </form>
+
+  <div style="margin-top:1rem;">
+    <h3>Claude / MCP Connection Example (inside Protection Mode = ON Terminal)</h3>
+    <p class="muted">REST base: <code>http://&lt;addon-slug&gt;:{{ agent_port }}/api/v1</code> &nbsp;|&nbsp; MCP Streamable HTTP: <code>http://&lt;addon-slug&gt;:{{ agent_port }}/mcp</code></p>
+    <p class="muted">Header: <code>Authorization: Bearer $HA_FINANCE_AGENT_TOKEN</code></p>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Classification Audit Batches &amp; One-Click Rollback</h2>
+  <table>
+    <thead>
+      <tr><th>Changed At</th><th>Batch ID</th><th>Actor</th><th>Reason</th><th class="num">Txs</th><th>Action</th></tr>
+    </thead>
+    <tbody>
+      {% for b in audit_batches %}
+      <tr>
+        <td class="muted">{{ b.changed_at }}</td>
+        <td><code>{{ b.batch_id }}</code></td>
+        <td>{{ b.actor }}</td>
+        <td>{{ b.batch_reason }}</td>
+        <td class="num">{{ b.tx_count }}</td>
+        <td>
+          {% if b.superseded %}
+            <span class="pill pill-warn">Superseded</span>
+          {% else %}
+            <form method="post" action="{{ base }}/admin/rollback/{{ b.batch_id }}" style="margin:0;">
+              <button type="submit" class="danger" style="margin:0; padding:0.3rem 0.65rem;">Rollback</button>
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">No classification batches recorded yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

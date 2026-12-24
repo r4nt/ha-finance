@@ -1,0 +1,255 @@
+"""Deterministic transaction -> Gmail receipt matcher with strict anti-exfiltration guardrails."""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from collections import deque
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+from app.connectors.gmail import GmailConnectorError, GmailReadOnlyConnector
+from app.domain.models import EvidenceSearchRequest
+from app.evidence.kv_store import EvidenceKVStore
+
+logger = logging.getLogger(__name__)
+
+_OPAQUE_MERCHANT_HINTS = (
+    "amzn",
+    "amazon",
+    "paypal",
+    "apple.com",
+    "klarna",
+    "stripe",
+    "adyen",
+    "sumup",
+    "google *",
+    "ebay",
+)
+_GMAIL_RESERVED_OPERATORS = frozenset({"or", "and", "not", "around"})
+_MERCHANT_STOPWORDS = frozenset(
+    {"gmbh", "sarl", "ltd", "inc", "ag", "kg", "ohg", "co", "mktp", "eu", "de", "com", "www"}
+)
+
+
+class EvidenceRateLimitError(RuntimeError):
+    """Raised when on-demand agent Gmail searches exceed sliding-window rate limits."""
+
+
+def format_amount_variants(amount: Decimal) -> list[str]:
+    """Generate German and US amount strings (e.g. '19,99', '19.99', '1.234,56', '1,234.56')."""
+    abs_amt = abs(amount).quantize(Decimal("0.01"))
+    us_plain = f"{abs_amt:.2f}"
+    de_plain = us_plain.replace(".", ",")
+    variants = [de_plain, us_plain]
+
+    if abs_amt >= Decimal("1000.00"):
+        us_grouped = f"{abs_amt:,.2f}"
+        de_grouped = us_grouped.replace(",", "_").replace(".", ",").replace("_", ".")
+        variants.extend([de_grouped, us_grouped])
+
+    seen: list[str] = []
+    for v in variants:
+        if v not in seen:
+            seen.append(v)
+    return seen
+
+
+def should_auto_match_evidence(*, amount: Decimal, merchant_text: str, description: str) -> bool:
+    """Decide whether intake should deterministically query Gmail for this transaction."""
+    if amount >= 0:
+        return False
+    haystack = f"{merchant_text} {description}".lower()
+    if any(hint in haystack for hint in _OPAQUE_MERCHANT_HINTS):
+        return True
+    return abs(amount) >= Decimal("25.00")
+
+
+def _extract_server_merchant_token(merchant_text: str, description: str) -> str | None:
+    haystack = f"{merchant_text} {description}".lower()
+    if "amzn" in haystack or "amazon" in haystack:
+        return "amazon"
+    if "paypal" in haystack:
+        return "paypal"
+    for raw in re.findall(r"[a-zA-ZäöüÄÖÜß]{3,}", merchant_text):
+        tok = str(raw).lower()
+        if tok not in _MERCHANT_STOPWORDS:
+            return tok
+    return None
+
+
+def _sanitize_keyword_phrase(kw: str) -> str | None:
+    """Strip Gmail search operators & leading negation; always return a safe literal phrase."""
+    cleaned = re.sub(r"[^a-zA-Z0-9äöüÄÖÜß._@ ]+", " ", kw)
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return None
+    if cleaned.lower() in _GMAIL_RESERVED_OPERATORS:
+        return None
+    return f'"{cleaned}"'
+
+
+def build_deterministic_gmail_query(
+    *,
+    booked_date: date,
+    amount: Decimal,
+    merchant_text: str = "",
+    description: str = "",
+    days_before: int = 7,
+    days_after: int = 3,
+    extra_keywords: list[str] | None = None,
+) -> str:
+    """Build a strictly date-bounded, transaction-anchored Gmail search query.
+
+    Security invariant: extra_keywords can NEVER detach the query from the transaction's
+    server-derived anchor (amount variants or server-derived merchant token), and every
+    keyword is stripped of operators/negation and unconditionally double-quoted.
+    """
+    start = (booked_date - timedelta(days=days_before)).strftime("%Y/%m/%d")
+    end = (booked_date + timedelta(days=days_after + 1)).strftime("%Y/%m/%d")
+    parts = [f"after:{start}", f"before:{end}"]
+
+    amount_terms = [f'"{v}"' for v in format_amount_variants(amount)]
+    merchant_tok = _extract_server_merchant_token(merchant_text, description)
+
+    sanitized_kws: list[str] = []
+    if extra_keywords:
+        for kw in extra_keywords:
+            quoted = _sanitize_keyword_phrase(kw)
+            if quoted and quoted not in sanitized_kws:
+                sanitized_kws.append(quoted)
+
+    if sanitized_kws:
+        # Anchor extra_keywords to either the transaction's amount OR server-derived merchant
+        anchor_terms = list(amount_terms)
+        if merchant_tok:
+            anchor_terms.append(f'"{merchant_tok}"')
+        parts.append("(" + " OR ".join(anchor_terms) + ")")
+        parts.append("(" + " OR ".join(sanitized_kws) + ")")
+    else:
+        parts.append("(" + " OR ".join(amount_terms) + ")")
+        if merchant_tok in {"amazon", "paypal"}:
+            parts.append(f'"{merchant_tok}"')
+
+    return " ".join(parts)
+
+
+class EvidenceService:
+    """Coordinates deterministic intake matching and rate-limited transaction-scoped search."""
+
+    def __init__(
+        self,
+        gmail: GmailReadOnlyConnector,
+        kv_store: EvidenceKVStore,
+        *,
+        default_days_before: int = 7,
+        default_days_after: int = 3,
+        max_window_days: int = 14,
+        max_searches_per_tx_hour: int = 4,
+        max_searches_global_hour: int = 40,
+    ) -> None:
+        self._gmail = gmail
+        self._kv = kv_store
+        self._default_days_before = default_days_before
+        self._default_days_after = default_days_after
+        self._max_window_days = max_window_days
+        self._max_per_tx_hour = max_searches_per_tx_hour
+        self._max_global_hour = max_searches_global_hour
+        self._global_hits: deque[float] = deque()
+        self._per_tx_hits: dict[str, deque[float]] = {}
+
+    def _enforce_rate_limit(self, tx_key: str) -> None:
+        now = time.monotonic()
+        cutoff = now - 3600.0
+
+        while self._global_hits and self._global_hits[0] < cutoff:
+            self._global_hits.popleft()
+        if len(self._global_hits) >= self._max_global_hour:
+            raise EvidenceRateLimitError("Global hourly Gmail evidence search limit exceeded")
+
+        tx_q = self._per_tx_hits.setdefault(tx_key, deque())
+        while tx_q and tx_q[0] < cutoff:
+            tx_q.popleft()
+        if len(tx_q) >= self._max_per_tx_hour:
+            raise EvidenceRateLimitError(
+                f"Per-transaction hourly Gmail search limit exceeded for {tx_key}"
+            )
+
+        self._global_hits.append(now)
+        tx_q.append(now)
+
+    async def match_for_transaction(
+        self,
+        *,
+        booked_at: datetime | date,
+        amount: Decimal,
+        merchant_text: str = "",
+        description: str = "",
+        extra_keywords: list[str] | None = None,
+        days_before: int | None = None,
+        days_after: int | None = None,
+        max_per_account: int = 6,
+        rate_limit_tx_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query connected Gmail accounts inside a strict date window and cache results in KV."""
+        aliases = self._gmail.list_account_aliases()
+        if not aliases:
+            return []
+
+        if rate_limit_tx_key is not None:
+            self._enforce_rate_limit(rate_limit_tx_key)
+
+        b_date = booked_at.date() if isinstance(booked_at, datetime) else booked_at
+        d_before = min(
+            max(days_before if days_before is not None else self._default_days_before, 0),
+            self._max_window_days,
+        )
+        d_after = min(
+            max(days_after if days_after is not None else self._default_days_after, 0),
+            self._max_window_days,
+        )
+
+        # Validate keywords via shared EvidenceSearchRequest guardrail (covers both REST & MCP)
+        validated = EvidenceSearchRequest(
+            keywords=extra_keywords or [],
+            days_before=min(d_before, 14),
+            days_after=min(d_after, 14),
+            max_per_account=max(1, min(max_per_account, 10)),
+        )
+
+        query = build_deterministic_gmail_query(
+            booked_date=b_date,
+            amount=amount,
+            merchant_text=merchant_text,
+            description=description,
+            days_before=validated.days_before,
+            days_after=validated.days_after,
+            extra_keywords=validated.keywords or None,
+        )
+
+        matched: list[dict[str, Any]] = []
+        failed_accounts = 0
+        for alias in aliases:
+            try:
+                messages = await self._gmail.search_and_fetch(
+                    account_alias=alias,
+                    query=query,
+                    max_results=validated.max_per_account,
+                )
+            except GmailConnectorError as exc:
+                failed_accounts += 1
+                logger.warning("Gmail evidence search failed for alias %r: %s", alias, exc)
+                continue
+            for msg in messages:
+                key = str(msg["evidence_key"])
+                self._kv.put(key, msg)
+                matched.append(msg)
+
+        if failed_accounts == len(aliases):
+            raise GmailConnectorError("All connected Gmail accounts failed during evidence search")
+        return matched
+
+    def get_evidence_items(self, evidence_keys: list[str]) -> list[dict[str, Any]]:
+        return self._kv.get_many(evidence_keys)

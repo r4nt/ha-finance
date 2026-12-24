@@ -1,0 +1,288 @@
+"""Pydantic domain schemas and strict Decimal accounting invariants."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import date, datetime
+from decimal import Decimal
+from enum import StrEnum
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field, StringConstraints, field_validator
+
+CurrencyCode = Annotated[str, StringConstraints(min_length=3, max_length=3, to_upper=True)]
+ClassifiedFilter = Literal["unclassified", "classified", "all"]
+
+_MAX_MONEY_ABS = Decimal("99999999999999.9999")
+
+
+class AccountType(StrEnum):
+    CHECKING = "checking"
+    SAVINGS = "savings"
+    CREDIT_CARD = "credit_card"
+    PAYMENT = "payment"
+    BROKERAGE = "brokerage"
+    UNTRACKED_OWN = "untracked_own"
+
+
+class FlowType(StrEnum):
+    EXPENSE = "expense"
+    INCOME = "income"
+    TRANSFER_INTERNAL = "transfer_internal"
+    TRANSFER_OWN_UNTRACKED = "transfer_own_untracked"
+    INVESTMENT_FLOW = "investment_flow"
+    REFUND_OFFSET = "refund_offset"
+    FEE_TAX = "fee_tax"
+    ADJUSTMENT = "adjustment"
+
+
+class TransactionStatus(StrEnum):
+    BOOKED = "booked"
+    PENDING = "pending"
+
+
+class AuthState(StrEnum):
+    NOT_CONFIGURED = "not_configured"
+    OK = "ok"
+    EXPIRING_SOON = "expiring_soon"
+    AUTH_REQUIRED = "auth_required"
+
+
+class AuthStatus(BaseModel):
+    provider: str
+    account_label: str = "default"
+    state: AuthState
+    valid_until: datetime | None = None
+    days_remaining: int | None = None
+    message: str = ""
+
+
+class CanonicalAccount(BaseModel):
+    provider: str
+    institution_name: str
+    institution_country: str | None = None
+    external_id: str
+    alias: str
+    account_type: AccountType
+    currency: CurrencyCode
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class CanonicalTransaction(BaseModel):
+    provider: str
+    account_external_id: str
+    booked_at: datetime
+    value_date: date | None = None
+    amount: Decimal
+    currency: CurrencyCode
+    status: TransactionStatus = TransactionStatus.BOOKED
+    counterparty_name: str | None = None
+    counterparty_iban: str | None = None
+    description: str = ""
+    merchant_raw: str | None = None
+    dedup_key: str
+    raw_external_id: str
+    raw_payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class BalanceSnapshot(BaseModel):
+    captured_at: datetime
+    account_external_id: str
+    balance: Decimal
+    available_balance: Decimal | None = None
+    currency: CurrencyCode
+    source: str
+
+
+def _validate_money_decimal(value: Decimal) -> Decimal:
+    """Reject non-finite values, oversized magnitudes, and >4 decimal places."""
+    if not value.is_finite():
+        raise ValueError("Monetary amount must be finite")
+    if abs(value) > _MAX_MONEY_ABS:
+        raise ValueError("Monetary amount exceeds NUMERIC(18,4) range")
+    exp = value.as_tuple().exponent
+    if isinstance(exp, int) and exp < -4:
+        raise ValueError("Monetary amount may have at most 4 decimal places")
+    return value.quantize(Decimal("0.0001"))
+
+
+class AllocationInput(BaseModel):
+    amount: Decimal
+    flow_type: FlowType
+    category_id: UUID | None = None
+    transfer_group_id: UUID | None = None
+    counterparty_account_id: UUID | None = None
+    tags: list[str] = Field(default_factory=list)
+    note: str | None = None
+    evidence_keys: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("amount")
+    @classmethod
+    def _check_amount(cls, value: Decimal) -> Decimal:
+        return _validate_money_decimal(value)
+
+    @field_validator("tags")
+    @classmethod
+    def _normalize_tags(cls, values: list[str]) -> list[str]:
+        seen: list[str] = []
+        for raw in values:
+            cleaned = raw.strip().lower()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return seen
+
+
+class ClassifyItemInput(BaseModel):
+    tx_id: UUID
+    allocations: list[AllocationInput] = Field(min_length=1)
+
+
+class ClassifyBatchRequest(BaseModel):
+    batch_reason: str = Field(min_length=1, max_length=500)
+    dry_run: bool = False
+    items: list[ClassifyItemInput] = Field(min_length=1, max_length=500)
+
+
+class LinkTransferRequest(BaseModel):
+    tx_id_a: UUID
+    tx_id_b: UUID
+    fee_tx_id: UUID | None = None
+    note: str | None = None
+    dry_run: bool = False
+
+
+class CategoryUpsertRequest(BaseModel):
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9_\-]{0,99}$")
+    name: str = Field(min_length=1, max_length=120)
+    parent_id: UUID | None = None
+    default_flow_type: FlowType | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    dry_run: bool = False
+
+
+class CategoryMoveRequest(BaseModel):
+    new_parent_id: UUID | None = None
+    dry_run: bool = False
+
+
+class UntrackedAccountUpsertRequest(BaseModel):
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9_\-]{0,99}$")
+    name: str = Field(min_length=1, max_length=120)
+    currency: CurrencyCode = "EUR"
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    dry_run: bool = False
+
+
+class ListTransactionsQuery(BaseModel):
+    classified: ClassifiedFilter = "unclassified"
+    since: datetime | None = None
+    until: datetime | None = None
+    account_id: UUID | None = None
+    flow_type: FlowType | None = None
+    category_id: UUID | None = None
+    include_descendants: bool = True
+    tag: str | None = None
+    search: str | None = None
+    limit: int = Field(default=100, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+
+
+class TransferCandidatesQuery(BaseModel):
+    days_window: int = Field(default=5, ge=1, le=30)
+    amount_tolerance: Decimal = Field(default=Decimal("0.02"), ge=Decimal("0"))
+
+    @field_validator("amount_tolerance")
+    @classmethod
+    def _check_tolerance(cls, value: Decimal) -> Decimal:
+        return _validate_money_decimal(value)
+
+
+class EvidenceSearchRequest(BaseModel):
+    keywords: list[str] = Field(default_factory=list, max_length=5)
+    days_before: int = Field(default=7, ge=0, le=14)
+    days_after: int = Field(default=7, ge=0, le=14)
+    max_per_account: int = Field(default=6, ge=1, le=10)
+
+    @field_validator("keywords")
+    @classmethod
+    def _check_keywords(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for kw in values:
+            s = kw.strip()
+            if len(s) > 40:
+                raise ValueError("Each search keyword must be at most 40 characters")
+            if s:
+                cleaned.append(s)
+        return cleaned
+
+
+def quantize_money(value: Decimal) -> Decimal:
+    return _validate_money_decimal(value)
+
+
+def validate_allocation_sum(tx_amount: Decimal, allocations: list[AllocationInput]) -> None:
+    """Enforce exact Decimal equality between a transaction amount and its split allocations."""
+    if not allocations:
+        raise ValueError("At least one allocation is required")
+    total = sum((quantize_money(a.amount) for a in allocations), Decimal("0.0000"))
+    expected = quantize_money(tx_amount)
+    if total != expected:
+        raise ValueError(
+            f"Allocation sum mismatch: sum({total}) != transaction amount ({expected})"
+        )
+
+
+def validate_transfer_pair(
+    amount_a: Decimal,
+    currency_a: str,
+    amount_b: Decimal,
+    currency_b: str,
+    fee_amount: Decimal | None = None,
+) -> None:
+    """Validate paired opposite-sign transfer legs and optional standalone negative fee debit."""
+    qa = quantize_money(amount_a)
+    qb = quantize_money(amount_b)
+    if (qa > 0 and qb > 0) or (qa < 0 and qb < 0) or qa == 0 or qb == 0:
+        raise ValueError(f"Transfer legs must be non-zero with opposite signs ({qa}, {qb})")
+
+    if fee_amount is not None:
+        qf = quantize_money(fee_amount)
+        if qf >= Decimal("0.0000"):
+            raise ValueError(f"Separate fee transaction must be a negative outflow (got {qf})")
+
+    if currency_a.upper() == currency_b.upper():
+        net = qa + qb
+        if net != Decimal("0.0000"):
+            raise ValueError(
+                f"Same-currency transfer legs do not reconcile to zero: net={net} {currency_a}"
+            )
+
+
+def compute_tx_dedup_key(
+    provider: str,
+    account_external_id: str,
+    provider_tx_id: str | None,
+    booked_date: str,
+    amount: Decimal,
+    currency: str,
+    description: str,
+    counterparty: str | None = None,
+) -> str:
+    """Build a stable, deterministic deduplication key for a canonical transaction."""
+    if provider_tx_id and provider_tx_id.strip():
+        return f"{provider}:id:{provider_tx_id.strip()}"
+    canonical = "|".join(
+        [
+            provider.strip().lower(),
+            account_external_id.strip().upper(),
+            booked_date.strip(),
+            str(quantize_money(amount)),
+            currency.strip().upper(),
+            (counterparty or "").strip().lower(),
+            " ".join(description.split()).lower(),
+        ]
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    return f"{provider}:hash:{digest}"

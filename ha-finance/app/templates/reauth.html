@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block content %}
+{% if auth_url %}
+<div class="card" style="border-color: var(--accent);">
+  <h2>Authorization Link Ready</h2>
+  <p class="muted">Open the link in a new browser tab, complete read-only approval, then paste the resulting callback URL into the matching completion form below.</p>
+  <a class="btn" href="{{ auth_url }}" target="_blank" rel="noopener noreferrer">Open Provider Authorization Page</a>
+  <p style="margin-top:0.75rem;"><code>{{ auth_url }}</code></p>
+</div>
+{% endif %}
+
+<div class="grid">
+  <div class="card">
+    <h2>1. Enable Banking (PSD2 — DKB &amp; comdirect)</h2>
+    <p class="muted">Free Restricted/Personal Mode. Bank-enforced read-only AIS consent (up to 180 days). RSA key is encrypted inside private <code>/data/vault</code>.</p>
+    <form method="post" action="{{ base }}/reauth/enable-banking/config">
+      <label>Application ID</label>
+      <input name="application_id" value="{{ eb_app_id }}" required>
+      <label>Redirect URL (e.g. https://localhost/callback for no public exposure)</label>
+      <input name="redirect_url" value="{{ eb_redirect_url }}" required>
+      <label>RSA Private Key (PEM)</label>
+      <textarea name="private_key_pem" rows="4" placeholder="-----BEGIN PRIVATE KEY-----" required></textarea>
+      <button type="submit">Save Enable Banking App Config</button>
+    </form>
+
+    {% if eb_configured %}
+    <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
+    <h3>Connect / Renew Bank Session</h3>
+    <form method="post" action="{{ base }}/reauth/enable-banking/start">
+      <label>Bank (ASPSP Name)</label>
+      <input name="aspsp_name" placeholder="DKB or comdirect" required>
+      <label>Country</label>
+      <input name="aspsp_country" value="DE" maxlength="2" required>
+      <label>Consent Days (max 180)</label>
+      <input name="valid_days" type="number" min="1" max="180" value="180">
+      <button type="submit">Generate Bank Redirect Link</button>
+    </form>
+
+    <form method="post" action="{{ base }}/reauth/enable-banking/complete" style="margin-top:1rem;">
+      <label>Paste Callback URL (or raw code)</label>
+      <input name="callback_input" placeholder="https://localhost/callback?code=...&state=..." required>
+      <button type="submit">Complete Bank Connection</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>2. Gmail Read-Only Evidence (Multi-Account)</h2>
+    <p class="muted">Strictly enforces <code>gmail.readonly</code> scope. Set Google Cloud OAuth consent screen to Production (personal click-through) so refresh tokens do not expire every 7 days.</p>
+    <form method="post" action="{{ base }}/reauth/gmail/config">
+      <label>Google OAuth Client ID</label>
+      <input name="client_id" value="{{ gmail_client_id }}" required>
+      <label>Google OAuth Client Secret</label>
+      <input name="client_secret" type="password" required>
+      <label>Redirect URL</label>
+      <input name="redirect_url" value="{{ gmail_redirect_url }}" required>
+      <button type="submit">Save Gmail OAuth Client</button>
+    </form>
+
+    {% if gmail_configured %}
+    <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
+    <h3>Connected Accounts: {{ gmail_aliases | join(', ') or 'none' }}</h3>
+    <form method="post" action="{{ base }}/reauth/gmail/start">
+      <label>Account Alias (e.g. personal, amazon_de, partner)</label>
+      <input name="account_alias" placeholder="personal" required>
+      <button type="submit">Generate Gmail Read-Only Link</button>
+    </form>
+
+    <form method="post" action="{{ base }}/reauth/gmail/complete" style="margin-top:1rem;">
+      <label>Paste Gmail Callback URL (or raw code)</label>
+      <input name="callback_input" placeholder="https://localhost/gmail-callback?code=...&state=..." required>
+      <label>Fallback Alias (only if pasting raw code without state)</label>
+      <input name="fallback_alias" placeholder="optional">
+      <button type="submit">Complete Gmail Connection</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

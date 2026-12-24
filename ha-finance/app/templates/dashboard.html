@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="grid">
+  <div class="card">
+    <h3>Tracked &amp; Untracked Accounts</h3>
+    <div class="metric">{{ dash.accounts | length }}</div>
+  </div>
+  <div class="card">
+    <h3>Unclassified Transactions</h3>
+    <div class="metric">{{ dash.unclassified_count }}</div>
+  </div>
+  <div class="card">
+    <h3>Cached Receipt Evidence (KV)</h3>
+    <div class="metric">{{ kv_count }}</div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Connector Auth Health</h2>
+  <table>
+    <thead>
+      <tr><th>Provider</th><th>Account</th><th>Status</th><th>Detail</th></tr>
+    </thead>
+    <tbody>
+      {% for st in auth_statuses %}
+      <tr>
+        <td>{{ st.provider }}</td>
+        <td>{{ st.account_label }}</td>
+        <td>
+          {% if st.state.value == 'ok' %}
+            <span class="pill pill-ok">OK</span>
+          {% elif st.state.value == 'expiring_soon' %}
+            <span class="pill pill-warn">Expiring soon</span>
+          {% else %}
+            <span class="pill pill-err">{{ st.state.value }}</span>
+          {% endif %}
+        </td>
+        <td class="muted">{{ st.message }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <form method="post" action="{{ base }}/sync/now" style="display:flex; gap:0.75rem; align-items:flex-end; margin-top:0.75rem;">
+    <div style="max-width:160px;">
+      <label for="lookback_days">Lookback days</label>
+      <input id="lookback_days" name="lookback_days" type="number" min="1" max="365" value="30">
+    </div>
+    <button type="submit">Sync Now</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Accounts</h2>
+  <table>
+    <thead>
+      <tr><th>Alias</th><th>Institution</th><th>Type</th><th>Mode</th><th class="num">Latest Balance</th></tr>
+    </thead>
+    <tbody>
+      {% for a in dash.accounts %}
+      <tr>
+        <td>{{ a.alias }}</td>
+        <td>{{ a.institution_name or '—' }}</td>
+        <td>{{ a.account_type }}</td>
+        <td>{% if a.is_tracked %}Tracked{% else %}Untracked Own{% endif %}</td>
+        <td class="num">
+          {% if a.latest_balance is not none %}{{ a.latest_balance }} {{ a.currency }}{% else %}—{% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">No accounts synced yet. Visit Re-Auth &amp; Connectors to link DKB, comdirect, or Gmail.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>Recent Sync Runs</h2>
+  <table>
+    <thead>
+      <tr><th>Started</th><th>Provider</th><th>Status</th><th class="num">Fetched</th><th class="num">Inserted</th><th>Error</th></tr>
+    </thead>
+    <tbody>
+      {% for r in dash.sync_runs %}
+      <tr>
+        <td class="muted">{{ r.started_at }}</td>
+        <td>{{ r.provider }}</td>
+        <td>
+          <span class="pill {% if r.status == 'ok' %}pill-ok{% elif r.status == 'running' %}pill-warn{% else %}pill-err{% endif %}">{{ r.status }}</span>
+        </td>
+        <td class="num">{{ r.fetched_count }}</td>
+        <td class="num">{{ r.inserted_count }}</td>
+        <td class="muted">{{ r.error_summary or '' }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">No sync runs yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

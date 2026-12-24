@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>Recent Transactions (Read-Only View)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Booked</th>
+        <th>Account</th>
+        <th>Counterparty / Description</th>
+        <th class="num">Amount</th>
+        <th>Allocations</th>
+        <th>Evidence</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in recent_transactions %}
+      <tr>
+        <td class="muted">{{ t.booked_at }}</td>
+        <td>{{ t.account_alias }}</td>
+        <td>
+          <strong>{{ t.counterparty_name or '—' }}</strong><br>
+          <span class="muted">{{ t.description[:120] }}</span>
+        </td>
+        <td class="num">{{ t.amount }} {{ t.currency }}</td>
+        <td>
+          {% if t.allocation_count > 0 %}
+            <span class="pill pill-ok">{{ t.allocation_count }} line(s)</span>
+          {% else %}
+            <span class="pill pill-warn">Unclassified</span>
+          {% endif %}
+        </td>
+        <td>{{ t.evidence_count }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">No transactions ingested yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
