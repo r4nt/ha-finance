@@ -28,6 +28,7 @@ from app.domain.models import (
     ClassifyBatchRequest,
     EvidenceSearchRequest,
     LinkTransferRequest,
+    ListBrokerageEventsQuery,
     ListTransactionsQuery,
     TransferCandidatesQuery,
     UntrackedAccountUpsertRequest,
@@ -104,6 +105,16 @@ def create_agent_app(
     @app.get("/api/v1/accounts")
     async def list_accounts(include_untracked: bool = True) -> list[dict[str, Any]]:
         return await agent_repo.list_accounts(include_untracked=include_untracked)
+
+    @app.get("/api/v1/positions")
+    async def list_positions(account_id: UUID | None = None) -> list[dict[str, Any]]:
+        return await agent_repo.list_positions(account_id=account_id)
+
+    @app.get("/api/v1/brokerage-events")
+    async def list_brokerage_events(
+        query: ListBrokerageEventsQuery = Depends(),  # noqa: B008
+    ) -> list[dict[str, Any]]:
+        return await agent_repo.list_brokerage_events(query)
 
     @app.post("/api/v1/accounts/untracked")
     async def upsert_untracked_account(req: UntrackedAccountUpsertRequest) -> dict[str, Any]:

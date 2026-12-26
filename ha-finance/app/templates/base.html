@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if auto_refresh %}<meta http-equiv="refresh" content="5">{% endif %}
   <title>ha-finance — Read-Only Financial Ingestion</title>
   <style>
     :root {
@@ -24,6 +25,8 @@
       color: var(--text);
       line-height: 1.5;
     }
+    a, a:visited { color: var(--accent); text-underline-offset: 2px; }
+    a:hover { color: #7dd3fc; }
     header {
       background: var(--card);
       border-bottom: 1px solid var(--border);
@@ -75,7 +78,6 @@
     }
     .steps ol { margin: 0.35rem 0 0 1.2rem; padding: 0; }
     .steps li { margin: 0.25rem 0; }
-    .steps a, .hint a { color: var(--accent); }
     details.advanced {
       margin-top: 0.85rem;
       border: 1px solid var(--border);

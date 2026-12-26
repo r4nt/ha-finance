@@ -1,16 +1,55 @@
 {% extends "base.html" %}
 {% block content %}
+{% if dash.totals_by_currency %}
+<div class="card">
+  <h2>Portfolio &amp; Cash Summary (Tracked Accounts)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Currency</th>
+        <th class="num">Cash</th>
+        <th class="num">Brokerage Portfolio</th>
+        <th class="num">Combined Total</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in dash.totals_by_currency %}
+      <tr>
+        <td><strong>{{ t.currency }}</strong></td>
+        <td class="num">{{ "%.2f"|format(t.cash_total) }} {{ t.currency }}</td>
+        <td class="num">
+          {% if t.brokerage_positions > 0 %}
+            {{ "%.2f"|format(t.brokerage_total) }} {{ t.currency }}
+            <span class="muted" style="font-size:0.8rem;">
+              ({{ t.brokerage_positions }} pos{% if not t.brokerage_has_market %}, at cost basis{% endif %})
+            </span>
+          {% else %}
+            <span class="muted">—</span>
+          {% endif %}
+        </td>
+        <td class="num"><strong>{{ "%.2f"|format(t.combined_total) }} {{ t.currency }}</strong></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
 <div class="grid">
   <div class="card">
-    <h3>Tracked &amp; Untracked Accounts</h3>
+    <h3>Accounts</h3>
     <div class="metric">{{ dash.accounts | length }}</div>
+  </div>
+  <div class="card">
+    <h3>Depot Positions / Events</h3>
+    <div class="metric">{{ dash.positions_count }} <span class="muted" style="font-size:1rem;">/ {{ dash.brokerage_events_count }}</span></div>
   </div>
   <div class="card">
     <h3>Unclassified Transactions</h3>
     <div class="metric">{{ dash.unclassified_count }}</div>
   </div>
   <div class="card">
-    <h3>Cached Receipt Evidence (KV)</h3>
+    <h3>Cached Receipts (KV)</h3>
     <div class="metric">{{ kv_count }}</div>
   </div>
 </div>
@@ -42,20 +81,67 @@
       {% endfor %}
     </tbody>
   </table>
-  <form method="post" action="{{ base }}/sync/now" style="display:flex; gap:0.75rem; align-items:flex-end; margin-top:0.75rem;">
+  <form method="post" action="{{ base }}/sync/now" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap; margin-top:0.75rem;">
     <div style="max-width:160px;">
       <label for="lookback_days">Lookback days</label>
-      <input id="lookback_days" name="lookback_days" type="number" min="1" max="365" value="30">
+      <input id="lookback_days" name="lookback_days" type="number" min="1" max="3650" value="30">
     </div>
     <button type="submit">Sync Now</button>
+    <button type="submit" name="lookback_days" value="3650" class="btn-secondary">Backfill Max History</button>
   </form>
+
+  {% if plugins is defined and plugins.trade_republic is defined %}
+  {% set tr_st = plugins.trade_republic.status %}
+  <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
+  {% if tr_st.pending_2fa %}
+  {% if tr_st.pending_2fa.needs_authenticator %}
+  <form method="post" action="{{ base }}/reauth/trade-republic/2fa" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap;">
+    <input type="hidden" name="next_path" value="/">
+    <div style="max-width:170px;">
+      <label>TR Authenticator Code</label>
+      <input name="code" inputmode="numeric" pattern="\d{4,8}" maxlength="8" placeholder="123456" autocomplete="one-time-code" required>
+    </div>
+    <button type="submit">Confirm &amp; Sync Trade Republic</button>
+  </form>
+  {% else %}
+  <div style="display:flex; gap:0.75rem; align-items:center; justify-content:space-between; flex-wrap:wrap;">
+    <div>
+      <span class="pill pill-warn">Waiting for phone approval</span>
+      <span class="muted">Tap <strong>Approve</strong> in your Trade Republic app — sync starts automatically. Refresh this page in ~30s.</span>
+    </div>
+    <form method="post" action="{{ base }}/reauth/trade-republic/disconnect" style="margin:0;">
+      <input type="hidden" name="next_path" value="/">
+      <button type="submit" class="btn-secondary" style="margin:0; padding:0.3rem 0.7rem;">Cancel</button>
+    </form>
+  </div>
+  {% endif %}
+  {% else %}
+  <form method="post" action="{{ base }}/reauth/trade-republic/login" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap;">
+    <input type="hidden" name="next_path" value="/">
+    {% if tr_st.depot_only %}<input type="hidden" name="depot_only" value="true">{% endif %}
+    {% if not tr_st.has_phone %}
+    <div style="max-width:190px;">
+      <label for="tr_phone">Trade Republic Phone</label>
+      <input id="tr_phone" name="phone_number" placeholder="+491701234567" pattern="\+\d{8,15}" required>
+    </div>
+    {% endif %}
+    <div style="max-width:150px;">
+      <label for="tr_pin">Trade Republic PIN{% if tr_st.phone_masked %} ({{ tr_st.phone_masked }}){% endif %}</label>
+      <input id="tr_pin" name="pin" type="password" inputmode="numeric" pattern="\d{4}" maxlength="4" placeholder="••••" required>
+    </div>
+    <button type="submit">Sync Trade Republic Now</button>
+    <button type="submit" name="full_backfill" value="true" class="btn-secondary">Backfill TR Max</button>
+    {% if tr_st.last_synced_at %}<span class="muted" style="font-size:0.85rem;">Last sync: {{ tr_st.last_synced_at }}</span>{% endif %}
+  </form>
+  {% endif %}
+  {% endif %}
 </div>
 
 <div class="card">
   <h2>Accounts</h2>
   <table>
     <thead>
-      <tr><th>Alias</th><th>Institution</th><th>Type</th><th>Mode</th><th class="num">Latest Balance</th></tr>
+      <tr><th>Alias</th><th>Institution</th><th>Type</th><th>Mode</th><th class="num">Latest Balance / Portfolio</th></tr>
     </thead>
     <tbody>
       {% for a in dash.accounts %}
@@ -65,7 +151,12 @@
         <td>{{ a.account_type }}</td>
         <td>{% if a.is_tracked %}Tracked{% else %}Untracked Own{% endif %}</td>
         <td class="num">
-          {% if a.latest_balance is not none %}{{ a.latest_balance }} {{ a.currency }}{% else %}—{% endif %}
+          {% if a.latest_balance is not none %}
+            {{ "%.2f"|format(a.latest_balance) }} {{ a.balance_currency }}
+          {% elif a.portfolio_value is not none %}
+            {{ "%.2f"|format(a.portfolio_value) }} {{ a.portfolio_currency or a.currency }}
+            <span class="muted" style="font-size:0.8rem;">({{ a.position_count }} pos{% if not a.has_market_value %}, cost basis{% endif %})</span>
+          {% else %}—{% endif %}
         </td>
       </tr>
       {% else %}

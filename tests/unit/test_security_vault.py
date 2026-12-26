@@ -17,7 +17,13 @@ from starlette.requests import Request
 
 from app.config import Settings
 from app.connectors.base import WriteMethodBlockedError, readonly_http_client
-from app.domain.models import AllocationInput, CategoryUpsertRequest, FlowType
+from app.domain.models import (
+    AllocationInput,
+    CategoryUpsertRequest,
+    FlowType,
+    ListBrokerageEventsQuery,
+    ListTransactionsQuery,
+)
 from app.runner import _ManagedUvicornServer
 from app.security.auth import ensure_same_origin_post, sanitize_ingress_base_path
 from app.security.vault import AgentTokenManager, SecretVault, VaultError
@@ -62,9 +68,24 @@ def test_vault_encrypts_at_rest_with_strict_permissions(tmp_path: Path) -> None:
 
 def test_vault_rejects_path_traversal_namespaces(tmp_path: Path) -> None:
     vault = SecretVault(tmp_path / "vault")
-    for bad in ("../outside", "a/b", ".hidden", "UPPER", ""):
+    for bad in ("../outside", "a/b", ".hidden", "UPPER", "", "agent_token\n"):
         with pytest.raises(VaultError):
             vault.set_json(bad, {"x": 1})
+
+    # SEC-CONN-12 & SEC-ISO-3: scoped vault enforces namespace isolation including re-scoping
+    scoped = vault.scoped("enable_banking_config", "enable_banking_sessions")
+    scoped.set_json("enable_banking_config", {"ok": True})
+    assert scoped.get_json("enable_banking_config") == {"ok": True}
+    narrower = scoped.scoped("enable_banking_config")
+    assert narrower.get_json("enable_banking_config") == {"ok": True}
+    with pytest.raises(VaultError, match="outside component scope"):
+        narrower.get_json("enable_banking_sessions")
+    with pytest.raises(VaultError, match="outside component scope"):
+        scoped.scoped("agent_token")
+    with pytest.raises(VaultError, match="outside component scope"):
+        scoped.get_json("agent_token")
+    with pytest.raises(VaultError, match="outside component scope"):
+        scoped.set_json("fints_connections", {"x": 1})
 
 
 def test_agent_token_manager_caches_stat_tuple_and_rotates(tmp_path: Path) -> None:
@@ -110,6 +131,7 @@ async def test_readonly_http_client_blocks_mutations_http_ports_and_empty_allowl
             base_url="https://example.test",
             allowed_post_urls=("/auth",),
         ) as client:
+            assert client._trust_env is False
             assert (await client.get("/accounts")).status_code == 200
             assert (await client.post("/auth")).status_code == 200
 
@@ -123,16 +145,21 @@ async def test_readonly_http_client_blocks_mutations_http_ports_and_empty_allowl
                 await client.get("http://example.test/accounts")
             with pytest.raises(WriteMethodBlockedError):
                 await client.get("https://example.test:8443/accounts")
+            with pytest.raises(WriteMethodBlockedError, match="userinfo"):
+                await client.get("https://user:secret@example.test/accounts")
 
             for bad_url in (
                 "/payments",
                 "/auth_transfer",
+                "/auth?secret=123",
+                "/%61uth",
                 "/auth/../payments",
                 "/auth/%2e%2e/payments",
                 "https://evil.example/auth",
             ):
-                with pytest.raises(WriteMethodBlockedError):
+                with pytest.raises(WriteMethodBlockedError) as exc_info:
                     await client.post(bad_url)
+                assert "secret=123" not in str(exc_info.value)
 
 
 def test_csrf_guard_blocks_same_site_and_origin_mismatch_but_allows_lan_http() -> None:
@@ -168,12 +195,15 @@ def test_csrf_guard_blocks_same_site_and_origin_mismatch_but_allows_lan_http() -
         )
     )
 
-    # Blocked: same-site (e.g. sibling port 127.0.0.1:3000 -> 127.0.0.1:8099 or sibling subdomain)
+    # Blocked: headerless, same-site, cross-site, bad Origin, scheme/port mismatch (SEC-CORE-2)
     for bad_hdrs in (
+        {},
+        {"Host": "127.0.0.1:8099"},
         {"Sec-Fetch-Site": "cross-site"},
         {"Sec-Fetch-Site": "same-site"},
         {"Origin": "null", "Host": "127.0.0.1:8099"},
         {"Origin": "http://127.0.0.1:3000", "Host": "127.0.0.1:8099"},
+        {"Origin": "http://ha.example.com", "Host": "ha.example.com:443"},
         {"Origin": "https://evil.example.com", "Host": "ha.example.com"},
     ):
         with pytest.raises(HTTPException) as exc_info:
@@ -197,6 +227,16 @@ def test_settings_dsn_validation_and_model_payload_bounds() -> None:
 
     with pytest.raises(ValidationError):
         Settings(gmail_max_search_window_days=15)
+
+    # SEC-CORE-1: ingestor and agent DB roles must differ
+    with pytest.raises(ValidationError, match="differ"):
+        Settings(db_ingestor_user="same_role", db_agent_user="same_role")
+
+    # SEC-CORE-6: bounded offsets prevent bigint overflow / full-table scan DoS
+    with pytest.raises(ValidationError):
+        ListTransactionsQuery(offset=100_001)
+    with pytest.raises(ValidationError):
+        ListBrokerageEventsQuery(offset=10**12)
 
     # SEC-12: oversized metadata / tags / note rejected
     with pytest.raises(ValidationError, match="maximum size"):

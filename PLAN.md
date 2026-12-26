@@ -12,8 +12,8 @@
 ```mermaid
 flowchart LR
     subgraph External["External Read-Only Sources"]
+        EB["Enable Banking (PSD2 AISP)\nPayPal Personal, DKB, comdirect\nGET-only + POST /auth,/sessions"]
         FINTS["Direct FinTS 3.0 (DKB + comdirect)\nWire-enforced read-only HBCI allowlist"]
-        PP["PayPal NVP API (Multi-account, Personal)\nWire-enforced read-only METHOD allowlist"]
         SCHWAB["Schwab API (OAuth2)\nGET-only accounts, positions, trades"]
         TR["Trade Republic (Read-only + PDFs)\nCash, positions, timeline, deterministic PDFs"]
         GMAIL["Gmail API (Multi-account)\nStrict gmail.readonly scope"]
@@ -54,10 +54,10 @@ flowchart LR
 ### Hard Security Invariants
 
 1. **Wire-Enforced Read-Only Connectors**
+   * **Enable Banking (PSD2 AISP — PayPal Personal, DKB, comdirect & EU banks):** `readonly_http_client` enforcing `https://api.enablebanking.com:443`, GET-only except `POST /auth` and `POST /sessions` (blocks `/payments`), RS256 JWT via `cryptography` (zero bank PINs stored).
    * **Direct FinTS 3.0 (DKB & comdirect):** Hardcoded official bank HTTPS endpoints only (`fints.dkb.de`, `fints.comdirect.de`); `_ReadOnlyFinTSHTTPSConnection` inspects every outbound HBCI segment (including `HNVSD` envelopes and `HKTAN` targets) against a strict read-only allowlist (`HKSPA`, `HKSAL`, `HKKAZ`, `HKCAZ`, and `HKWPD` for Depot holdings), blocks redirects, and enforces timeouts.
-   * **PayPal NVP API (Personal & Business, Multi-Account):** Hardcoded `https://api-3t.paypal.com/nvp` with wire-level `METHOD` allowlist (`GetBalance`, `TransactionSearch`, `GetTransactionDetails` ONLY — blocks all payment/refund/payout methods).
    * **Schwab.com (OAuth2):** `readonly_http_client` enforcing `https://:443`, GET-only on `api.schwabapi.com`, and exact POST allowlist on `/v1/oauth/token`.
-   * **Trade Republic:** Strictly read-only portfolio/cash/timeline subscriptions + deterministic PDF parser (`Abrechnung` / `Dividende` / `Vorabpauschale`) + Ingress PDF upload fallback.
+   * **Trade Republic:** Strictly read-only portfolio/cash/timeline subscriptions + automatic API PDF download (`timelineDetailV2` allowlisted S3/API hosts, GET-only) + deterministic German PDF parser (*Abrechnung* / *Dividende* / *Vorabpauschale*).
    * **Gmail:** Strictly `https://www.googleapis.com/auth/gmail.readonly` OAuth2 scope verified fail-closed on exchange & refresh; zero SMTP, zero send/draft/delete/modify capability.
 2. **Secret Isolation (`/data` only)**
    * All credentials, FinTS PINs/states, OAuth tokens, and `AGENT_TOKEN` salted hashes live exclusively inside `/data/vault` (Fernet-encrypted, `0700`/`0600`).
@@ -107,12 +107,14 @@ Each financial/evidence provider lives in its own **non-overlapping directory** 
 - [ ] **Direct FinTS 3.0 (`DKB` & `comdirect` banking)** — implemented & unit/integration-tested against `fints==5.0.1` / `mt-940`; **pending live test once Deutsche Kreditwirtschaft emails `product_id`**.
 
 ### Phase 2 — Brokerage Foundation & Remaining Connectors
-- [ ] Phase 2 brokerage schema (`0002_brokerage_schema.sql`), `BrokerageConnector` protocol, read-only Agent API `list_positions` & `list_brokerage_events`, and per-connector plugin subdirs.
-- [ ] **PayPal (`connectors/paypal/`):** Multi-account NVP API (`GetBalance`, `TransactionSearch`, `GetTransactionDetails`, wire-enforced read-only `METHOD` allowlist — works with Personal PayPal accounts just like Banking4).
-- [ ] **Trade Republic (`connectors/trade_republic/`):** Strictly read-only API (phone + 4-digit PIN + app 2FA) for cash, positions, timeline + deterministic German PDF parser (*Abrechnung*, *Dividende*, *Vorabpauschale*) + Ingress PDF upload fallback.
-- [ ] **Schwab.com (`connectors/schwab/`):** Official Individual Developer OAuth2 API (`readonly_http_client` GET-only accounts, cash, positions, trades + US withholding tax lines, 7-day refresh countdown & paste-back re-auth).
+- [x] Phase 2 brokerage schema (`0002_brokerage_schema.sql`), `BrokerageConnector` protocol, read-only Agent API `list_positions` & `list_brokerage_events`, and per-connector plugin subdirs.
+- [ ] **Enable Banking (`connectors/enable_banking/`):** Free Restricted Production PSD2 AISP connector covering **PayPal Personal**, **DKB**, **comdirect**, and other EU banks (RS256 JWT via `cryptography`, zero bank PINs, wire-enforced read-only, 90-day chunked backfill with silent-truncation recovery) — **PayPal Personal live-verified**; pending live test for DKB / Comdirect.
+- [x] **Trade Republic (`connectors/trade_republic/`):** Strictly read-only v2 push-approval API (phone + 4-digit PIN, zero stored PIN/cookies) for cash, positions, timeline + automatic API PDF download & deterministic German PDF parser (*Abrechnung*, *Dividende*, *Vorabpauschale*) — **live-verified** (5.5y backfill, positions, brokerage events & API PDF tax lines).
+- [ ] **Schwab.com (`connectors/schwab/`):** Official Individual Developer OAuth2 API (`readonly_http_client` GET-only accounts, cash, positions, trades + US withholding tax lines, 7-day refresh countdown & paste-back re-auth) — implemented & unit-tested, **pending live test**.
 - [ ] **comdirect Depot (`HKWPD` in `connectors/fints/`) + Deterministic comdirect PDF Parser:** Add `HKWPD` holdings + *Wertpapierabrechnung* / *Ertragsgutschrift* PDF import once FinTS is live-tested.
 
-### Phase 3 — FX Normalization & Polish
+### Phase 3 — Historical Backfill, Market Prices, FX Normalization & Polish
+- [ ] **Banking4 Historical Export Backfill:** Deterministic, idempotent importer for Banking4 exports (dedup-safe with live PSD2/FinTS transactions) once all live connectors are verified.
+- [ ] **Public Market Quotes by ISIN / Ticker:** Daily unattended price updates for synced brokerage positions (`position_snapshots` quantities × public market quotes) so portfolio valuations stay fresh without re-authenticating to brokerages.
 - [ ] Daily ECB FX rate ingestion into `fx_rates` (EUR/USD normalization for Schwab & `v_net_worth_daily`).
 - [ ] Optional `sensor.ha_finance_net_worth_eur` & optional Amazon CSV upload if email receipts omit item titles.

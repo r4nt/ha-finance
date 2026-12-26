@@ -128,31 +128,69 @@ def _ensure_agent_grants(conn: psycopg.Connection, cfg: Settings) -> None:
     db_agent_user role names configured in options.json.
     """
     if cfg.db_agent_user == cfg.db_ingestor_user:
-        return
-    agent_exists = conn.execute(
-        "SELECT 1 FROM pg_roles WHERE rolname = %s", (cfg.db_agent_user,)
+        raise RuntimeError("db_agent_user must differ from db_ingestor_user")
+    role_flags = conn.execute(
+        """
+        SELECT rolsuper, rolbypassrls, rolcreaterole,
+               pg_has_role(rolname, %s, 'MEMBER')
+        FROM pg_roles
+        WHERE rolname = %s
+        """,
+        (cfg.db_ingestor_user, cfg.db_agent_user),
     ).fetchone()
-    if not agent_exists:
+    if not role_flags:
         logger.warning(
             "Agent DB role %r does not exist yet; skipping agent object grants",
             cfg.db_agent_user,
         )
         return
+    if any(bool(flag) for flag in role_flags):
+        raise RuntimeError(
+            f"Refusing over-privileged agent DB role {cfg.db_agent_user!r} "
+            "(must not be superuser, bypassrls, createrole, or member of ingestor role)"
+        )
 
     role = sql.Identifier(cfg.db_agent_user)
+    conn.execute(sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA finance FROM {}").format(role))
+    conn.execute(sql.SQL("REVOKE ALL ON SCHEMA finance FROM {}").format(role))
     conn.execute(sql.SQL("GRANT USAGE ON SCHEMA finance TO {}").format(role))
+    conn.execute(
+        sql.SQL(
+            """
+            GRANT SELECT (
+                id, account_id, booked_at, value_date, amount, currency, status,
+                counterparty_name, description, merchant_raw
+            ) ON finance.transactions TO {}
+            """
+        ).format(role)
+    )
+    conn.execute(
+        sql.SQL(
+            """
+            GRANT SELECT (
+                id, account_id, event_type, isin, wkn, ticker, name,
+                quantity, unit_price, gross_amount, net_amount, fees,
+                trade_currency, settlement_currency, fx_rate,
+                trade_date, settlement_date, tax_year, realized_gain_loss
+            ) ON finance.brokerage_events TO {}
+            """
+        ).format(role)
+    )
     conn.execute(
         sql.SQL(
             """
             GRANT SELECT ON
                 finance.accounts,
-                finance.transactions,
                 finance.balance_snapshots,
+                finance.position_snapshots,
+                finance.brokerage_tax_lines,
                 finance.fx_rates,
                 finance.v_category_paths,
                 finance.v_spending_clean,
                 finance.v_cashflow_by_flow_type,
                 finance.v_net_worth_daily,
+                finance.v_latest_positions,
+                finance.v_tax_summary_annual,
                 finance.v_unclassified_transactions
             TO {}
             """

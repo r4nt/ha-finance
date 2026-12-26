@@ -21,6 +21,7 @@ from app.domain.models import (
     AllocationInput,
     BalanceSnapshot,
     CanonicalAccount,
+    CanonicalBrokerageEvent,
     CanonicalTransaction,
     CategoryMoveRequest,
     CategoryUpsertRequest,
@@ -28,7 +29,9 @@ from app.domain.models import (
     ClassifyItemInput,
     FlowType,
     LinkTransferRequest,
+    ListBrokerageEventsQuery,
     ListTransactionsQuery,
+    PositionSnapshot,
     TransferCandidatesQuery,
     UntrackedAccountUpsertRequest,
     quantize_money,
@@ -214,6 +217,38 @@ class IngestorRepository:
             dt = datetime.fromisoformat(str(row["ts"]))
             return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
+    @staticmethod
+    async def _upsert_raw_payload(
+        conn: AsyncConnection[DictRow],
+        *,
+        provider: str,
+        entity_type: str,
+        external_id: str,
+        payload: dict[str, Any],
+    ) -> Any:
+        raw_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
+            "utf-8"
+        )
+        raw_row = await _fetchone(
+            conn,
+            """
+            INSERT INTO finance.raw_payloads (
+                provider, entity_type, external_id, payload_sha256, payload
+            ) VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (provider, entity_type, external_id, payload_sha256)
+            DO UPDATE SET provider = EXCLUDED.provider
+            RETURNING id
+            """,
+            (
+                provider,
+                entity_type,
+                external_id,
+                hashlib.sha256(raw_bytes).hexdigest(),
+                Jsonb(payload),
+            ),
+        )
+        return raw_row["id"] if raw_row else None
+
     async def insert_transactions(
         self, account_id: UUID, transactions: list[CanonicalTransaction]
     ) -> list[dict[str, Any]]:
@@ -221,25 +256,12 @@ class IngestorRepository:
         inserted: list[dict[str, Any]] = []
         async with self._pools.ingestor_conn() as conn, conn.transaction():
             for tx in transactions:
-                raw_bytes = json.dumps(
-                    tx.raw_payload, sort_keys=True, separators=(",", ":"), default=str
-                ).encode("utf-8")
-                raw_row = await _fetchone(
+                raw_id = await self._upsert_raw_payload(
                     conn,
-                    """
-                    INSERT INTO finance.raw_payloads (
-                        provider, entity_type, external_id, payload_sha256, payload
-                    ) VALUES (%s, 'transaction', %s, %s, %s)
-                    ON CONFLICT (provider, entity_type, external_id, payload_sha256)
-                    DO UPDATE SET provider = EXCLUDED.provider
-                    RETURNING id
-                    """,
-                    (
-                        tx.provider,
-                        tx.raw_external_id,
-                        hashlib.sha256(raw_bytes).hexdigest(),
-                        Jsonb(tx.raw_payload),
-                    ),
+                    provider=tx.provider,
+                    entity_type="transaction",
+                    external_id=tx.raw_external_id,
+                    payload=tx.raw_payload,
                 )
                 row = await _fetchone(
                     conn,
@@ -250,7 +272,8 @@ class IngestorRepository:
                         dedup_key, raw_payload_id
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (account_id, dedup_key) DO NOTHING
-                    RETURNING id, booked_at, amount, currency, merchant_raw, description
+                    RETURNING id, booked_at, amount, currency, counterparty_name,
+                              merchant_raw, description
                     """,
                     (
                         account_id,
@@ -264,7 +287,7 @@ class IngestorRepository:
                         tx.description,
                         tx.merchant_raw,
                         tx.dedup_key,
-                        raw_row["id"] if raw_row else None,
+                        raw_id,
                     ),
                 )
                 if row is not None:
@@ -290,6 +313,120 @@ class IngestorRepository:
                 ),
             )
 
+    async def insert_position_snapshots(
+        self, account_id: UUID, snapshots: list[PositionSnapshot]
+    ) -> int:
+        if not snapshots:
+            return 0
+        inserted = 0
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            for snap in snapshots:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO finance.position_snapshots (
+                        captured_at, account_id, security_key, isin, wkn, ticker, name,
+                        quantity, unit_price, market_value, cost_basis, currency, source
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (captured_at, account_id, security_key, source) DO NOTHING
+                    """,
+                    (
+                        snap.captured_at,
+                        account_id,
+                        snap.security_key,
+                        snap.isin,
+                        snap.wkn,
+                        snap.ticker,
+                        snap.name,
+                        snap.quantity,
+                        snap.unit_price,
+                        snap.market_value,
+                        snap.cost_basis,
+                        snap.currency,
+                        snap.source,
+                    ),
+                )
+                inserted += cur.rowcount or 0
+        return inserted
+
+    async def insert_brokerage_events(
+        self, account_id: UUID, events: list[CanonicalBrokerageEvent]
+    ) -> int:
+        if not events:
+            return 0
+        inserted = 0
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            for ev in events:
+                raw_id = await self._upsert_raw_payload(
+                    conn,
+                    provider=ev.provider,
+                    entity_type="brokerage_event",
+                    external_id=ev.raw_external_id,
+                    payload=ev.raw_payload,
+                )
+                ev_row = await _fetchone(
+                    conn,
+                    """
+                    INSERT INTO finance.brokerage_events (
+                        account_id, event_type, isin, wkn, ticker, name,
+                        quantity, unit_price, gross_amount, net_amount, fees,
+                        trade_currency, settlement_currency, fx_rate,
+                        trade_date, settlement_date, tax_year, realized_gain_loss,
+                        dedup_key, raw_payload_id, source_doc_key
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT (account_id, dedup_key) DO NOTHING
+                    RETURNING id
+                    """,
+                    (
+                        account_id,
+                        ev.event_type.value,
+                        ev.isin,
+                        ev.wkn,
+                        ev.ticker,
+                        ev.name,
+                        ev.quantity,
+                        ev.unit_price,
+                        ev.gross_amount,
+                        ev.net_amount,
+                        ev.fees,
+                        ev.trade_currency,
+                        ev.settlement_currency,
+                        ev.fx_rate,
+                        ev.trade_date,
+                        ev.settlement_date,
+                        ev.tax_year,
+                        ev.realized_gain_loss,
+                        ev.dedup_key,
+                        raw_id,
+                        ev.source_doc_key,
+                    ),
+                )
+                if ev_row is None:
+                    continue
+                inserted += 1
+                for tl in ev.tax_lines:
+                    await conn.execute(
+                        """
+                        INSERT INTO finance.brokerage_tax_lines (
+                            brokerage_event_id, tax_type, jurisdiction, amount, currency,
+                            taxable_base, rate, teilfreistellung_rate
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            ev_row["id"],
+                            tl.tax_type.value,
+                            tl.jurisdiction,
+                            tl.amount,
+                            tl.currency,
+                            tl.taxable_base,
+                            tl.rate,
+                            tl.teilfreistellung_rate,
+                        ),
+                    )
+        return inserted
+
     async def link_evidence(
         self,
         *,
@@ -297,8 +434,51 @@ class IngestorRepository:
         evidence_key: str,
         source_account: str,
         match_method: str = "deterministic",
-    ) -> None:
+        evidence_date: date | None = None,
+    ) -> bool:
+        """Link evidence to a tx; deterministic matches keep only closest-date tx per account."""
         async with self._pools.ingestor_conn() as conn, conn.transaction():
+            if match_method == "deterministic" and evidence_date is not None:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"ev:{evidence_key}",),
+                )
+                tx_row = await _fetchone(
+                    conn,
+                    """
+                    SELECT account_id,
+                           ABS((booked_at AT TIME ZONE 'UTC')::date - %s::date) AS dist
+                    FROM finance.transactions
+                    WHERE id = %s
+                    """,
+                    (evidence_date, transaction_id),
+                )
+                if tx_row is None:
+                    return False
+                new_dist = int(tx_row["dist"])
+                existing = await _fetchall(
+                    conn,
+                    """
+                    SELECT el.id,
+                           ABS((t.booked_at AT TIME ZONE 'UTC')::date - %s::date) AS dist
+                    FROM finance.evidence_links el
+                    JOIN finance.transactions t ON t.id = el.transaction_id
+                    WHERE el.evidence_key = %s
+                      AND el.match_method = 'deterministic'
+                      AND t.account_id = %s
+                    """,
+                    (evidence_date, evidence_key, tx_row["account_id"]),
+                )
+                if existing:
+                    min_dist = min(int(r["dist"]) for r in existing)
+                    if new_dist > min_dist:
+                        return False
+                    if new_dist < min_dist:
+                        farther_ids = [r["id"] for r in existing if int(r["dist"]) > new_dist]
+                        await conn.execute(
+                            "DELETE FROM finance.evidence_links WHERE id = ANY(%s)",
+                            (farther_ids,),
+                        )
             await _insert_evidence_link(
                 conn,
                 transaction_id=transaction_id,
@@ -306,6 +486,7 @@ class IngestorRepository:
                 source_account=source_account,
                 match_method=match_method,
             )
+            return True
 
     async def start_sync_run(self, provider: str, account_id: UUID | None = None) -> UUID:
         async with self._pools.ingestor_conn() as conn, conn.transaction():
@@ -363,12 +544,29 @@ class IngestorRepository:
                 """
                 SELECT a.id, a.alias, a.account_type, a.currency, a.is_tracked,
                        a.provider, a.institution_name,
-                       bs.balance AS latest_balance, bs.captured_at AS balance_at
+                       bs.balance AS latest_balance,
+                       COALESCE(bs.currency, a.currency) AS balance_currency,
+                       bs.captured_at AS balance_at,
+                       pos.portfolio_value,
+                       pos.portfolio_cost_basis,
+                       pos.portfolio_currency,
+                       pos.position_count,
+                       pos.has_market_value
                 FROM finance.accounts a
                 LEFT JOIN LATERAL (
-                    SELECT s.balance, s.captured_at FROM finance.balance_snapshots s
+                    SELECT s.balance, s.currency, s.captured_at FROM finance.balance_snapshots s
                     WHERE s.account_id = a.id ORDER BY s.captured_at DESC LIMIT 1
                 ) bs ON true
+                LEFT JOIN LATERAL (
+                    SELECT
+                        SUM(COALESCE(p.market_value, p.cost_basis)) AS portfolio_value,
+                        SUM(p.cost_basis) AS portfolio_cost_basis,
+                        MIN(p.currency) AS portfolio_currency,
+                        COUNT(*) AS position_count,
+                        BOOL_AND(p.market_value IS NOT NULL) AS has_market_value
+                    FROM finance.v_latest_positions p
+                    WHERE p.account_id = a.id
+                ) pos ON true
                 ORDER BY a.is_tracked DESC, a.alias ASC
                 """,
             )
@@ -381,10 +579,124 @@ class IngestorRepository:
             unclassified = await _fetchone(
                 conn, "SELECT COUNT(*) AS cnt FROM finance.v_unclassified_transactions"
             )
+            br_counts = await _fetchone(
+                conn,
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM finance.v_latest_positions) AS positions_count,
+                    (SELECT COUNT(*) FROM finance.brokerage_events) AS brokerage_events_count
+                """,
+            )
+
+        acct_dicts = [dict(r) for r in accounts]
+        totals: dict[str, dict[str, Any]] = {}
+        for a in acct_dicts:
+            if not a["is_tracked"]:
+                continue
+            if a.get("latest_balance") is not None:
+                ccy = str(a.get("balance_currency") or a["currency"]).strip()
+                bucket = totals.setdefault(
+                    ccy,
+                    {
+                        "currency": ccy,
+                        "cash_total": Decimal("0"),
+                        "brokerage_total": Decimal("0"),
+                        "brokerage_cost_basis": Decimal("0"),
+                        "brokerage_has_market": True,
+                        "brokerage_positions": 0,
+                    },
+                )
+                bucket["cash_total"] += Decimal(str(a["latest_balance"]))
+            if a.get("portfolio_value") is not None and int(a.get("position_count") or 0) > 0:
+                ccy = str(a.get("portfolio_currency") or a["currency"]).strip()
+                bucket = totals.setdefault(
+                    ccy,
+                    {
+                        "currency": ccy,
+                        "cash_total": Decimal("0"),
+                        "brokerage_total": Decimal("0"),
+                        "brokerage_cost_basis": Decimal("0"),
+                        "brokerage_has_market": True,
+                        "brokerage_positions": 0,
+                    },
+                )
+                bucket["brokerage_total"] += Decimal(str(a["portfolio_value"]))
+                if a.get("portfolio_cost_basis") is not None:
+                    bucket["brokerage_cost_basis"] += Decimal(str(a["portfolio_cost_basis"]))
+                bucket["brokerage_has_market"] = bucket["brokerage_has_market"] and bool(
+                    a.get("has_market_value")
+                )
+                bucket["brokerage_positions"] += int(a.get("position_count") or 0)
+
+        totals_list = []
+        for ccy in sorted(totals):
+            b = totals[ccy]
+            b["combined_total"] = b["cash_total"] + b["brokerage_total"]
+            totals_list.append(b)
+
         return {
-            "accounts": [dict(r) for r in accounts],
+            "accounts": acct_dicts,
+            "totals_by_currency": totals_list,
             "sync_runs": [dict(r) for r in sync_runs],
             "unclassified_count": int(unclassified["cnt"]) if unclassified else 0,
+            "positions_count": int(br_counts["positions_count"]) if br_counts else 0,
+            "brokerage_events_count": int(br_counts["brokerage_events_count"]) if br_counts else 0,
+        }
+
+    async def get_brokerage_inspector_data(self, *, limit: int = 100) -> dict[str, Any]:
+        async with self._pools.ingestor_conn() as conn:
+            positions = await _fetchall(
+                conn,
+                """
+                SELECT captured_at, account_alias, institution_name, security_key, isin, ticker,
+                       name, quantity, unit_price, market_value, cost_basis, currency, source
+                FROM finance.v_latest_positions
+                ORDER BY account_alias ASC,
+                         COALESCE(market_value, cost_basis) DESC NULLS LAST,
+                         security_key ASC
+                """,
+            )
+            events = await _fetchall(
+                conn,
+                """
+                SELECT be.id, be.trade_date, be.settlement_date, be.tax_year, be.event_type,
+                       be.isin, be.ticker, be.name, be.quantity, be.unit_price,
+                       be.gross_amount, be.net_amount, be.fees,
+                       be.trade_currency, be.settlement_currency, be.realized_gain_loss,
+                       a.alias AS account_alias,
+                       rp.payload->>'source' AS payload_source,
+                       COALESCE(
+                           (SELECT jsonb_agg(jsonb_build_object(
+                               'tax_type', tl.tax_type,
+                               'jurisdiction', tl.jurisdiction,
+                               'amount', tl.amount,
+                               'currency', tl.currency
+                           ) ORDER BY tl.tax_type)
+                           FROM finance.brokerage_tax_lines tl
+                           WHERE tl.brokerage_event_id = be.id),
+                           '[]'::jsonb
+                       ) AS tax_lines
+                FROM finance.brokerage_events be
+                JOIN finance.accounts a ON a.id = be.account_id
+                LEFT JOIN finance.raw_payloads rp ON rp.id = be.raw_payload_id
+                ORDER BY be.trade_date DESC, be.ingested_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            tax_summary = await _fetchall(
+                conn,
+                """
+                SELECT tax_year, jurisdiction, tax_type, currency, account_alias,
+                       total_tax_amount, total_taxable_base, line_count
+                FROM finance.v_tax_summary_annual
+                ORDER BY tax_year DESC, jurisdiction ASC, tax_type ASC
+                """,
+            )
+        return {
+            "positions": [dict(r) for r in positions],
+            "brokerage_events": [dict(r) for r in events],
+            "tax_summary": [dict(r) for r in tax_summary],
         }
 
     async def get_recent_transactions(self, *, limit: int = 50) -> list[dict[str, Any]]:
@@ -406,6 +718,31 @@ class IngestorRepository:
                 (limit,),
             )
         return [dict(r) for r in rows]
+
+    async def get_transaction_evidence_keys(self, tx_id: UUID) -> dict[str, Any] | None:
+        async with self._pools.ingestor_conn() as conn:
+            tx = await _fetchone(
+                conn,
+                """
+                SELECT t.id, t.booked_at, t.amount, t.currency,
+                       t.counterparty_name, t.description, a.alias AS account_alias
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE t.id = %s
+                """,
+                (tx_id,),
+            )
+            if not tx:
+                return None
+            links = await _fetchall(
+                conn,
+                "SELECT evidence_key FROM finance.evidence_links "
+                "WHERE transaction_id = %s ORDER BY matched_at DESC",
+                (tx_id,),
+            )
+        result = dict(tx)
+        result["evidence_keys"] = [str(r["evidence_key"]) for r in links]
+        return result
 
     async def get_audit_batches(self, *, limit: int = 20) -> list[dict[str, Any]]:
         async with self._pools.ingestor_conn() as conn:
@@ -500,6 +837,7 @@ class AgentRepository:
                        a.is_active, a.provider, a.institution_name
                 FROM finance.accounts a {where}
                 ORDER BY a.is_tracked DESC, a.alias ASC
+                LIMIT 500
                 """,  # noqa: S608
             )
         return [_serialize_row(dict(r)) for r in rows]
@@ -641,6 +979,7 @@ class AgentRepository:
                 FROM finance.v_category_paths cp
                 JOIN finance.categories c ON c.id = cp.id
                 {where} ORDER BY cp.full_path ASC
+                LIMIT 1000
                 """,  # noqa: S608
             )
         return [_serialize_row(dict(r)) for r in rows]
@@ -995,6 +1334,71 @@ class AgentRepository:
                        new_allocations, actor, batch_reason, changed_at
                 FROM finance.classification_audit {where_sql}
                 ORDER BY changed_at DESC LIMIT %s
+                """,  # noqa: S608
+                params,
+            )
+        return [_serialize_row(dict(r)) for r in rows]
+
+    async def list_positions(self, *, account_id: UUID | None = None) -> list[dict[str, Any]]:
+        where = "WHERE account_id = %s" if account_id is not None else ""
+        params = (account_id,) if account_id is not None else None
+        async with self._pools.agent_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                f"""
+                SELECT captured_at, account_id, account_alias, institution_name,
+                       security_key, isin, wkn, ticker, name,
+                       quantity, unit_price, market_value, cost_basis, currency, source
+                FROM finance.v_latest_positions {where}
+                LIMIT 1000
+                """,  # noqa: S608
+                params,
+            )
+        return [_serialize_row(dict(r)) for r in rows]
+
+    async def list_brokerage_events(self, query: ListBrokerageEventsQuery) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if query.account_id is not None:
+            clauses.append("be.account_id = %s")
+            params.append(query.account_id)
+        if query.event_type is not None:
+            clauses.append("be.event_type = %s")
+            params.append(query.event_type.value)
+        if query.tax_year is not None:
+            clauses.append("be.tax_year = %s")
+            params.append(query.tax_year)
+        if query.isin:
+            clauses.append("be.isin = %s")
+            params.append(query.isin.strip().upper())
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.extend([query.limit, query.offset])
+        async with self._pools.agent_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                f"""
+                SELECT be.id, be.account_id, a.alias AS account_alias, be.event_type,
+                       be.isin, be.wkn, be.ticker, be.name, be.quantity, be.unit_price,
+                       be.gross_amount, be.net_amount, be.fees, be.trade_currency,
+                       be.settlement_currency, be.fx_rate, be.trade_date, be.settlement_date,
+                       be.tax_year, be.realized_gain_loss,
+                       COALESCE((
+                           SELECT json_agg(json_build_object(
+                               'id', tl.id::text, 'tax_type', tl.tax_type,
+                               'jurisdiction', tl.jurisdiction, 'amount', tl.amount::text,
+                               'currency', tl.currency,
+                               'taxable_base', tl.taxable_base::text,
+                               'rate', tl.rate::text,
+                               'teilfreistellung_rate', tl.teilfreistellung_rate::text
+                           ) ORDER BY tl.id ASC)
+                           FROM finance.brokerage_tax_lines tl
+                           WHERE tl.brokerage_event_id = be.id
+                       ), '[]'::json) AS tax_lines
+                FROM finance.brokerage_events be
+                JOIN finance.accounts a ON a.id = be.account_id
+                {where_sql}
+                ORDER BY be.trade_date DESC, be.id ASC
+                LIMIT %s OFFSET %s
                 """,  # noqa: S608
                 params,
             )

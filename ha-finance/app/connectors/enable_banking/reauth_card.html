@@ -1,0 +1,103 @@
+{% set eb = plugins.enable_banking %}
+<div class="card">
+  <h2>Enable Banking (EU PSD2 Read-Only &mdash; PayPal, DKB, Comdirect, Trade Republic &amp; more)</h2>
+  <p class="muted">
+    Connects via <a href="https://enablebanking.com/cp/" target="_blank" rel="noopener noreferrer">Enable Banking</a>
+    (free <strong>Restricted Production</strong> mode for your own personal accounts).
+    Wire-enforced strictly read-only (<code>GET</code> balances/transactions + <code>POST /auth</code> &amp; <code>/sessions</code> only &mdash; zero payment endpoints, zero bank PINs stored).
+  </p>
+
+  <details class="advanced" {% if not eb.configured %}open{% endif %}>
+    <summary>One-Time Setup: Free Enable Banking Restricted Production App</summary>
+    <div class="steps" style="margin-bottom:0.25rem;">
+      <ol>
+        <li>Open <a href="https://enablebanking.com/cp/" target="_blank" rel="noopener noreferrer">enablebanking.com/cp/</a> and sign in.</li>
+        <li>Under <strong>API Applications</strong>, click <strong>Add new application</strong> &rarr; Environment: <strong>Production</strong>, Redirect URL: <code>https://localhost/enablebanking-callback</code>.</li>
+        <li>Download the generated RSA <strong>Private Key (<code>.pem</code>)</strong>, copy the <strong>Application ID</strong>, and activate the app in <strong>Restricted Mode</strong> by linking your own bank / PayPal accounts in the Control Panel.</li>
+        <li>Paste the Application ID and full <code>-----BEGIN PRIVATE KEY-----</code> PEM below and click <strong>Save Enable Banking App</strong>.</li>
+      </ol>
+    </div>
+  </details>
+
+  <form method="post" action="{{ base }}/reauth/enable-banking/config" style="margin-top:0.75rem;">
+    <div class="grid">
+      <div>
+        <label>1. Application ID</label>
+        <input name="app_id" value="{{ eb.app_id }}" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" required>
+        <label>2. Redirect URL</label>
+        <input name="redirect_url" value="{{ eb.redirect_url }}" required>
+        <div class="hint">Must match the Redirect URL registered in Enable Banking Control Panel.</div>
+      </div>
+      <div>
+        <label>3. RSA Private Key (PEM)</label>
+        <textarea name="private_key_pem" rows="4" placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----" style="width:100%; font-family:monospace; font-size:0.8rem;" required></textarea>
+        <div class="hint">Encrypted locally in <code>/data/vault</code>; signs short-lived RS256 JWTs.</div>
+      </div>
+    </div>
+    <button type="submit">Save Enable Banking App</button>
+  </form>
+
+  {% if eb.configured %}
+  <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
+  {% if eb.sessions %}
+  <table style="margin-bottom:0.75rem;">
+    <thead><tr><th>Bank / Provider</th><th>Accounts</th><th>Status</th><th>Action</th></tr></thead>
+    <tbody>
+      {% for s in eb.sessions %}
+      <tr>
+        <td><strong>{{ s.aspsp_name }}</strong> ({{ s.aspsp_country }})</td>
+        <td>{{ s.account_count }}</td>
+        <td>
+          {% if s.needs_reauth %}<span class="pill pill-warn">Re-auth needed</span>
+          {% elif s.days_remaining is not none and s.days_remaining <= 14 %}<span class="pill pill-warn">{{ s.days_remaining }}d left</span>
+          {% else %}<span class="pill pill-ok">Connected{% if s.days_remaining is not none %} ({{ s.days_remaining }}d){% endif %}</span>{% endif %}
+        </td>
+        <td>
+          <form method="post" action="{{ base }}/reauth/enable-banking/disconnect" style="margin:0;">
+            <input type="hidden" name="session_id" value="{{ s.session_id }}">
+            <button type="submit" class="danger" style="margin:0; padding:0.3rem 0.7rem;">Disconnect</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if eb.pending_auth %}
+  <div class="steps" style="border-color: var(--accent);">
+    <strong>Consent Link Ready ({{ eb.pending_auth.aspsp_name }} {{ eb.pending_auth.aspsp_country }}):</strong>
+    <p style="margin:0.4rem 0;">
+      <a class="btn" href="{{ eb.pending_auth.url }}" target="_blank" rel="noopener noreferrer">Open Bank / PayPal Authorization</a>
+    </p>
+    <p class="hint">Approve read-only access, then copy the full <code>https://localhost/enablebanking-callback?code=...&amp;state=...</code> URL from the browser's expected error page into Step B.</p>
+  </div>
+  {% endif %}
+
+  <div class="grid">
+    <form method="post" action="{{ base }}/reauth/enable-banking/start">
+      <label>Step A: Select Bank / Wallet</label>
+      <select name="aspsp_preset">
+        <option value="PayPal|DE">PayPal (DE — Personal / EU)</option>
+        <option value="DKB|DE">DKB (DE)</option>
+        <option value="Comdirect|DE">Comdirect (DE)</option>
+        <option value="Trade Republic|DE">Trade Republic (DE — Cash Account)</option>
+        <option value="custom">Other EU Bank (enter below)</option>
+      </select>
+      <details class="advanced">
+        <summary>Custom ASPSP name &amp; country</summary>
+        <input name="custom_aspsp_name" placeholder="Exact Enable Banking ASPSP name">
+        <input name="custom_aspsp_country" value="DE" maxlength="2" placeholder="DE">
+      </details>
+      <button type="submit">Generate Read-Only Consent Link</button>
+    </form>
+
+    <form method="post" action="{{ base }}/reauth/enable-banking/complete">
+      <label>Step B: Paste Final Callback URL</label>
+      <input name="callback_input" placeholder="https://localhost/enablebanking-callback?code=...&state=..." required>
+      <div class="hint">Paste the full URL (with both <code>code</code> and <code>state</code>) from your browser's address bar.</div>
+      <button type="submit">Complete Bank Connection</button>
+    </form>
+  </div>
+  {% endif %}
+</div>

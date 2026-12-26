@@ -51,6 +51,34 @@ class TransactionStatus(StrEnum):
     PENDING = "pending"
 
 
+class BrokerageEventType(StrEnum):
+    BUY = "buy"
+    SELL = "sell"
+    DIVIDEND = "dividend"
+    DISTRIBUTION = "distribution"
+    INTEREST = "interest"
+    VORABPAUSCHALE = "vorabpauschale"
+    TAX_ADJUSTMENT = "tax_adjustment"
+    SPLIT = "split"
+    SPINOFF = "spinoff"
+    MERGER = "merger"
+    TRANSFER_IN = "transfer_in"
+    TRANSFER_OUT = "transfer_out"
+    FEE = "fee"
+    FX_CONVERSION = "fx_conversion"
+
+
+class BrokerageTaxType(StrEnum):
+    WITHHOLDING_TAX = "withholding_tax"
+    CAPITAL_GAINS_TAX = "capital_gains_tax"
+    SOLIDARITY_SURCHARGE = "solidarity_surcharge"
+    CHURCH_TAX = "church_tax"
+    VORABPAUSCHALE_TAX = "vorabpauschale_tax"
+    TAX_REFUND = "tax_refund"
+    EXEMPTION_USED = "exemption_used"
+    LOSS_POOL_DELTA = "loss_pool_delta"
+
+
 class AuthState(StrEnum):
     NOT_CONFIGURED = "not_configured"
     OK = "ok"
@@ -104,7 +132,60 @@ class BalanceSnapshot(BaseModel):
     source: str
 
 
-def _validate_money_decimal(value: Decimal) -> Decimal:
+class PositionSnapshot(BaseModel):
+    captured_at: datetime
+    account_external_id: str
+    security_key: str
+    isin: str | None = None
+    wkn: str | None = None
+    ticker: str | None = None
+    name: str
+    quantity: Decimal
+    unit_price: Decimal | None = None
+    market_value: Decimal | None = None
+    cost_basis: Decimal | None = None
+    currency: CurrencyCode
+    source: str
+
+
+class CanonicalTaxLine(BaseModel):
+    tax_type: BrokerageTaxType
+    jurisdiction: Annotated[str, StringConstraints(min_length=2, max_length=2, to_upper=True)]
+    amount: Decimal
+    currency: CurrencyCode
+    taxable_base: Decimal | None = None
+    rate: Decimal | None = None
+    teilfreistellung_rate: Decimal | None = None
+
+
+class CanonicalBrokerageEvent(BaseModel):
+    provider: str
+    account_external_id: str
+    event_type: BrokerageEventType
+    isin: str | None = None
+    wkn: str | None = None
+    ticker: str | None = None
+    name: str | None = None
+    quantity: Decimal | None = None
+    unit_price: Decimal | None = None
+    gross_amount: Decimal | None = None
+    net_amount: Decimal | None = None
+    fees: Decimal | None = None
+    trade_currency: CurrencyCode | None = None
+    settlement_currency: CurrencyCode = "EUR"
+    fx_rate: Decimal | None = None
+    trade_date: date
+    settlement_date: date | None = None
+    tax_year: int
+    realized_gain_loss: Decimal | None = None
+    dedup_key: str
+    raw_external_id: str
+    source_doc_key: str | None = None
+    tax_lines: list[CanonicalTaxLine] = Field(default_factory=list)
+    raw_payload: dict[str, Any] = Field(default_factory=dict)
+
+
+def quantize_money(value: Decimal) -> Decimal:
     """Reject non-finite values, oversized magnitudes, and >4 decimal places."""
     if not value.is_finite():
         raise ValueError("Monetary amount must be finite")
@@ -130,7 +211,7 @@ class AllocationInput(BaseModel):
     @field_validator("amount")
     @classmethod
     def _check_amount(cls, value: Decimal) -> Decimal:
-        return _validate_money_decimal(value)
+        return quantize_money(value)
 
     @field_validator("tags")
     @classmethod
@@ -224,7 +305,16 @@ class ListTransactionsQuery(BaseModel):
     tag: str | None = Field(default=None, max_length=64)
     search: str | None = Field(default=None, max_length=200)
     limit: int = Field(default=100, ge=1, le=500)
-    offset: int = Field(default=0, ge=0)
+    offset: int = Field(default=0, ge=0, le=100_000)
+
+
+class ListBrokerageEventsQuery(BaseModel):
+    account_id: UUID | None = None
+    event_type: BrokerageEventType | None = None
+    tax_year: int | None = Field(default=None, ge=1990, le=2100)
+    isin: str | None = Field(default=None, max_length=20)
+    limit: int = Field(default=100, ge=1, le=500)
+    offset: int = Field(default=0, ge=0, le=100_000)
 
 
 class TransferCandidatesQuery(BaseModel):
@@ -234,7 +324,7 @@ class TransferCandidatesQuery(BaseModel):
     @field_validator("amount_tolerance")
     @classmethod
     def _check_tolerance(cls, value: Decimal) -> Decimal:
-        return _validate_money_decimal(value)
+        return quantize_money(value)
 
 
 class EvidenceSearchRequest(BaseModel):
@@ -254,10 +344,6 @@ class EvidenceSearchRequest(BaseModel):
             if s:
                 cleaned.append(s)
         return cleaned
-
-
-def quantize_money(value: Decimal) -> Decimal:
-    return _validate_money_decimal(value)
 
 
 def validate_allocation_sum(tx_amount: Decimal, allocations: list[AllocationInput]) -> None:

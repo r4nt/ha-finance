@@ -1,0 +1,73 @@
+{% set tr_status = plugins.trade_republic.status %}
+{% if tr_status.pending_2fa %}
+<div class="card" style="border-color: var(--warn);">
+  <h2>Trade Republic Login Approval Pending</h2>
+  {% if tr_status.pending_2fa.needs_authenticator %}
+  <p>Enter the verification code from your authenticator app (~{{ tr_status.pending_2fa.countdown_in_seconds }}s).</p>
+  <form method="post" action="{{ base }}/reauth/trade-republic/2fa">
+    <input type="hidden" name="next_path" value="/reauth">
+    <label>Authenticator Verification Code</label>
+    <input name="code" inputmode="numeric" pattern="\d{4,8}" maxlength="8" placeholder="123456" autocomplete="one-time-code" required>
+    <button type="submit">Confirm &amp; Sync Trade Republic Now</button>
+  </form>
+  {% else %}
+  <p>Tap <strong>Approve</strong> on the push notification in your Trade Republic mobile app (~{{ tr_status.pending_2fa.countdown_in_seconds }}s) — sync will start automatically in the background. Refresh shortly to see results.</p>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>Trade Republic (v2 Push-Approval Read-Only API Sync)</h2>
+  <p class="muted">
+    Connects to hardcoded <code>api.traderepublic.com</code> (v2 push-approval login + wire-enforced read-only WebSocket —
+    <strong>zero order, transfer, or payout capability</strong>). Automatically syncs holdings, cash, and downloads &amp; parses statement PDFs
+    (<em>Wertpapierabrechnung</em>, <em>Dividende</em>, <em>Vorabpauschale</em>) directly via the API, backfilling everything reachable on first sync and everything since the last sync afterwards.
+    Your PIN is never stored, and the short-lived session cookie is cleared immediately after syncing.
+  </p>
+
+  {% if tr_status.configured %}
+  <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; margin-bottom:0.75rem; flex-wrap:wrap;">
+    <div>
+      {% if tr_status.phone_masked %}Account: <code>{{ tr_status.phone_masked }}</code> {% endif %}
+      {% if tr_status.last_synced_at %}
+        <span class="pill pill-ok">Last sync: {{ tr_status.last_synced_at }}</span>
+      {% elif tr_status.connected %}
+        <span class="pill pill-ok">Connected</span>
+      {% else %}
+        <span class="pill pill-muted">On-demand</span>
+      {% endif %}
+    </div>
+    <form method="post" action="{{ base }}/reauth/trade-republic/disconnect" style="margin:0;">
+      <input type="hidden" name="next_path" value="/reauth">
+      <button type="submit" class="danger" style="margin:0; padding:0.3rem 0.7rem;">Disconnect</button>
+    </form>
+  </div>
+  {% endif %}
+
+  <form method="post" action="{{ base }}/reauth/trade-republic/login">
+    <input type="hidden" name="next_path" value="/reauth">
+    <div class="grid">
+      <div>
+        <label>Phone Number (E.164){% if tr_status.has_phone %} — optional (saved){% endif %}</label>
+        <input name="phone_number" placeholder="{% if tr_status.has_phone %}Saved ({{ tr_status.phone_masked }}){% else %}+491701234567{% endif %}" pattern="\+\d{8,15}" {% if not tr_status.has_phone %}required{% endif %}>
+        <div class="hint">Include country code with leading <code>+</code> (saved after first sync).</div>
+      </div>
+      <div>
+        <label>4-Digit Trade Republic PIN</label>
+        <input name="pin" type="password" inputmode="numeric" pattern="\d{4}" maxlength="4" placeholder="••••" required>
+        <div class="hint">Sent once for push login and never stored.</div>
+      </div>
+    </div>
+    <div style="display:flex; gap:1.25rem; flex-wrap:wrap; margin:0.4rem 0 0.75rem;">
+      <label style="display:flex; align-items:center; gap:0.4rem; font-weight:normal; margin:0;">
+        <input name="full_backfill" type="checkbox" value="true" style="width:auto; margin:0;">
+        Force full historical backfill (default: max on first sync, since last sync afterwards)
+      </label>
+      <label style="display:flex; align-items:center; gap:0.4rem; font-weight:normal; margin:0;">
+        <input name="depot_only" type="checkbox" value="true" {% if tr_status.depot_only %}checked{% endif %} style="width:auto; margin:0;">
+        Depot &amp; PDFs only (skip TR cash if synced via Enable Banking)
+      </label>
+    </div>
+    <button type="submit">Send App Approval &amp; Sync</button>
+  </form>
+</div>

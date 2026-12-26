@@ -81,12 +81,12 @@ def _normalize_hostport(raw: str, *, default_port: int | None = None) -> str | N
     except ValueError:
         return None
     host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-    if port is None or port == default_port or port in {80, 443}:
+    if port is None or port == default_port:
         return host
     return f"{host}:{port}"
 
 
-def _origin_hostport(origin: str) -> str | None:
+def _origin_scheme_hostport(origin: str) -> tuple[str, str] | None:
     parsed = urlparse(origin.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return None
@@ -96,18 +96,18 @@ def _origin_hostport(origin: str) -> str | None:
         return None
     default_port = 443 if parsed.scheme == "https" else 80
     host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-    if port is None or port == default_port:
-        return host
-    return f"{host}:{port}"
+    hp = host if (port is None or port == default_port) else f"{host}:{port}"
+    return parsed.scheme, hp
 
 
 def ensure_same_origin_post(request: Request) -> None:
-    """Reject cross-origin / same-site browser POSTs while preserving LAN HTTP HA Ingress.
+    """Reject cross-origin / same-site / headerless browser POSTs while preserving LAN HTTP Ingress.
 
     - If Sec-Fetch-Site is present: allow ONLY exact 'same-origin' (unforgeable Fetch Metadata;
       handles privacy extensions or no-referrer policies that send Origin: null).
     - If Sec-Fetch-Site is absent (e.g. non-HTTPS LAN HA OS) and Origin is present: reject 'null'
       and verify Origin host[:port] matches Host or X-Forwarded-Host.
+    - If neither Sec-Fetch-Site nor Origin is present: fail closed (403).
     """
     fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
     if fetch_site:
@@ -125,16 +125,29 @@ def ensure_same_origin_post(request: Request) -> None:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Opaque Origin POST requests are forbidden",
             )
-        origin_hp = _origin_hostport(origin)
-        allowed_hosts: set[str] = set()
-        for hdr in (request.headers.get("Host"), request.headers.get("X-Forwarded-Host")):
-            if hdr:
-                first = hdr.split(",", 1)[0].strip()
-                norm = _normalize_hostport(first)
-                if norm:
-                    allowed_hosts.add(norm)
-        if not origin_hp or origin_hp not in allowed_hosts:
+        parsed_origin = _origin_scheme_hostport(origin)
+        if parsed_origin is None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Origin mismatch on POST request",
             )
+        origin_scheme, origin_hp = parsed_origin
+        default_port = 443 if origin_scheme == "https" else 80
+        allowed_hosts: set[str] = set()
+        for hdr in (request.headers.get("Host"), request.headers.get("X-Forwarded-Host")):
+            if hdr:
+                first = hdr.split(",", 1)[0].strip()
+                norm = _normalize_hostport(first, default_port=default_port)
+                if norm:
+                    allowed_hosts.add(norm)
+        if origin_hp not in allowed_hosts:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Origin mismatch on POST request",
+            )
+        return
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Missing Origin or Sec-Fetch-Site header on POST request",
+    )

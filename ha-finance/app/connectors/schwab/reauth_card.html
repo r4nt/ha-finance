@@ -1,0 +1,82 @@
+{% set s = plugins.schwab %}
+<div class="card">
+  <h2>Charles Schwab Brokerage &amp; Cash (Read-Only)</h2>
+  <p class="muted">
+    Connects to Charles Schwab Trader API v1 strictly read-only (balances, holdings, trades, dividends, and US withholding taxes).
+    All order/trade placement endpoints are structurally blocked by <code>readonly_http_client</code>.
+  </p>
+
+  <details class="advanced" {% if not s.configured %}open{% endif %}>
+    <summary>Setup &amp; 7-Day Refresh Guide (developer.schwab.com)</summary>
+    <ul class="hint" style="margin:0.4rem 0 0.25rem 1.2rem; padding:0;">
+      <li>Create an Individual Developer app (<em>Accounts and Trading Production</em>) at <a href="https://developer.schwab.com/" target="_blank" rel="noopener noreferrer">developer.schwab.com</a> with Callback URL <code>https://127.0.0.1/schwab-callback</code>.</li>
+      <li>Once <strong>Ready for Use</strong>, save App Key &amp; App Secret below, then run Step A (open the generated link) and Step B (paste the full <code>https://127.0.0.1/schwab-callback?code=...&amp;state=...</code> URL from the browser error tab).</li>
+      <li>Schwab refresh tokens expire every 7 days (Home Assistant warns 2 days ahead); repeat Step A &amp; B to refresh.</li>
+    </ul>
+  </details>
+
+  <form method="post" action="{{ base }}/reauth/schwab/config" style="margin-top:0.75rem;">
+    <div class="grid">
+      <div>
+        <label>1. Schwab App Key</label>
+        <input name="app_key" value="{{ s.app_key }}" placeholder="Your Schwab App Key" required>
+        <label>2. Schwab App Secret</label>
+        <input name="app_secret" type="password" placeholder="Your Schwab App Secret" required>
+        <div class="hint">Encrypted locally in private <code>/data/vault</code>.</div>
+      </div>
+      <div>
+        <label>3. Callback URL</label>
+        <input name="redirect_url" value="{{ s.redirect_url }}" required>
+        <div class="hint">Must match the Callback URL in Schwab Developer Portal (default <code>https://127.0.0.1/schwab-callback</code>).</div>
+      </div>
+    </div>
+    <button type="submit">Save Schwab App Credentials</button>
+  </form>
+
+  {% if s.configured %}
+  <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
+  <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; margin-bottom:1rem; flex-wrap:wrap;">
+    <div>
+      <code>schwab</code>
+      {% if s.status.state == "ok" %}
+        <span class="pill pill-ok">Connected ({{ s.status.days_remaining }}d left)</span>
+      {% elif s.status.state == "expiring_soon" %}
+        <span class="pill pill-warn">Expiring Soon ({{ s.status.days_remaining }}d left)</span>
+      {% else %}
+        <span class="pill pill-warn">Re-auth needed</span>
+      {% endif %}
+      {% if s.valid_until %}<span class="muted"> Valid until {{ s.valid_until }}</span>{% elif s.status.message %}<span class="muted"> {{ s.status.message }}</span>{% endif %}
+    </div>
+    {% if s.connected %}
+    <form method="post" action="{{ base }}/reauth/schwab/disconnect" style="margin:0;">
+      <button type="submit" class="danger" style="margin:0; padding:0.35rem 0.75rem;">Disconnect</button>
+    </form>
+    {% endif %}
+  </div>
+
+  {% if s.pending_auth_url %}
+  <div class="steps" style="border-color: var(--accent);">
+    <strong>Schwab Authorization Link Ready:</strong>
+    <p style="margin:0.4rem 0;">
+      <a class="btn" href="{{ s.pending_auth_url }}" target="_blank" rel="noopener noreferrer">Open Charles Schwab Authorization Page</a>
+    </p>
+    <p class="hint" style="word-break:break-all;"><code>{{ s.pending_auth_url }}</code></p>
+  </div>
+  {% endif %}
+
+  <div class="grid">
+    <form method="post" action="{{ base }}/reauth/schwab/start">
+      <label>Step A: Start OAuth2 Flow</label>
+      <div class="hint">Generates a single-use state token valid for 30 minutes.</div>
+      <button type="submit">Generate Schwab Authorization Link</button>
+    </form>
+
+    <form method="post" action="{{ base }}/reauth/schwab/complete">
+      <label>Step B: Paste Final Callback URL</label>
+      <input name="callback_input" placeholder="https://127.0.0.1/schwab-callback?code=...&state=..." required>
+      <div class="hint">Paste the full callback URL from the localhost error tab's address bar.</div>
+      <button type="submit">Complete Schwab Connection</button>
+    </form>
+  </div>
+  {% endif %}
+</div>

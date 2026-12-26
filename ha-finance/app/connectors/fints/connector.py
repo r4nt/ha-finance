@@ -252,6 +252,7 @@ class FinTSConnector:
     """Strictly read-only FinTS 3.0 connector for DKB and comdirect."""
 
     provider_name = "fints"
+    VAULT_NAMESPACES = (FINTS_CONNECTIONS_NAMESPACE, FINTS_PENDING_TAN_NAMESPACE)
 
     def __init__(self, vault: SecretVault) -> None:
         self._vault = vault

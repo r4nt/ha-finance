@@ -14,8 +14,14 @@ import uvicorn
 from app.api.agent_rest import create_agent_app
 from app.api.ingress_ui import create_ingress_app
 from app.config import load_settings
-from app.connectors.fints import FinTSConnector
-from app.connectors.gmail import GmailReadOnlyConnector
+from app.connectors.enable_banking import (
+    EnableBankingConnector,
+    build_enable_banking_plugin,
+)
+from app.connectors.fints import FinTSConnector, build_fints_plugin
+from app.connectors.gmail import GmailReadOnlyConnector, build_gmail_plugin
+from app.connectors.schwab import SchwabConnector, build_schwab_plugin
+from app.connectors.trade_republic import TradeRepublicConnector, build_trade_republic_plugin
 from app.db.pool import DualRolePools
 from app.db.repositories import AgentRepository, IngestorRepository
 from app.evidence.kv_store import EvidenceKVStore
@@ -41,12 +47,12 @@ async def run_services() -> None:
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
     # Clamp verbose third-party transport loggers so log_level=debug never dumps TANs/IBANs/URLs
-    for noisy_logger in ("fints", "httpx", "httpcore", "urllib3"):
+    for noisy_logger in ("fints", "httpx", "httpcore", "urllib3", "websockets"):
         logging.getLogger(noisy_logger).setLevel(logging.WARNING)
     logger = logging.getLogger("ha_finance.runner")
 
     vault = SecretVault(settings.vault_dir)
-    token_manager = AgentTokenManager(vault)
+    token_manager = AgentTokenManager(vault.scoped(AgentTokenManager.NAMESPACE))
     kv_store = EvidenceKVStore(settings.evidence_kv_path)
 
     pools = DualRolePools(settings)
@@ -55,8 +61,11 @@ async def run_services() -> None:
     ingestor_repo = IngestorRepository(pools)
     agent_repo = AgentRepository(pools)
 
-    fints = FinTSConnector(vault)
-    gmail = GmailReadOnlyConnector(vault)
+    enable_banking = EnableBankingConnector(vault.scoped(*EnableBankingConnector.VAULT_NAMESPACES))
+    fints = FinTSConnector(vault.scoped(*FinTSConnector.VAULT_NAMESPACES))
+    trade_republic = TradeRepublicConnector(vault.scoped(*TradeRepublicConnector.VAULT_NAMESPACES))
+    schwab = SchwabConnector(vault.scoped(*SchwabConnector.VAULT_NAMESPACES))
+    gmail = GmailReadOnlyConnector(vault.scoped(*GmailReadOnlyConnector.VAULT_NAMESPACES))
     evidence_service = EvidenceService(
         gmail,
         kv_store,
@@ -69,7 +78,7 @@ async def run_services() -> None:
     orchestrator = SyncOrchestrator(
         settings=settings,
         ingestor_repo=ingestor_repo,
-        connectors=[fints],
+        connectors=[enable_banking, fints, trade_republic, schwab],
         gmail_connector=gmail,
         evidence_service=evidence_service,
         ha_client=ha_client,
@@ -78,11 +87,16 @@ async def run_services() -> None:
     ingress_app = create_ingress_app(
         settings=settings,
         ingestor_repo=ingestor_repo,
-        fints=fints,
-        gmail=gmail,
         kv_store=kv_store,
         orchestrator=orchestrator,
         token_manager=token_manager,
+        reauth_plugins=[
+            build_enable_banking_plugin(enable_banking),
+            build_fints_plugin(fints),
+            build_trade_republic_plugin(trade_republic, orchestrator=orchestrator),
+            build_schwab_plugin(schwab),
+            build_gmail_plugin(gmail),
+        ],
     )
     agent_app = create_agent_app(
         agent_repo=agent_repo,
@@ -98,6 +112,7 @@ async def run_services() -> None:
             port=settings.ingress_port,
             log_level=settings.log_level.lower(),
             proxy_headers=False,
+            access_log=False,
         )
     )
     agent_server = _ManagedUvicornServer(
@@ -107,6 +122,7 @@ async def run_services() -> None:
             port=settings.agent_port,
             log_level=settings.log_level.lower(),
             proxy_headers=False,
+            access_log=False,
         )
     )
 

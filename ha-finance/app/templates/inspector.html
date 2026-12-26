@@ -1,7 +1,130 @@
 {% extends "base.html" %}
 {% block content %}
+<div style="display:flex; gap:0.75rem; flex-wrap:wrap; margin-bottom:1rem;">
+  <a class="btn btn-secondary" href="#positions">Depot Positions ({{ positions | length }})</a>
+  <a class="btn btn-secondary" href="#brokerage-events">Brokerage &amp; Tax Events ({{ brokerage_events | length }})</a>
+  <a class="btn btn-secondary" href="#cash-transactions">Cash Transactions ({{ recent_transactions | length }})</a>
+</div>
+
+<div class="card" id="positions">
+  <h2>Depot Positions (Latest Snapshot)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Account</th>
+        <th>Security</th>
+        <th class="num">Quantity</th>
+        <th class="num">Unit Price</th>
+        <th class="num">Market Value</th>
+        <th class="num">Cost Basis</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for p in positions %}
+      <tr>
+        <td>{{ p.account_alias }}</td>
+        <td>
+          <strong>{{ p.name }}</strong><br>
+          <span class="muted"><code>{{ p.isin or p.ticker or p.security_key }}</code></span>
+        </td>
+        <td class="num">{{ p.quantity }}</td>
+        <td class="num">{% if p.unit_price is not none %}{{ "%.4f"|format(p.unit_price) }} {{ p.currency }}{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="num">{% if p.market_value is not none %}{{ "%.2f"|format(p.market_value) }} {{ p.currency }}{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="num">{% if p.cost_basis is not none %}{{ "%.2f"|format(p.cost_basis) }} {{ p.currency }}{% else %}<span class="muted">—</span>{% endif %}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">No brokerage positions synced yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if tax_summary %}
 <div class="card">
-  <h2>Recent Transactions (Read-Only View)</h2>
+  <h2>Annual Brokerage Tax Summary</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Tax Year</th>
+        <th>Account</th>
+        <th>Jurisdiction</th>
+        <th>Tax Type</th>
+        <th class="num">Lines</th>
+        <th class="num">Total Tax</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for ts in tax_summary %}
+      <tr>
+        <td><strong>{{ ts.tax_year }}</strong></td>
+        <td>{{ ts.account_alias }}</td>
+        <td>{{ ts.jurisdiction }}</td>
+        <td><code>{{ ts.tax_type }}</code></td>
+        <td class="num">{{ ts.line_count }}</td>
+        <td class="num">{{ "%.2f"|format(ts.total_tax_amount) }} {{ ts.currency }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<div class="card" id="brokerage-events">
+  <h2>Brokerage &amp; Tax Events (Latest {{ brokerage_events | length }})</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Date</th>
+        <th>Account</th>
+        <th>Type</th>
+        <th>Security</th>
+        <th class="num">Qty</th>
+        <th class="num">Net / Gross</th>
+        <th>Tax Lines</th>
+        <th>Source</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for ev in brokerage_events %}
+      <tr>
+        <td class="muted">{{ ev.trade_date }}</td>
+        <td>{{ ev.account_alias }}</td>
+        <td><span class="pill pill-muted">{{ ev.event_type }}</span></td>
+        <td>
+          <strong>{{ ev.name or '—' }}</strong>
+          {% if ev.isin or ev.ticker %}<br><span class="muted"><code>{{ ev.isin or ev.ticker }}</code></span>{% endif %}
+        </td>
+        <td class="num">{% if ev.quantity is not none %}{{ ev.quantity }}{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="num">
+          {% if ev.net_amount is not none %}{{ "%.2f"|format(ev.net_amount) }} {{ ev.settlement_currency }}{% else %}—{% endif %}
+          {% if ev.fees %}<br><span class="muted" style="font-size:0.8rem;">fee {{ "%.2f"|format(ev.fees) }}</span>{% endif %}
+        </td>
+        <td>
+          {% if ev.tax_lines %}
+            {% for tl in ev.tax_lines %}
+              <div style="font-size:0.82rem;"><code>{{ tl.tax_type }}</code>: {{ "%.2f"|format(tl.amount) }} {{ tl.currency }}</div>
+            {% endfor %}
+          {% else %}
+            <span class="muted">—</span>
+          {% endif %}
+        </td>
+        <td>
+          {% if ev.payload_source == 'trade_republic_api_pdf' %}
+            <span class="pill pill-ok">API PDF</span>
+          {% else %}
+            <span class="pill pill-muted">API</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="8" class="muted">No brokerage events synced yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card" id="cash-transactions">
+  <h2>Recent Cash Transactions (Read-Only View)</h2>
   <table>
     <thead>
       <tr>
@@ -30,7 +153,13 @@
             <span class="pill pill-warn">Unclassified</span>
           {% endif %}
         </td>
-        <td>{{ t.evidence_count }}</td>
+        <td>
+          {% if t.evidence_count > 0 %}
+            <a href="{{ base }}/inspector/tx/{{ t.id }}">{{ t.evidence_count }} receipt(s)</a>
+          {% else %}
+            <span class="muted">0</span>
+          {% endif %}
+        </td>
       </tr>
       {% else %}
       <tr><td colspan="6" class="muted">No transactions ingested yet.</td></tr>

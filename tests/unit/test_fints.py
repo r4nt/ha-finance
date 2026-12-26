@@ -21,7 +21,7 @@ from fints.segments.auth import HITAN6, HKTAN6
 from fints.utils import Password, mt940_to_array
 
 from app.connectors.base import WriteMethodBlockedError
-from app.connectors.fints import (
+from app.connectors.fints.connector import (
     FINTS_CONNECTIONS_NAMESPACE,
     FinTSAuthRequiredError,
     FinTSConnector,

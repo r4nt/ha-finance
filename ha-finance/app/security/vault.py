@@ -16,7 +16,7 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
-_NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,63}$")
+_NAMESPACE_RE = re.compile(r"\A[a-z0-9][a-z0-9_\-]{0,63}\Z")
 
 
 class VaultError(RuntimeError):
@@ -75,7 +75,7 @@ class SecretVault:
             raise
 
     def _ns_path(self, namespace: str) -> Path:
-        if not _NAMESPACE_RE.match(namespace):
+        if not _NAMESPACE_RE.fullmatch(namespace):
             raise VaultError(f"Invalid vault namespace: {namespace!r}")
         return self._dir / f"{namespace}.enc"
 
@@ -103,6 +103,39 @@ class SecretVault:
             return None
         st = path.stat()
         return (st.st_mtime_ns, st.st_ino, st.st_size)
+
+    def scoped(self, *namespaces: str) -> SecretVault:
+        """Return a vault view restricted strictly to the allowlisted namespaces."""
+        allowed = frozenset(namespaces)
+        for ns in allowed:
+            self._ns_path(ns)
+        return _ScopedSecretVault(self, allowed)
+
+
+class _ScopedSecretVault(SecretVault):
+    """Fail-closed per-component vault wrapper enforcing namespace isolation."""
+
+    def __init__(self, inner: SecretVault, allowed: frozenset[str]) -> None:
+        self._inner = inner
+        self._allowed = allowed
+
+    def _check(self, namespace: str) -> str:
+        if namespace not in self._allowed:
+            raise VaultError(f"Vault namespace {namespace!r} is outside component scope")
+        return namespace
+
+    def set_json(self, namespace: str, data: dict[str, Any]) -> None:
+        self._inner.set_json(self._check(namespace), data)
+
+    def get_json(self, namespace: str) -> dict[str, Any] | None:
+        return self._inner.get_json(self._check(namespace))
+
+    def get_stat_key(self, namespace: str) -> tuple[int, int, int] | None:
+        return self._inner.get_stat_key(self._check(namespace))
+
+    def scoped(self, *namespaces: str) -> SecretVault:
+        allowed = frozenset(self._check(ns) for ns in namespaces)
+        return _ScopedSecretVault(self._inner, allowed)
 
 
 class AgentTokenManager:

@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <p style="margin-top:0;"><a href="{{ base }}/inspector">&larr; Back to Inspector</a></p>
+  <h2>Linked Gmail Evidence</h2>
+  <p>
+    <strong>{{ tx.counterparty_name or '—' }}</strong> &middot;
+    <strong>{{ tx.amount }} {{ tx.currency }}</strong> &middot;
+    <span class="muted">{{ tx.account_alias }} &middot; {{ tx.booked_at }}</span>
+  </p>
+  {% if tx.description %}
+    <p class="muted" style="margin-bottom:0;">{{ tx.description }}</p>
+  {% endif %}
+</div>
+
+{% for item in evidence_items %}
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:baseline; gap:1rem; flex-wrap:wrap;">
+    <h3 style="margin:0;">{{ item.subject or '(No subject)' }}</h3>
+    {% if item.gmail_url %}
+      <a href="{{ item.gmail_url }}" target="_blank" rel="noopener noreferrer">Open in Gmail &nearr;</a>
+    {% endif %}
+  </div>
+  <p class="muted" style="margin:0.4rem 0 0.75rem 0;">
+    Inbox: <code>{{ item.account_alias }}</code>
+    {% if item.from %} &middot; From: {{ item.from }}{% endif %}
+    {% if item.date %} &middot; {{ item.date }}{% endif %}
+  </p>
+  <pre style="white-space:pre-wrap; word-break:break-word; max-height:28rem; overflow:auto; margin:0; padding:0.75rem; background:rgba(127,127,127,0.08); border-radius:6px; font-size:0.85rem;">{{ item.text_body or item.snippet or '(Empty body)' }}</pre>
+</div>
+{% else %}
+<div class="card">
+  <p class="muted" style="margin:0;">No Gmail receipt text linked to this transaction.</p>
+</div>
+{% endfor %}
+{% endblock %}

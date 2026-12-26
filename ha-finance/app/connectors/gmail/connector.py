@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
 import httpx
+from pypdf import PdfReader
 
 from app.connectors.base import (
     ALIAS_RE,
+    ConnectorError,
     extract_oauth_code_and_state,
+    latest_pending_oauth,
     load_fresh_vault_map,
     readonly_http_client,
 )
@@ -33,9 +38,43 @@ GMAIL_PENDING_NAMESPACE = "gmail_pending_auth"
 
 _PENDING_STATE_TTL = timedelta(minutes=30)
 MAX_CLEAN_BODY_CHARS = 24_000
+_MAX_PDF_ATTACHMENTS_PER_MSG = 2
+_MAX_PDF_ATTACHMENT_BYTES = 5 * 1024 * 1024
+_MAX_PDF_ATTACHMENT_B64_RESP_BYTES = 7_500_000
+_MAX_PDF_ATTACHMENT_PAGES = 10
+_MAX_PDF_ATTACHMENT_CHARS = 12_000
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
-class GmailConnectorError(RuntimeError):
+def _extract_pdf_attachment_text(pdf_bytes: bytes) -> str:
+    """Fail-closed plain-text extractor for Gmail PDF invoice attachments."""
+    if (
+        not pdf_bytes
+        or len(pdf_bytes) > _MAX_PDF_ATTACHMENT_BYTES
+        or not pdf_bytes.startswith(b"%PDF-")
+    ):
+        return ""
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        if len(reader.pages) > _MAX_PDF_ATTACHMENT_PAGES:
+            return ""
+        chunks: list[str] = []
+        total = 0
+        for page in reader.pages:
+            text = (page.extract_text() or "").strip()
+            if not text:
+                continue
+            remaining = _MAX_PDF_ATTACHMENT_CHARS - total
+            if remaining <= 0:
+                break
+            chunks.append(text[:remaining])
+            total += min(len(text), remaining)
+        return "\n\n".join(chunks).strip()
+    except Exception:
+        return ""
+
+
+class GmailConnectorError(ConnectorError):
     """Raised on Gmail OAuth, scope validation, or read-only API errors."""
 
 
@@ -83,6 +122,11 @@ class GmailReadOnlyConnector:
     """Multi-account Gmail evidence connector enforcing strict gmail.readonly access."""
 
     provider_name = "gmail"
+    VAULT_NAMESPACES = (
+        GMAIL_CLIENT_NAMESPACE,
+        GMAIL_ACCOUNTS_NAMESPACE,
+        GMAIL_PENDING_NAMESPACE,
+    )
 
     def __init__(self, vault: SecretVault) -> None:
         self._vault = vault
@@ -148,6 +192,16 @@ class GmailReadOnlyConnector:
             accounts[account_alias]["reauth_reason"] = reason
             self._vault.set_json(GMAIL_ACCOUNTS_NAMESPACE, accounts)
 
+    def get_pending_auth(self) -> dict[str, str] | None:
+        """Return the latest unexpired pending OAuth authorization link for Ingress UI display."""
+        latest = latest_pending_oauth(self._vault, GMAIL_PENDING_NAMESPACE, _PENDING_STATE_TTL)
+        if not latest:
+            return None
+        return {
+            "account_alias": str(latest.get("account_alias") or ""),
+            "url": str(latest["url"]),
+        }
+
     def start_authorization(self, *, account_alias: str) -> dict[str, str]:
         cfg = self.get_oauth_client()
         if not cfg:
@@ -159,10 +213,6 @@ class GmailReadOnlyConnector:
             )
 
         state = secrets.token_urlsafe(24)
-        pending = self._load_fresh_pending()
-        pending[state] = {"account_alias": alias, "created_at": datetime.now(UTC).isoformat()}
-        self._vault.set_json(GMAIL_PENDING_NAMESPACE, pending)
-
         query = urlencode(
             {
                 "client_id": cfg["client_id"],
@@ -174,7 +224,15 @@ class GmailReadOnlyConnector:
                 "state": state,
             }
         )
-        return {"url": f"{GOOGLE_AUTH_URL}?{query}", "state": state}
+        url = f"{GOOGLE_AUTH_URL}?{query}"
+        pending = self._load_fresh_pending()
+        pending[state] = {
+            "account_alias": alias,
+            "url": url,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+        self._vault.set_json(GMAIL_PENDING_NAMESPACE, pending)
+        return {"url": url, "state": state}
 
     async def complete_authorization(
         self, callback_input: str, *, fallback_alias: str | None = None
@@ -357,11 +415,21 @@ class GmailReadOnlyConnector:
         clamped = max(1, min(max_results, 15))
 
         async with self._http() as client:
-            list_resp = await client.get(
-                f"{GMAIL_API_BASE}/messages",
-                headers=headers,
-                params={"q": query, "maxResults": clamped},
-            )
+            list_resp: httpx.Response | None = None
+            for delay in (0.0, 1.0, 2.5):
+                if delay:
+                    await asyncio.sleep(delay)
+                list_resp = await client.get(
+                    f"{GMAIL_API_BASE}/messages",
+                    headers=headers,
+                    params={"q": query, "maxResults": clamped},
+                )
+                is_rate_limit = list_resp.status_code == 429 or (
+                    list_resp.status_code == 403 and "ratelimitexceeded" in list_resp.text.lower()
+                )
+                if not is_rate_limit:
+                    break
+            assert list_resp is not None
             if list_resp.status_code == 401:
                 async with self._token_lock:
                     self._mark_account_needs_reauth(
@@ -382,11 +450,64 @@ class GmailReadOnlyConnector:
                 )
                 if msg_resp.status_code >= 400:
                     continue
-                fetched.append(self._parse_message(account_alias, msg_resp.json()))
+                raw_msg = msg_resp.json()
+                pdf_texts = await self._fetch_pdf_attachments(
+                    client, headers=headers, safe_msg_id=safe_id, payload=raw_msg.get("payload")
+                )
+                fetched.append(self._parse_message(account_alias, raw_msg, pdf_texts=pdf_texts))
         return fetched
 
+    async def _fetch_pdf_attachments(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        headers: dict[str, str],
+        safe_msg_id: str,
+        payload: Any,
+    ) -> list[tuple[str, str]]:
+        if not isinstance(payload, dict):
+            return []
+        refs: list[tuple[str, str | None, str | None]] = []
+        self._collect_pdf_refs(payload, refs)
+        extracted: list[tuple[str, str]] = []
+        for name, att_id, inline_b64 in refs[:_MAX_PDF_ATTACHMENTS_PER_MSG]:
+            raw_b64 = inline_b64
+            if not raw_b64 and att_id:
+                safe_att = quote(att_id, safe="")
+                try:
+                    resp = await client.get(
+                        f"{GMAIL_API_BASE}/messages/{safe_msg_id}/attachments/{safe_att}",
+                        headers=headers,
+                    )
+                except httpx.HTTPError:
+                    continue
+                if not (200 <= resp.status_code < 300) or (
+                    len(resp.content) > _MAX_PDF_ATTACHMENT_B64_RESP_BYTES
+                ):
+                    continue
+                try:
+                    data = resp.json()
+                except ValueError:
+                    continue
+                raw_b64 = str(data.get("data") or "") if isinstance(data, dict) else ""
+            if not raw_b64:
+                continue
+            try:
+                pdf_bytes = base64.urlsafe_b64decode(raw_b64 + "===")
+            except ValueError:
+                continue
+            if text := await asyncio.to_thread(_extract_pdf_attachment_text, pdf_bytes):
+                extracted.append((name, text))
+        return extracted
+
     @classmethod
-    def _parse_message(cls, account_alias: str, raw: dict[str, Any]) -> dict[str, Any]:
+    def _parse_message(
+        cls,
+        account_alias: str,
+        raw: dict[str, Any],
+        *,
+        pdf_texts: list[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
         payload = raw.get("payload") or {}
         hdrs = {
             str(h.get("name", "")).lower(): str(h.get("value", ""))
@@ -408,6 +529,9 @@ class GmailReadOnlyConnector:
             body_text = plain_text
         else:
             body_text = str(raw.get("snippet") or "")
+
+        for att_name, att_text in pdf_texts or ():
+            body_text = f"{body_text}\n\n--- Attachment: {att_name} ---\n{att_text}".strip()
 
         if len(body_text) > MAX_CLEAN_BODY_CHARS:
             body_text = body_text[:MAX_CLEAN_BODY_CHARS] + "\n...[truncated]"
@@ -442,3 +566,28 @@ class GmailReadOnlyConnector:
                 html_parts.append(decoded)
         for child in part.get("parts") or []:
             cls._collect_parts(child, plain_parts, html_parts)
+
+    @classmethod
+    def _collect_pdf_refs(
+        cls, part: dict[str, Any], out: list[tuple[str, str | None, str | None]]
+    ) -> None:
+        if len(out) >= _MAX_PDF_ATTACHMENTS_PER_MSG:
+            return
+        mime = str(part.get("mimeType") or "").lower()
+        raw_name = str(part.get("filename") or "").strip()
+        is_pdf = mime == "application/pdf" or (
+            mime == "application/octet-stream" and raw_name.lower().endswith(".pdf")
+        )
+        if is_pdf:
+            raw_body = part.get("body")
+            body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
+            size = int(body.get("size") or 0)
+            if size <= _MAX_PDF_ATTACHMENT_BYTES:
+                safe_name = _CONTROL_RE.sub("", Path(raw_name or "attachment.pdf").name)[:120]
+                att_id = str(body.get("attachmentId") or "").strip() or None
+                inline = str(body.get("data") or "").strip() or None
+                if att_id or inline:
+                    out.append((safe_name or "attachment.pdf", att_id, inline))
+        for child in part.get("parts") or []:
+            if isinstance(child, dict):
+                cls._collect_pdf_refs(child, out)

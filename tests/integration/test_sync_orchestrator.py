@@ -18,7 +18,7 @@ import respx
 from app.config import Settings, load_settings
 from app.connectors.base import ConnectorAuthRequiredError
 from app.connectors.fints import FinTSAuthRequiredError, FinTSConnector
-from app.connectors.gmail import (
+from app.connectors.gmail.connector import (
     GMAIL_ACCOUNTS_NAMESPACE,
     GMAIL_READONLY_SCOPE,
     GmailReadOnlyConnector,
@@ -238,10 +238,11 @@ async def test_sync_orchestrator_end_to_end_gmail_match_fints_and_zero_account_g
         dash = await ingestor.get_dashboard_summary()
         assert all(r["provider"] != "fints" for r in dash["sync_runs"])
 
-        # 2. Second sync computes per-account dynamic lookback (DKB -> 14d)
+        # 2. Initial sync requested max backfill (3650d); second sync computes dynamic 14d
         res2 = await orch.sync_all(lookback_days=None)
         assert res2["mock_bank"]["inserted"] == 0
         dkb_windows = [w for w in bank.requested_windows if w[0] == "DE89370400440532013000"]
+        assert (dkb_windows[0][2] - dkb_windows[0][1]).days == 3650
         assert (dkb_windows[-1][2] - dkb_windows[-1][1]).days == 14
 
         # 3. PROD-6: 0 active accounts / AUTH_REQUIRED must NOT log 'ok' or advance last_sync
@@ -382,7 +383,7 @@ def test_migration_autocreate_delayed_agent_role_and_custom_role_names(tmp_path:
             db_agent_password="auto_agt_pw",
         )
         applied = run_migrations(settings)
-        assert applied == ["0001_initial_schema"]
+        assert applied == ["0001_initial_schema", "0002_brokerage_schema"]
 
         # Now create the custom agent role AFTER initial migrations ran and re-run run_migrations()
         with psycopg.connect(server.get_uri(database="postgres"), autocommit=True) as conn:
@@ -403,12 +404,21 @@ def test_migration_autocreate_delayed_agent_role_and_custom_role_names(tmp_path:
                 """
             )
 
-        # Verify custom_agt has least-privilege grants & is blocked from tracked mutations
+        # Verify custom_agt has least-privilege grants & is blocked from tracked/brokerage mutations
         with psycopg.connect(settings.agent_dsn) as agent_conn:
             row = agent_conn.execute("SELECT COUNT(*) FROM finance.accounts").fetchone()
             assert row == (1,)
+            assert agent_conn.execute(
+                "SELECT COUNT(*) FROM finance.v_latest_positions"
+            ).fetchone() == (0,)
+            assert agent_conn.execute(
+                "SELECT COUNT(*) FROM finance.v_tax_summary_annual"
+            ).fetchone() == (0,)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 agent_conn.execute("DELETE FROM finance.transactions")
+            agent_conn.rollback()
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                agent_conn.execute("DELETE FROM finance.brokerage_events")
             agent_conn.rollback()
             with pytest.raises(psycopg.errors.RaiseException, match="untracked_own"):
                 agent_conn.execute(

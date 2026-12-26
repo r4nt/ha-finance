@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 _PG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 _RESERVED_DB_NAMES = frozenset({"postgres", "template0", "template1", "homeassistant"})
@@ -64,6 +64,12 @@ class Settings(BaseModel):
         if not cleaned.startswith("/") and "/" in cleaned:
             raise ValueError(f"Invalid PostgreSQL hostname: {value!r}")
         return cleaned
+
+    @model_validator(mode="after")
+    def _validate_distinct_db_roles(self) -> Settings:
+        if self.db_agent_user.strip() == self.db_ingestor_user.strip():
+            raise ValueError("db_agent_user must differ from db_ingestor_user")
+        return self
 
     @property
     def vault_dir(self) -> Path:

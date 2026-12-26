@@ -85,16 +85,22 @@ class EvidenceKVStore:
             )
         self._chmod_db_files()
 
-    def get_many(self, evidence_keys: list[str]) -> list[dict[str, Any]]:
+    def get_many(
+        self, evidence_keys: list[str], *, source_type: str | None = None
+    ) -> list[dict[str, Any]]:
         if not evidence_keys:
             return []
         placeholders = ",".join("?" for _ in evidence_keys)
+        params: list[Any] = list(evidence_keys)
+        sql = (
+            f"SELECT evidence_key, payload_json FROM evidence_items "  # noqa: S608
+            f"WHERE evidence_key IN ({placeholders})"
+        )
+        if source_type is not None:
+            sql += " AND source_type = ?"
+            params.append(source_type)
         with contextlib.closing(self._connect()) as conn:
-            rows = conn.execute(
-                f"SELECT evidence_key, payload_json FROM evidence_items "  # noqa: S608
-                f"WHERE evidence_key IN ({placeholders})",
-                evidence_keys,
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         by_key = {str(r["evidence_key"]): json.loads(r["payload_json"]) for r in rows}
         return [by_key[k] for k in evidence_keys if k in by_key]
 

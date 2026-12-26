@@ -200,7 +200,7 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
     tx_xfer_in = UUID(str(com_txs[0]["id"]))
     tx_usd = UUID(str(usd_txs[0]["id"]))
 
-    # 1. Database-enforced security checks (SEC-8 / REL-19)
+    # 1. Database-enforced security checks (SEC-8 / REL-19 / SEC-CORE-5)
     async with clean_pools.agent_conn() as conn:
         for forbidden_sql in (
             "UPDATE finance.transactions SET amount = 0",
@@ -208,6 +208,11 @@ async def test_dual_role_security_views_concurrency_and_rollback_regressions(
             "SELECT * FROM finance.raw_payloads",
             "SELECT * FROM finance.sync_runs",
             "DELETE FROM finance.balance_snapshots",
+            "DELETE FROM finance.position_snapshots",
+            "DELETE FROM finance.brokerage_events",
+            "SELECT counterparty_iban FROM finance.transactions",
+            "SELECT raw_payload_id FROM finance.transactions",
+            "SELECT source_doc_key FROM finance.brokerage_events",
         ):
             with pytest.raises(pg_errors.InsufficientPrivilege):
                 await conn.execute(forbidden_sql)

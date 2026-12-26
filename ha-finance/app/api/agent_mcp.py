@@ -14,6 +14,7 @@ from pydantic import Field
 from app.connectors.gmail import GmailConnectorError
 from app.db.repositories import AgentRepository
 from app.domain.models import (
+    BrokerageEventType,
     CategoryMoveRequest,
     CategoryUpsertRequest,
     ClassifiedFilter,
@@ -22,6 +23,7 @@ from app.domain.models import (
     EvidenceSearchRequest,
     FlowType,
     LinkTransferRequest,
+    ListBrokerageEventsQuery,
     ListTransactionsQuery,
     TransferCandidatesQuery,
     UntrackedAccountUpsertRequest,
@@ -88,6 +90,32 @@ def build_agent_mcp_server(repo: AgentRepository, evidence: EvidenceService) -> 
         return await repo.list_accounts(include_untracked=include_untracked)
 
     @mcp.tool()
+    async def list_positions(account_id: UUID | None = None) -> list[dict[str, Any]]:
+        """List latest brokerage holdings snapshots across tracked brokerage accounts."""
+        return await repo.list_positions(account_id=account_id)
+
+    @mcp.tool()
+    async def list_brokerage_events(
+        account_id: UUID | None = None,
+        event_type: BrokerageEventType | None = None,
+        tax_year: Annotated[int | None, Field(ge=1990, le=2100)] = None,
+        isin: Annotated[str | None, Field(max_length=20)] = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+        offset: Annotated[int, Field(ge=0, le=100_000)] = 0,
+    ) -> list[dict[str, Any]]:
+        """List read-only brokerage trades, dividends, and German/US tax lines."""
+        return await repo.list_brokerage_events(
+            ListBrokerageEventsQuery(
+                account_id=account_id,
+                event_type=event_type,
+                tax_year=tax_year,
+                isin=isin,
+                limit=limit,
+                offset=offset,
+            )
+        )
+
+    @mcp.tool()
     async def list_transactions(
         classified: ClassifiedFilter = "unclassified",
         since: datetime | None = None,
@@ -99,7 +127,7 @@ def build_agent_mcp_server(repo: AgentRepository, evidence: EvidenceService) -> 
         tag: Annotated[str | None, Field(max_length=64)] = None,
         search: Annotated[str | None, Field(max_length=200)] = None,
         limit: Annotated[int, Field(ge=1, le=500)] = 100,
-        offset: Annotated[int, Field(ge=0)] = 0,
+        offset: Annotated[int, Field(ge=0, le=100_000)] = 0,
     ) -> list[dict[str, Any]]:
         """List canonical transactions with current allocations and linked evidence keys."""
         return await repo.list_transactions(

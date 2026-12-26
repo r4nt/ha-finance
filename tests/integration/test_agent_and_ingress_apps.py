@@ -16,23 +16,34 @@ import respx
 from app.api.agent_rest import create_agent_app
 from app.api.ingress_ui import create_ingress_app
 from app.config import Settings
-from app.connectors.fints import FinTSConnector, FinTSError
-from app.connectors.gmail import (
+from app.connectors.enable_banking import (
+    EnableBankingConnector,
+    build_enable_banking_plugin,
+)
+from app.connectors.fints import FinTSConnector, FinTSError, build_fints_plugin
+from app.connectors.gmail import GmailReadOnlyConnector, build_gmail_plugin
+from app.connectors.gmail.connector import (
     GMAIL_ACCOUNTS_NAMESPACE,
     GMAIL_READONLY_SCOPE,
     GOOGLE_TOKEN_URL,
-    GmailReadOnlyConnector,
 )
+from app.connectors.schwab import SchwabConnector, build_schwab_plugin
+from app.connectors.trade_republic import TradeRepublicConnector, build_trade_republic_plugin
 from app.db.pool import DualRolePools
 from app.db.repositories import AgentRepository, IngestorRepository
 from app.domain.models import (
     AccountType,
     AllocationInput,
+    BrokerageEventType,
+    BrokerageTaxType,
     CanonicalAccount,
+    CanonicalBrokerageEvent,
+    CanonicalTaxLine,
     CanonicalTransaction,
     ClassifyBatchRequest,
     ClassifyItemInput,
     FlowType,
+    PositionSnapshot,
 )
 from app.evidence.kv_store import EvidenceKVStore
 from app.evidence.matcher import EvidenceService
@@ -157,6 +168,60 @@ async def _seed_agent_fixture(
         evidence_key="gmail:personal:msg-1",
         source_account="personal",
     )
+    await ingestor.insert_position_snapshots(
+        com_id,
+        [
+            PositionSnapshot(
+                captured_at=datetime(2026, 12, 24, 10, 0, tzinfo=UTC),
+                account_external_id="DE12200411330123456789",
+                security_key="IE00BK5BQT80",
+                isin="IE00BK5BQT80",
+                ticker="VWCE",
+                name="Vanguard FTSE All-World",
+                quantity=Decimal("10.50000000"),
+                unit_price=Decimal("120.00"),
+                market_value=Decimal("1260.00"),
+                currency="EUR",
+                source="fints",
+            )
+        ],
+    )
+    await ingestor.insert_brokerage_events(
+        com_id,
+        [
+            CanonicalBrokerageEvent(
+                provider="fints",
+                account_external_id="DE12200411330123456789",
+                event_type=BrokerageEventType.DIVIDEND,
+                isin="IE00BK5BQT80",
+                ticker="VWCE",
+                name="Vanguard FTSE All-World",
+                gross_amount=Decimal("50.00"),
+                net_amount=Decimal("36.81"),
+                settlement_currency="EUR",
+                trade_date=date(2026, 12, 15),
+                tax_year=2026,
+                dedup_key="div:vwce:2026-12-15",
+                raw_external_id="div-1",
+                tax_lines=[
+                    CanonicalTaxLine(
+                        tax_type=BrokerageTaxType.CAPITAL_GAINS_TAX,
+                        jurisdiction="DE",
+                        amount=Decimal("-12.50"),
+                        currency="EUR",
+                        taxable_base=Decimal("50.00"),
+                    ),
+                    CanonicalTaxLine(
+                        tax_type=BrokerageTaxType.SOLIDARITY_SURCHARGE,
+                        jurisdiction="DE",
+                        amount=Decimal("-0.69"),
+                        currency="EUR",
+                    ),
+                ],
+                raw_payload={"id": "div-1"},
+            )
+        ],
+    )
 
     vault = SecretVault(tmp_path / "vault")
     token_mgr = AgentTokenManager(vault)
@@ -228,6 +293,13 @@ async def test_agent_api_rest_full_surface_and_security_isolation(
         assert len(accts) == 2
         for a in accts:
             assert "metadata" not in a and "external_id" not in a
+
+        # Phase 2 brokerage read-only endpoints (positions & brokerage events with tax lines)
+        pos_resp = await client.get("/api/v1/positions", headers=headers)
+        assert pos_resp.status_code == 200 and pos_resp.json()[0]["isin"] == "IE00BK5BQT80"
+        ev_br = await client.get("/api/v1/brokerage-events?tax_year=2026", headers=headers)
+        assert ev_br.status_code == 200 and len(ev_br.json()[0]["tax_lines"]) == 2
+        assert "source_doc_key" not in ev_br.json()[0]
 
         # get_transaction & evidence 200/404
         assert (
@@ -522,6 +594,10 @@ async def test_agent_api_mcp_tools_bounds_and_dry_run_rollback(
         ).json()["id"]
 
         assert not (await _mcp_call(client, mcp_headers, "list_accounts", {}))["isError"]
+        assert not (await _mcp_call(client, mcp_headers, "list_positions", {}))["isError"]
+        assert not (
+            await _mcp_call(client, mcp_headers, "list_brokerage_events", {"tax_year": 2026})
+        )["isError"]
         assert not (
             await _mcp_call(client, mcp_headers, "list_transactions", {"classified": "all"})
         )["isError"]
@@ -647,7 +723,10 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
     vault = SecretVault(tmp_path / "vault")
     token_mgr = AgentTokenManager(vault)
     kv = EvidenceKVStore(tmp_path / "evidence_kv.sqlite")
+    enable_banking = EnableBankingConnector(vault)
     fints = FinTSConnector(vault)
+    trade_republic = TradeRepublicConnector(vault)
+    schwab = SchwabConnector(vault)
     gmail = GmailReadOnlyConnector(vault)
     ev_svc = EvidenceService(gmail, kv)
 
@@ -655,19 +734,25 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
     orch = SyncOrchestrator(
         settings=prod_settings,
         ingestor_repo=ingestor,
-        connectors=[fints],
+        connectors=[enable_banking, fints, trade_republic, schwab],
         gmail_connector=gmail,
         evidence_service=ev_svc,
         ha_client=HASupervisorClient(prod_settings),
     )
+    all_plugins = [
+        build_enable_banking_plugin(enable_banking),
+        build_fints_plugin(fints),
+        build_trade_republic_plugin(trade_republic),
+        build_schwab_plugin(schwab),
+        build_gmail_plugin(gmail),
+    ]
     prod_app = create_ingress_app(
         settings=prod_settings,
         ingestor_repo=ingestor,
-        fints=fints,
-        gmail=gmail,
         kv_store=kv,
         orchestrator=orch,
         token_manager=token_mgr,
+        reauth_plugins=all_plugins,
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=prod_app), base_url="http://ingress.local"
@@ -720,14 +805,15 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
     dev_app = create_ingress_app(
         settings=dev_settings,
         ingestor_repo=ingestor,
-        fints=fints,
-        gmail=gmail,
         kv_store=kv,
         orchestrator=orch,
         token_manager=token_mgr,
+        reauth_plugins=all_plugins,
     )
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=dev_app), base_url="http://ingress.local"
+        transport=httpx.ASGITransport(app=dev_app),
+        base_url="http://ingress.local",
+        headers={"Origin": "http://ingress.local"},
     ) as client:
         for path in ("/", "/reauth", "/inspector", "/agent"):
             r = await client.get(path, headers={"X-Ingress-Path": "/api/hassio_ingress/xyz"})
@@ -739,6 +825,34 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
         # SIMP-5: unconfigured connectors render with neutral pill-muted (not bright red pill-err)
         dash_html = (await client.get("/")).text
         assert "pill-muted" in dash_html
+        assert "Portfolio &amp; Cash Summary" in dash_html or "Depot Positions" in dash_html
+
+        # Inspector linked Gmail evidence + brokerage positions/events sections
+        await ingestor.link_evidence(
+            transaction_id=UUID(str(txs[0]["id"])),
+            evidence_key="gmail:personal:msg123",
+            source_account="personal",
+        )
+        kv.put(
+            "gmail:personal:msg123",
+            {
+                "source_type": "gmail_receipt",
+                "account_alias": "personal",
+                "gmail_message_id": "abc123def",
+                "from": "service@paypal.de",
+                "subject": "Coffee Receipt",
+                "text_body": "Espresso 20,00 EUR",
+            },
+        )
+        insp_html = (await client.get("/inspector")).text
+        assert "Depot Positions (Latest Snapshot)" in insp_html
+        assert "Brokerage &amp; Tax Events" in insp_html
+        assert f"/inspector/tx/{txs[0]['id']}" in insp_html
+        ev_page = await client.get(f"/inspector/tx/{txs[0]['id']}")
+        assert ev_page.status_code == 200
+        assert "Coffee Receipt" in ev_page.text and "Espresso 20,00 EUR" in ev_page.text
+        assert "https://mail.google.com/mail/u/0/#all/abc123def" in ev_page.text
+        assert (await client.get(f"/inspector/tx/{uuid4()}")).status_code == 404
 
         # GET /reauth ignores auth_url query param; bad X-Ingress-Path stripped
         reauth = await client.get("/reauth?auth_url=javascript:alert(1)")
@@ -746,7 +860,13 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
         spoof = await client.get("/", headers={"X-Ingress-Path": "//evil.example"})
         assert "//evil.example" not in spoof.text
 
-        # SEC-5: cross-site, same-site, and mismatched Origin POSTs rejected
+        # SEC-5 & SEC-CORE-2: headerless, cross-site, same-site & bad-Origin POSTs rejected
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=dev_app), base_url="http://ingress.local"
+        ) as bare_client:
+            no_hdr = await bare_client.post("/admin/agent-token/rotate")
+            assert no_hdr.status_code == 403
+            assert no_hdr.headers["cache-control"] == "no-store, private"
         for bad_hdrs in (
             {"Sec-Fetch-Site": "cross-site"},
             {"Sec-Fetch-Site": "same-site"},
@@ -846,7 +966,9 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
                 )
             ).status_code == 303
             g_start = await client.post("/reauth/gmail/start", data={"account_alias": "personal"})
-            assert g_start.status_code == 200 and "accounts.google.com" in g_start.text
+            assert g_start.status_code == 303
+            g_reauth = await client.get("/reauth")
+            assert g_reauth.status_code == 200 and "accounts.google.com" in g_reauth.text
 
             mock_api.post(GOOGLE_TOKEN_URL).mock(
                 return_value=httpx.Response(
@@ -873,9 +995,191 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
         rb2 = await client.post(f"/admin/rollback/{batch_id}")
         assert rb2.status_code == 303 and "err=" in rb2.headers["location"]
 
+        # SEC-ISO-2: plugin router cannot mount paths outside /reauth/<provider>/ (e.g. /health)
+        from fastapi import APIRouter
+
+        from app.connectors.base import ReauthPlugin
+
+        bad_router = APIRouter()
+        bad_router.add_api_route("/health", lambda: {"hijack": True}, methods=["GET"])
+        with pytest.raises(ValueError, match="must start with"):
+            create_ingress_app(
+                settings=dev_settings,
+                ingestor_repo=ingestor,
+                kv_store=kv,
+                orchestrator=orch,
+                token_manager=token_mgr,
+                reauth_plugins=[
+                    ReauthPlugin(
+                        provider_name="evil",
+                        card_template="gmail/reauth_card.html",
+                        router=bad_router,
+                        card_context=dict,
+                    )
+                ],
+            )
+
         # Manual background sync & token rotation
         sync_resp = await client.post("/sync/now", data={"lookback_days": "7"})
         assert sync_resp.status_code == 303
         await orch.shutdown()
         rot = await client.post("/admin/agent-token/rotate")
         assert rot.status_code == 200 and "haf_" in rot.text
+
+
+@pytest.mark.asyncio
+async def test_link_evidence_keeps_only_closest_date_tx_per_account(
+    clean_pools: DualRolePools,
+) -> None:
+    """Closest-TX ownership prevents weekly recurring receipts from leaking across weeks."""
+    ingestor = IngestorRepository(clean_pools)
+    paypal_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="enable_banking",
+            institution_name="PayPal",
+            external_id="pp-ev-closest",
+            alias="PayPal",
+            account_type=AccountType.PAYMENT,
+            currency="EUR",
+        )
+    )
+    dkb_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="fints",
+            institution_name="DKB",
+            external_id="dkb-ev-closest",
+            alias="DKB",
+            account_type=AccountType.CHECKING,
+            currency="EUR",
+        )
+    )
+    pp_txs = await ingestor.insert_transactions(
+        paypal_id,
+        [
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="pp-ev-closest",
+                booked_at=datetime(2026, 12, 9, tzinfo=UTC),
+                amount=Decimal("-39.50"),
+                currency="EUR",
+                counterparty_name="MealBox Co",
+                dedup_key="mb-dec09",
+                raw_external_id="mb-dec09",
+                raw_payload={},
+            ),
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="pp-ev-closest",
+                booked_at=datetime(2026, 12, 16, tzinfo=UTC),
+                amount=Decimal("-39.50"),
+                currency="EUR",
+                counterparty_name="MealBox Co",
+                dedup_key="mb-dec16",
+                raw_external_id="mb-dec16",
+                raw_payload={},
+            ),
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="pp-ev-closest",
+                booked_at=datetime(2026, 12, 11, tzinfo=UTC),
+                amount=Decimal("-5.00"),
+                currency="EUR",
+                counterparty_name="Friend",
+                dedup_key="tie-a",
+                raw_external_id="tie-a",
+                raw_payload={},
+            ),
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="pp-ev-closest",
+                booked_at=datetime(2026, 12, 11, tzinfo=UTC),
+                amount=Decimal("-5.00"),
+                currency="EUR",
+                counterparty_name="Friend",
+                dedup_key="tie-b",
+                raw_external_id="tie-b",
+                raw_payload={},
+            ),
+        ],
+    )
+    dkb_txs = await ingestor.insert_transactions(
+        dkb_id,
+        [
+            CanonicalTransaction(
+                provider="fints",
+                account_external_id="dkb-ev-closest",
+                booked_at=datetime(2026, 12, 11, tzinfo=UTC),
+                amount=Decimal("-39.50"),
+                currency="EUR",
+                counterparty_name="PayPal MealBox Co",
+                dedup_key="dkb-mb-dec11",
+                raw_external_id="dkb-mb-dec11",
+                raw_payload={},
+            )
+        ],
+    )
+    tx_dec09, tx_dec16, tx_tie_a, tx_tie_b = (UUID(str(r["id"])) for r in pp_txs)
+    tx_dkb = UUID(str(dkb_txs[0]["id"]))
+
+    # 1. Reverse-chronological: Dec 16 linked first (7d away), then Dec 9 (0d) evicts Dec 16
+    assert await ingestor.link_evidence(
+        transaction_id=tx_dec16,
+        evidence_key="gmail:m:mb_dec09",
+        source_account="m",
+        evidence_date=date(2026, 12, 9),
+    )
+    assert await ingestor.link_evidence(
+        transaction_id=tx_dec09,
+        evidence_key="gmail:m:mb_dec09",
+        source_account="m",
+        evidence_date=date(2026, 12, 9),
+    )
+    # 2. Chronological: Dec 16 trying again is rejected because Dec 9 is strictly closer
+    assert not await ingestor.link_evidence(
+        transaction_id=tx_dec16,
+        evidence_key="gmail:m:mb_dec09",
+        source_account="m",
+        evidence_date=date(2026, 12, 9),
+    )
+    # 3. Different account (DKB debit 2d later) is NOT blocked by PayPal's 0d link
+    assert await ingestor.link_evidence(
+        transaction_id=tx_dkb,
+        evidence_key="gmail:m:mb_dec09",
+        source_account="m",
+        evidence_date=date(2026, 12, 9),
+    )
+    # 4. Same-day tie keeps both links
+    assert await ingestor.link_evidence(
+        transaction_id=tx_tie_a,
+        evidence_key="gmail:m:tie_dec11",
+        source_account="m",
+        evidence_date=date(2026, 12, 11),
+    )
+    assert await ingestor.link_evidence(
+        transaction_id=tx_tie_b,
+        evidence_key="gmail:m:tie_dec11",
+        source_account="m",
+        evidence_date=date(2026, 12, 11),
+    )
+
+    async with clean_pools.ingestor_conn() as conn:
+        mb_owners = {
+            UUID(str(r["transaction_id"]))
+            for r in await (
+                await conn.execute(
+                    "SELECT transaction_id FROM finance.evidence_links WHERE evidence_key = %s",
+                    ("gmail:m:mb_dec09",),
+                )
+            ).fetchall()
+        }
+        tie_owners = {
+            UUID(str(r["transaction_id"]))
+            for r in await (
+                await conn.execute(
+                    "SELECT transaction_id FROM finance.evidence_links WHERE evidence_key = %s",
+                    ("gmail:m:tie_dec11",),
+                )
+            ).fetchall()
+        }
+    assert mb_owners == {tx_dec09, tx_dkb}
+    assert tie_owners == {tx_tie_a, tx_tie_b}

@@ -45,7 +45,7 @@ class HASupervisorClient:
                 )
                 resp.raise_for_status()
             else:
-                async with httpx.AsyncClient(timeout=10.0) as local_client:
+                async with httpx.AsyncClient(timeout=10.0, trust_env=False) as local_client:
                     resp = await local_client.post(
                         f"{SUPERVISOR_CORE_API}{path}", headers=self._headers(), json=payload
                     )
@@ -120,7 +120,7 @@ class HASupervisorClient:
                 overall = "expiring_soon"
                 alerts.append(f"{key}: {st.message}")
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
             await self.publish_sensor(
                 "sensor.ha_finance_unclassified_count",
                 unclassified_count,
