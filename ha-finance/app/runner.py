@@ -15,6 +15,7 @@ from app.api.agent_rest import create_agent_app
 from app.api.ingress_ui import create_ingress_app
 from app.config import load_settings
 from app.connectors.banking4 import build_banking4_plugin
+from app.connectors.comdirect import ComdirectConnector, build_comdirect_plugin
 from app.connectors.enable_banking import (
     EnableBankingConnector,
     build_enable_banking_plugin,
@@ -67,9 +68,12 @@ async def run_services() -> None:
     agent_repo = AgentRepository(pools)
 
     enable_banking = EnableBankingConnector(vault.scoped(*EnableBankingConnector.VAULT_NAMESPACES))
-    fints = FinTSConnector(vault.scoped(*FinTSConnector.VAULT_NAMESPACES))
+    fints = FinTSConnector(vault.scoped(*FinTSConnector.VAULT_NAMESPACES), doc_vault=doc_vault)
     trade_republic = TradeRepublicConnector(
         vault.scoped(*TradeRepublicConnector.VAULT_NAMESPACES), doc_vault=doc_vault
+    )
+    comdirect = ComdirectConnector(
+        vault.scoped(*ComdirectConnector.VAULT_NAMESPACES), doc_vault=doc_vault
     )
     schwab = SchwabConnector(vault.scoped(*SchwabConnector.VAULT_NAMESPACES))
     gmail = GmailReadOnlyConnector(
@@ -87,7 +91,7 @@ async def run_services() -> None:
     orchestrator = SyncOrchestrator(
         settings=settings,
         ingestor_repo=ingestor_repo,
-        connectors=[enable_banking, fints, trade_republic, schwab],
+        connectors=[enable_banking, fints, trade_republic, comdirect, schwab],
         gmail_connector=gmail,
         evidence_service=evidence_service,
         ha_client=ha_client,
@@ -103,8 +107,14 @@ async def run_services() -> None:
         token_manager=token_manager,
         reauth_plugins=[
             build_enable_banking_plugin(enable_banking),
-            build_fints_plugin(fints),
+            build_fints_plugin(fints, orchestrator=orchestrator),
             build_trade_republic_plugin(trade_republic, orchestrator=orchestrator),
+            build_comdirect_plugin(
+                comdirect,
+                orchestrator=orchestrator,
+                ingestor_repo=ingestor_repo,
+                doc_vault=doc_vault,
+            ),
             build_schwab_plugin(schwab, ingestor_repo=ingestor_repo, doc_vault=doc_vault),
             build_banking4_plugin(ingestor_repo=ingestor_repo),
             build_gmail_plugin(gmail),

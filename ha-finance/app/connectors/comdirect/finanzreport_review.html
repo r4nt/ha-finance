@@ -1,0 +1,173 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+    <div>
+      <h2 style="margin-bottom:0.25rem;">comdirect Finanzreport PDF Backfill — Verification &amp; Merge</h2>
+      <div class="muted" style="font-size:0.86rem;">
+        Scanned <strong>{{ bundle.pdf_count }}</strong> vaulted Finanzreport PDF(s) &nbsp;|&nbsp;
+        Monthly balance proof (<code>Alter Saldo + Σtx == Neuer Saldo</code>):
+        <span class="pill {% if bundle.sections_reconciled == bundle.sections_total %}pill-ok{% else %}pill-warn{% endif %}">
+          {{ bundle.sections_reconciled }}/{{ bundle.sections_total }} cent-exact
+        </span>
+      </div>
+    </div>
+    <a class="btn btn-secondary" style="margin:0;" href="{{ base }}/vault">Back to Vault</a>
+  </div>
+
+  {% if bundle.pdf_errors %}
+  <div class="banner banner-err" style="margin-top:0.8rem;">
+    <strong>PDF warnings:</strong> {{ bundle.pdf_errors | join('; ') }}
+  </div>
+  {% endif %}
+
+  {% if gap_count > 0 %}
+  <div class="banner banner-err" style="margin-top:0.8rem;">
+    <strong>Gap detected on {{ gap_count }} account(s):</strong> there is a date window between the newest
+    Finanzreport transaction and the oldest transaction currently in the database.
+  </div>
+  {% endif %}
+
+  <div class="grid" style="margin-top:0.9rem;">
+    <div class="card" style="margin:0;">
+      <h3>Accounts Found</h3>
+      <div class="metric">{{ analyses | length }}</div>
+    </div>
+    <div class="card" style="margin:0;">
+      <h3>Historical Txs Ready to Import</h3>
+      <div class="metric">{{ total_new_hist }}</div>
+    </div>
+    <div class="card" style="margin:0;">
+      <h3>Statements Reconciled</h3>
+      <div class="metric">{{ bundle.sections_reconciled }}<span class="muted" style="font-size:1rem;"> / {{ bundle.sections_total }}</span></div>
+    </div>
+  </div>
+</div>
+
+<form method="post" action="{{ base }}/reauth/comdirect/finanzreport/review/{{ token }}/merge">
+  {% for a in analyses %}
+  {% set agg = a.aggregate %}
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:0.75rem; margin-bottom:0.65rem;">
+      <div>
+        <h3 style="margin:0 0 0.2rem; color:var(--text); font-size:1.05rem;">
+          {{ agg.display_label }}
+          <span class="pill pill-muted">{{ agg.account_type.value }}</span>
+        </h3>
+        <div class="muted" style="font-size:0.84rem;">
+          PDFs: <strong>{{ agg.sections_reconciled }}/{{ agg.sections_total }}</strong> cent-exact
+          {% if agg.latest_closing_balance is not none %}
+            &nbsp;|&nbsp; Latest closing: <code>{{ "%.2f"|format(agg.latest_closing_balance) }} {{ agg.currency }}</code> ({{ agg.latest_closing_date }})
+          {% endif %}
+          {% if a.pdf_min_date %}
+            &nbsp;|&nbsp; Range: <code>{{ a.pdf_min_date }}</code> → <code>{{ a.pdf_max_date }}</code> ({{ a.pdf_tx_count }} txs)
+          {% endif %}
+        </div>
+        {% if agg.renewal_note %}
+        <div style="margin-top:0.3rem; font-size:0.82rem;">
+          <span class="pill pill-ok">{{ agg.renewal_note }}</span>
+        </div>
+        {% endif %}
+      </div>
+
+      <div>
+        {% if a.target_account_id == 'skip' %}
+          <span class="pill pill-muted">Skipped</span>
+        {% elif a.status == 'verified_exact' %}
+          <span class="pill pill-ok">100% Overlap Verified</span>
+        {% elif a.status == 'verified_overlap' %}
+          <span class="pill pill-ok">Overlap Verified ({{ a.overlap_matched_count }}/{{ a.overlap_pdf_count }})</span>
+        {% elif a.status == 'overlap_mismatch' %}
+          <span class="pill pill-warn">Overlap Diff ({{ a.overlap_matched_count }}/{{ a.overlap_pdf_count }})</span>
+        {% elif a.status == 'adjacent_no_gap' %}
+          <span class="pill pill-ok">Adjacent (0-day gap)</span>
+        {% elif a.status == 'gap_detected' %}
+          <span class="pill pill-err">Gap: {{ a.gap_days }} day(s)</span>
+        {% else %}
+          <span class="pill pill-muted">No existing DB txs</span>
+        {% endif %}
+      </div>
+    </div>
+
+    <div style="display:flex; gap:1rem; align-items:flex-end; flex-wrap:wrap; margin-bottom:0.65rem;">
+      <div style="min-width:280px; flex:1;">
+        <label>Target Account in ha-finance <span class="muted" style="font-weight:normal;">({{ a.match_reason }})</span></label>
+        <select name="map_{{ agg.account_key }}">
+          <option value="skip" {% if a.target_account_id == 'skip' %}selected{% endif %}>— Skip (do not import) —</option>
+          <option value="create_new" {% if a.target_account_id == 'create_new' %}selected{% endif %}>+ Create new account: {{ agg.display_label }}</option>
+          {% for ex in existing_accounts %}
+          <option value="{{ ex.id }}" {% if a.target_account_id == (ex.id | string) %}selected{% endif %}>
+            {{ ex.alias }} ({{ ex.provider }}{% if ex.tx_count %}, {{ ex.tx_count }} txs: {{ ex.min_date }}..{{ ex.max_date }}{% else %}, empty{% endif %})
+          </option>
+          {% endfor %}
+        </select>
+      </div>
+      <div style="min-width:220px;">
+        <div class="muted" style="font-size:0.84rem;">
+          {% if a.historical_to_import_count > 0 %}
+            <strong>{{ a.historical_to_import_count }}</strong> historical tx(s) to import
+            ({{ a.historical_min_date }} → {{ a.historical_max_date }})
+          {% elif a.already_imported_count > 0 %}
+            All {{ a.already_imported_count }} tx(s) already imported
+          {% else %}
+            0 new historical transactions
+          {% endif %}
+        </div>
+      </div>
+    </div>
+
+    {% if a.overlap_start and a.overlap_end %}
+    <div style="background:rgba(255,255,255,0.03); border:1px solid var(--border); border-radius:6px; padding:0.6rem 0.8rem; font-size:0.85rem;">
+      <strong>Overlap Window:</strong> <code>{{ a.overlap_start }}</code> → <code>{{ a.overlap_end }}</code>
+      &nbsp;|&nbsp; Finanzreport: <strong>{{ a.overlap_pdf_count }}</strong> txs (sum <code>{{ "%.2f"|format(a.overlap_pdf_sum) }} EUR</code>)
+      &nbsp;|&nbsp; Existing DB: <strong>{{ a.overlap_db_count }}</strong> txs (sum <code>{{ "%.2f"|format(a.overlap_db_sum) }} EUR</code>)
+      &nbsp;|&nbsp; Matched: <strong>{{ a.overlap_matched_count }}</strong>
+      {% if a.overlap_pdf_only %}
+      <div style="margin-top:0.45rem;">
+        <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0; color:var(--warn);">
+          <input type="checkbox" name="inc_unmatched_{{ agg.account_key }}" value="1" {% if agg.account_key in include_unmatched %}checked{% endif %} style="width:auto; margin:0;">
+          Also import {{ a.overlap_unmatched_indices | length }} unmatched Finanzreport tx(s) inside overlap window
+        </label>
+        <details style="margin-top:0.35rem;">
+          <summary class="muted" style="cursor:pointer;">Show unmatched overlap items (PDF-only: {{ a.overlap_pdf_only | length }}, DB-only: {{ a.overlap_db_only | length }})</summary>
+          {% if a.overlap_pdf_only %}
+          <p class="muted" style="margin:0.4rem 0 0.2rem;"><strong>In Finanzreport PDFs only:</strong></p>
+          <ul style="margin:0; padding-left:1.2rem;">
+            {% for u in a.overlap_pdf_only %}
+            <li><code>{{ u.tx_date }}</code> &nbsp; <strong>{{ "%.2f"|format(u.amount) }} {{ u.currency }}</strong> &nbsp; {{ u.counterparty }} — {{ u.description }}</li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+          {% if a.overlap_db_only %}
+          <p class="muted" style="margin:0.4rem 0 0.2rem;"><strong>In existing DB only:</strong></p>
+          <ul style="margin:0; padding-left:1.2rem;">
+            {% for u in a.overlap_db_only %}
+            <li><code>{{ u.tx_date }}</code> &nbsp; <strong>{{ "%.2f"|format(u.amount) }} {{ u.currency }}</strong> &nbsp; {{ u.counterparty }} — {{ u.description }}</li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+        </details>
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    {% if agg.continuity_gaps or agg.unreconciled_notes %}
+    <details style="margin-top:0.5rem;">
+      <summary class="muted" style="cursor:pointer; font-size:0.83rem;">Balance notes ({{ agg.continuity_gaps | length + agg.unreconciled_notes | length }})</summary>
+      <ul class="muted" style="font-size:0.82rem; margin:0.3rem 0 0; padding-left:1.2rem;">
+        {% for note in agg.unreconciled_notes %}<li>{{ note }}</li>{% endfor %}
+        {% for note in agg.continuity_gaps %}<li>{{ note }}</li>{% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+  </div>
+  {% endfor %}
+
+  <div class="card" style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
+    <button type="submit" formaction="{{ base }}/reauth/comdirect/finanzreport/review/{{ token }}/recheck" class="btn-secondary">Re-Check Overlap with Selected Targets</button>
+    <button type="submit">Import Verified Historical Transactions</button>
+    <a class="btn btn-secondary" href="{{ base }}/vault">Cancel</a>
+  </div>
+</form>
+{% endblock %}

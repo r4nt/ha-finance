@@ -160,6 +160,50 @@
   </form>
   {% endif %}
   {% endif %}
+
+  {% if plugins is defined and plugins.comdirect is defined and plugins.comdirect.status.configured %}
+  {% set cd_st = plugins.comdirect.status %}
+  <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
+  {% if cd_st.pending_2fa %}
+  {% if cd_st.pending_2fa.tan_type == 'P_TAN_PUSH' %}
+  {% if cd_st.pending_2fa.auto_polling %}
+  <div style="display:flex; gap:0.75rem; align-items:center; justify-content:space-between; flex-wrap:wrap;">
+    <div>
+      <span class="pill pill-warn">Waiting for photoTAN approval</span>
+      <span class="muted">Tap <strong>Approve</strong> in your comdirect photoTAN app — sync starts automatically.</span>
+    </div>
+    <form method="post" action="{{ base }}/reauth/comdirect/cancel" style="margin:0;">
+      <input type="hidden" name="next_path" value="/">
+      <button type="submit" class="btn-secondary" style="margin:0; padding:0.3rem 0.7rem;">Cancel</button>
+    </form>
+  </div>
+  {% else %}
+  <form method="post" action="{{ base }}/reauth/comdirect/2fa" style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
+    <input type="hidden" name="next_path" value="/">
+    <span class="pill pill-warn">comdirect photoTAN Push</span>
+    <span class="muted">Tap <strong>Approve</strong> in your photoTAN app, then click Confirm:</span>
+    <button type="submit" style="margin:0;">Confirm &amp; Sync comdirect</button>
+  </form>
+  {% endif %}
+  {% else %}
+  <div style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
+    <span class="pill pill-warn">comdirect photoTAN Pending</span>
+    <a class="btn" style="margin:0;" href="{{ base }}/reauth">Open photoTAN Graphic &amp; Confirm</a>
+  </div>
+  {% endif %}
+  {% else %}
+  <form method="post" action="{{ base }}/reauth/comdirect/login" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap;">
+    <input type="hidden" name="next_path" value="/">
+    <div style="max-width:170px;">
+      <label for="cd_pin">comdirect PIN ({{ cd_st.username_masked }})</label>
+      <input id="cd_pin" name="pin" type="password" inputmode="numeric" maxlength="32" placeholder="••••••" required>
+    </div>
+    <button type="submit">Sync comdirect Depot</button>
+    <button type="submit" name="full_backfill" value="true" class="btn-secondary">Backfill PostBox Max</button>
+    {% if cd_st.last_synced_at %}<span class="muted" style="font-size:0.85rem;">Last sync: {{ cd_st.last_synced_at }}</span>{% endif %}
+  </form>
+  {% endif %}
+  {% endif %}
 </div>
 
 <div class="card">
@@ -194,6 +238,8 @@
             </form>
             {% elif a.provider == 'schwab' %}
             <a class="btn btn-secondary" style="margin:0; padding:0.26rem 0.55rem; font-size:0.78rem;" href="{{ base }}/reauth">Import</a>
+            {% elif a.provider in ('trade_republic', 'comdirect') %}
+            <a class="btn btn-secondary" style="margin:0; padding:0.26rem 0.55rem; font-size:0.78rem;" href="{{ base }}/reauth">Sync (2FA)</a>
             {% else %}
             <span class="muted" style="font-size:0.8rem;">—</span>
             {% endif %}

@@ -451,6 +451,17 @@ class IngestorRepository:
                 if ev_row is None:
                     continue
                 inserted += 1
+                merged_sha = ev.raw_payload.get("merged_tax_notice_sha256")
+                if isinstance(merged_sha, str) and len(merged_sha) >= 24:
+                    superseded_key = f"{ev.provider}:pdf:{merged_sha[:24]}"
+                    if superseded_key != ev.dedup_key:
+                        await conn.execute(
+                            """
+                            DELETE FROM finance.brokerage_events
+                            WHERE account_id = %s AND dedup_key = %s
+                            """,
+                            (account_id, superseded_key),
+                        )
                 if replace_on_conflict:
                     await conn.execute(
                         "DELETE FROM finance.brokerage_tax_lines WHERE brokerage_event_id = %s",

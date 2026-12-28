@@ -32,6 +32,11 @@ from app.connectors.base import (
     extract_attended_psu_ip,
     ingress_redirect,
 )
+from app.connectors.comdirect.pdf_parser import (
+    COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID,
+    combine_comdirect_pdf_events,
+    parse_comdirect_pdf,
+)
 from app.connectors.schwab.json_import import parse_schwab_json_export
 from app.connectors.trade_republic.pdf_parser import (
     TR_DEPOT_ACCOUNT_ID,
@@ -210,6 +215,36 @@ async def _reanalyze_vault_document(
         )
         return "parsed", updated
 
+    if provider == "comdirect" and raw.startswith(b"%PDF-"):
+        ext_id = (
+            str(meta.get("account_external_id") or "").strip() or COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID
+        )
+        ev = await asyncio.to_thread(parse_comdirect_pdf, raw, account_external_id=ext_id)
+        doc_id = str(extra.get("comdirect_doc_id") or "").strip()
+        ev = ev.model_copy(
+            update={
+                "source_doc_key": doc_key,
+                "raw_payload": {
+                    **ev.raw_payload,
+                    **({"comdirect_doc_id": doc_id} if doc_id else {}),
+                },
+            }
+        )
+        acct = CanonicalAccount(
+            provider="comdirect",
+            institution_name="comdirect",
+            institution_country="DE",
+            external_id=ext_id,
+            alias="comdirect_depot",
+            account_type=AccountType.BROKERAGE,
+            currency="EUR",
+        )
+        acct_id = await ingestor_repo.upsert_account(acct)
+        updated = await ingestor_repo.insert_brokerage_events(
+            acct_id, [ev], replace_on_conflict=True
+        )
+        return "parsed", updated
+
     if provider == "schwab" and (
         filename.lower().endswith((".json", ".xlsx"))
         or raw.startswith(b"PK\x03\x04")
@@ -284,6 +319,12 @@ def create_ingress_app(
                     f"must start with {expected_prefix!r}"
                 )
         card_sources[plugin.card_template] = card_path.read_text(encoding="utf-8")
+        # Load sibling plugin HTML templates (e.g. review pages)
+        plugin_dir = card_path.parent
+        for extra_tpl in plugin_dir.glob("*.html"):
+            if extra_tpl.is_file() and extra_tpl.resolve().is_relative_to(connectors_root):
+                rel_name = f"{plugin_dir.name}/{extra_tpl.name}"
+                card_sources.setdefault(rel_name, extra_tpl.read_text(encoding="utf-8"))
         seen_providers.add(plugin.provider_name)
 
     jinja_env = Environment(
@@ -293,7 +334,7 @@ def create_ingress_app(
     templates = Jinja2Templates(env=jinja_env)
 
     app = FastAPI(
-        title="ha-finance Ingress Admin UI", version="0.2.0", docs_url=None, redoc_url=None
+        title="ha-finance Ingress Admin UI", version="0.3.0", docs_url=None, redoc_url=None
     )
     app.state.templates = templates
     app.add_middleware(_IngressSecurityMiddleware, settings=settings)
@@ -359,6 +400,7 @@ def create_ingress_app(
         tr_pending = bool(
             (plugins_ctx.get("trade_republic") or {}).get("status", {}).get("pending_2fa")
         )
+        cd_pending = bool((plugins_ctx.get("comdirect") or {}).get("status", {}).get("pending_2fa"))
         configured_providers = {
             st.provider for st in auth_statuses if st.state != AuthState.NOT_CONFIGURED
         }
@@ -408,9 +450,9 @@ def create_ingress_app(
                 "sync_providers": [
                     p
                     for p in orchestrator.available_providers()
-                    if p != "trade_republic" and p in configured_providers
+                    if p not in {"trade_republic", "comdirect"} and p in configured_providers
                 ],
-                "auto_refresh": orchestrator.is_sync_running or tr_pending,
+                "auto_refresh": orchestrator.is_sync_running or tr_pending or cd_pending,
                 "kv_count": kv_store.count(),
                 "vault_doc_count": doc_vault.count() if doc_vault is not None else 0,
                 "msg": clean_banner(msg),
@@ -499,6 +541,14 @@ def create_ingress_app(
             bool(ctx.get("trade_republic", {}).get("status", {}).get("pending_2fa"))
             for _, ctx in plugin_cards
         )
+        cd_pending = any(
+            bool(ctx.get("comdirect", {}).get("status", {}).get("pending_2fa"))
+            for _, ctx in plugin_cards
+        )
+        fints_pending = any(
+            bool((ctx.get("fints", {}).get("pending_tan") or {}).get("auto_polling"))
+            for _, ctx in plugin_cards
+        )
         return templates.TemplateResponse(
             request,
             "reauth.html",
@@ -507,7 +557,9 @@ def create_ingress_app(
                 "page": "reauth",
                 "plugin_cards": plugin_cards,
                 "accounts_by_provider": await ingestor_repo.list_accounts_by_provider(),
-                "auto_refresh": orchestrator.is_sync_running or tr_pending,
+                "auto_refresh": (
+                    orchestrator.is_sync_running or tr_pending or cd_pending or fints_pending
+                ),
                 "msg": clean_banner(msg),
                 "err": clean_banner(err),
             },
@@ -704,7 +756,13 @@ def create_ingress_app(
             acct_ext = (
                 schwab_override.external_id
                 if schwab_override is not None
-                else (TR_DEPOT_ACCOUNT_ID if clean_provider == "trade_republic" else "")
+                else (
+                    TR_DEPOT_ACCOUNT_ID
+                    if clean_provider == "trade_republic"
+                    else (
+                        COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID if clean_provider == "comdirect" else ""
+                    )
+                )
             )
             extra_meta: dict[str, Any] = {"uploaded_manually": True}
             if schwab_override is not None:
@@ -775,8 +833,10 @@ def create_ingress_app(
         skipped_docs = 0
         failed_docs = 0
 
-        # Group Trade Republic multi-PDF timeline items (e.g. Abrechnung 1 + Abrechnung 2)
+        # Group Trade Republic multi-PDF timeline items & comdirect Depot PDFs (so paired
+        # Geschäftsabrechnung + Steuermitteilung PDFs merge cleanly)
         tr_groups: dict[str, list[tuple[bytes, dict[str, Any]]]] = {}
+        cd_groups: dict[str, list[tuple[bytes, dict[str, Any]]]] = {}
         standalone: list[tuple[bytes, dict[str, Any]]] = []
         for key in targets:
             found = doc_vault.get(key)
@@ -788,6 +848,12 @@ def create_ingress_app(
             item_id = str(ex.get("timeline_item_id") or "").strip()
             if meta.get("provider") == "trade_republic" and item_id and not clean_key:
                 tr_groups.setdefault(item_id, []).append((raw_b, meta))
+            elif meta.get("provider") == "comdirect" and not clean_key:
+                cd_ext = (
+                    str(meta.get("account_external_id") or "").strip()
+                    or COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID
+                )
+                cd_groups.setdefault(cd_ext, []).append((raw_b, meta))
             else:
                 standalone.append((raw_b, meta))
 
@@ -835,6 +901,48 @@ def create_ingress_app(
                     updated_events += await ingestor_repo.insert_brokerage_events(
                         tr_acct_id, [combined], replace_on_conflict=True
                     )
+
+        for cd_ext, cd_docs in cd_groups.items():
+            cd_acct = CanonicalAccount(
+                provider="comdirect",
+                institution_name="comdirect",
+                institution_country="DE",
+                external_id=cd_ext,
+                alias="comdirect_depot",
+                account_type=AccountType.BROKERAGE,
+                currency="EUR",
+            )
+            cd_acct_id = await ingestor_repo.upsert_account(cd_acct)
+            cd_parsed: list[CanonicalBrokerageEvent] = []
+            for raw_b, meta in cd_docs:
+                if not raw_b.startswith(b"%PDF-"):
+                    skipped_docs += 1
+                    continue
+                try:
+                    ev = await asyncio.to_thread(
+                        parse_comdirect_pdf, raw_b, account_external_id=cd_ext
+                    )
+                    raw_ex = meta.get("metadata")
+                    ex_d: dict[str, Any] = raw_ex if isinstance(raw_ex, dict) else {}
+                    doc_id = str(ex_d.get("comdirect_doc_id") or "").strip()
+                    ev = ev.model_copy(
+                        update={
+                            "source_doc_key": str(meta.get("doc_key") or ""),
+                            "raw_payload": {
+                                **ev.raw_payload,
+                                **({"comdirect_doc_id": doc_id} if doc_id else {}),
+                            },
+                        }
+                    )
+                    cd_parsed.append(ev)
+                    parsed_docs += 1
+                except ValueError:
+                    skipped_docs += 1
+            if cd_parsed:
+                merged_cd = combine_comdirect_pdf_events(cd_parsed)
+                updated_events += await ingestor_repo.insert_brokerage_events(
+                    cd_acct_id, merged_cd, replace_on_conflict=True
+                )
 
         for raw_b, meta in standalone:
             try:

@@ -13,6 +13,12 @@
       >
     </p>
   {% endif %}
+  {% if fints_pending_tan.decoupled and fints_pending_tan.auto_polling %}
+    <p class="muted">
+      Tap <strong>Approve</strong> in your banking app (DKB-App / photoTAN push, ~120s) —
+      sync will start automatically in the background. No extra click needed; refresh shortly.
+    </p>
+  {% else %}
   <form method="post" action="{{ base }}/reauth/fints/tan">
     <input type="hidden" name="conn_id" value="{{ fints_pending_tan.conn_id }}">
     {% if fints_pending_tan.decoupled %}
@@ -25,6 +31,7 @@
       <button type="submit">Submit TAN</button>
     {% endif %}
   </form>
+  {% endif %}
 </div>
 {% endif %}
 
@@ -32,7 +39,9 @@
   <h2>Direct FinTS 3.0 / HBCI (DKB &amp; comdirect)</h2>
   <p class="muted">
     Connects directly to hardcoded DKB / comdirect FinTS servers with wire-enforced read-only HBCI queries
-    (accounts, balances, booked transactions — zero payment capability). Credentials and ~90-day client state are encrypted in private <code>/data/vault</code>.
+    (accounts, <strong>DKB Visa Credit Cards via <code>DKKKU</code>/<code>DKKKS</code></strong>, balances, booked transactions,
+    and electronic PDF statements via <code>HKKAU</code>/<code>HKEKA</code> — zero payment capability).
+    Credentials and ~90-day client state are encrypted in private <code>/data/vault</code>.
   </p>
 
   <div class="steps">
@@ -53,7 +62,7 @@
   {% if fints_connections %}
   <table style="margin-bottom: 1rem;">
     <thead>
-      <tr><th>Alias</th><th>Bank</th><th>BLZ</th><th>Accounts</th><th>Status</th><th>Action</th></tr>
+      <tr><th>Alias</th><th>Bank</th><th>BLZ</th><th>Accounts</th><th>Mode</th><th>Status</th><th>Action</th></tr>
     </thead>
     <tbody>
       {% for fc in fints_connections %}
@@ -61,7 +70,8 @@
         <td><code>{{ fc.conn_id }}</code></td>
         <td>{{ fc.institution_name }}</td>
         <td>{{ fc.blz }}</td>
-        <td>{{ fc.account_count }}</td>
+        <td>{{ fc.account_count }}{% if fc.card_count %} <span class="muted">({{ fc.card_count }} card)</span>{% endif %}</td>
+        <td class="muted">{% if fc.credit_cards_only %}Credit cards only{% else %}All accounts{% endif %}</td>
         <td>
           {% if fc.needs_sca %}
             <span class="pill pill-warn">SCA needed</span>
@@ -117,6 +127,17 @@
         <input name="pin" type="password" placeholder="Online-banking password / PIN" required>
         <div class="hint"><strong>DKB:</strong> your <em>Passwort</em> &middot; <strong>comdirect:</strong> your 6-digit <em>PIN</em>. Encrypted locally in <code>/data/vault</code>.</div>
       </div>
+    </div>
+
+    <div style="display:flex; gap:1.25rem; flex-wrap:wrap; margin:0.5rem 0 0.75rem;">
+      <label style="display:flex; align-items:center; gap:0.4rem; font-weight:normal; margin:0;">
+        <input name="credit_cards_only" type="checkbox" value="true" checked style="width:auto; margin:0;">
+        Credit cards only (skip Girokonto — let Enable Banking handle checking)
+      </label>
+      <label style="display:flex; align-items:center; gap:0.4rem; font-weight:normal; margin:0;">
+        <input name="archive_statements" type="checkbox" value="true" checked style="width:auto; margin:0;">
+        Archive electronic PDF statements into Vault (if bank supports HKKAU/HKEKA)
+      </label>
     </div>
 
     <details class="advanced">

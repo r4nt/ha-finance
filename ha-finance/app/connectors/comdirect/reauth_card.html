@@ -1,0 +1,154 @@
+{% set cd_status = plugins.comdirect.status %}
+{% if cd_status.pending_2fa %}
+<div class="card" style="border-color: var(--warn);">
+  <h2>comdirect photoTAN Confirmation Pending</h2>
+  {% if cd_status.pending_2fa.tan_type == 'P_TAN_PUSH' %}
+  {% if cd_status.pending_2fa.auto_polling %}
+  <p>
+    Tap <strong>Approve</strong> on the push notification in your <strong>comdirect photoTAN</strong> app (~120s) —
+    sync will start automatically in the background. No extra click needed; refresh shortly to see results.
+  </p>
+  {% else %}
+  <p>
+    Tap <strong>Approve</strong> on the push notification in your <strong>comdirect photoTAN</strong> app,
+    then click <strong>Confirm &amp; Sync</strong> below to pull Depot positions &amp; PostBox PDFs.
+  </p>
+  <form method="post" action="{{ base }}/reauth/comdirect/2fa" style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
+    <input type="hidden" name="next_path" value="/reauth">
+    <button type="submit">I Approved in photoTAN — Confirm &amp; Sync</button>
+  </form>
+  {% endif %}
+  {% elif cd_status.pending_2fa.tan_type == 'P_TAN' and cd_status.pending_2fa.photo_tan_b64 %}
+  <p>Scan this photoTAN graphic with your <strong>comdirect photoTAN</strong> app and enter the 6-digit TAN:</p>
+  <div style="margin:0.65rem 0; background:#fff; padding:0.5rem; border-radius:8px; display:inline-block;">
+    <img src="data:image/png;base64,{{ cd_status.pending_2fa.photo_tan_b64 }}" alt="comdirect photoTAN graphic" style="display:block; max-width:260px; height:auto;">
+  </div>
+  <form method="post" action="{{ base }}/reauth/comdirect/2fa" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap;">
+    <input type="hidden" name="next_path" value="/reauth">
+    <div style="max-width:180px;">
+      <label>photoTAN (6 digits)</label>
+      <input name="tan" inputmode="numeric" pattern="[0-9A-Za-z]{4,12}" maxlength="12" placeholder="123456" autocomplete="one-time-code" required>
+    </div>
+    <button type="submit">Confirm TAN &amp; Sync</button>
+  </form>
+  {% else %}
+  <p>Enter the TAN from your SMS{% if cd_status.pending_2fa.challenge_text %} ({{ cd_status.pending_2fa.challenge_text }}){% endif %}:</p>
+  <form method="post" action="{{ base }}/reauth/comdirect/2fa" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap;">
+    <input type="hidden" name="next_path" value="/reauth">
+    <div style="max-width:180px;">
+      <label>SMS TAN</label>
+      <input name="tan" inputmode="numeric" pattern="[0-9A-Za-z]{4,12}" maxlength="12" placeholder="123456" autocomplete="one-time-code" required>
+    </div>
+    <button type="submit">Confirm TAN &amp; Sync</button>
+  </form>
+  {% endif %}
+  <form method="post" action="{{ base }}/reauth/comdirect/cancel" style="margin-top:0.5rem;">
+    <input type="hidden" name="next_path" value="/reauth">
+    <button type="submit" class="btn-secondary" style="margin:0; padding:0.3rem 0.7rem; font-size:0.82rem;">Cancel Challenge</button>
+  </form>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>comdirect Depot &amp; PostBox (Private-Client Read-Only REST API)</h2>
+  <p class="muted">
+    Connects directly to <code>api.comdirect.de</code> (wire-enforced read-only GET for Depot &amp; PostBox —
+    <strong>zero order, transfer, or payment capability</strong>). Syncs live Depot holdings and downloads your
+    PostBox PDF archive into the encrypted Document Vault, automatically parsing <em>Wertpapierkauf</em>,
+    <em>Wertpapierverkauf</em>, <em>Dividendengutschrift</em>, <em>Steuermitteilung</em>, and <em>Vorabpauschale</em>.
+    Girokonto cash stays on Enable Banking / Banking4 (no duplicate cash rows). Your PIN is never stored and the
+    short-lived session token is revoked immediately after syncing.
+  </p>
+  <p class="muted" style="font-size:0.85rem;">
+    Free API credentials: request personal <code>client_id</code> &amp; <code>client_secret</code> in your comdirect
+    online banking under <em>Verwaltung → Meine Daten → Schnittstellen (REST API)</em>.
+  </p>
+
+  {% if cd_status.configured %}
+  <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; margin-bottom:0.75rem; flex-wrap:wrap;">
+    <div>
+      Zugangsnummer: <code>{{ cd_status.username_masked }}</code>
+      &nbsp;|&nbsp; Client ID: <code>{{ cd_status.client_id_masked }}</code>
+      {% if cd_status.last_synced_at %}
+        <span class="pill pill-ok">Last sync: {{ cd_status.last_synced_at }}</span>
+      {% else %}
+        <span class="pill pill-muted">On-demand</span>
+      {% endif %}
+    </div>
+    <form method="post" action="{{ base }}/reauth/comdirect/disconnect" style="margin:0;">
+      <input type="hidden" name="next_path" value="/reauth">
+      <button type="submit" class="danger" style="margin:0; padding:0.3rem 0.7rem;">Disconnect</button>
+    </form>
+  </div>
+
+  <form method="post" action="{{ base }}/reauth/comdirect/login">
+    <input type="hidden" name="next_path" value="/reauth">
+    <div style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap;">
+      <div style="max-width:190px;">
+        <label>comdirect PIN</label>
+        <input name="pin" type="password" inputmode="numeric" maxlength="32" placeholder="••••••" required>
+        <div class="hint">Sent once for Session-TAN login, never stored.</div>
+      </div>
+      <div style="display:flex; gap:0.5rem; align-items:center; margin-bottom:0.2rem;">
+        <button type="submit">Start photoTAN &amp; Sync</button>
+        <button type="submit" name="full_backfill" value="true" class="btn-secondary">Full PostBox Backfill</button>
+      </div>
+    </div>
+  </form>
+
+  {% if plugins.comdirect.finanzreport_count %}
+  <hr style="border:0; border-top:1px solid var(--border); margin:0.85rem 0;">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
+    <div class="muted" style="font-size:0.86rem;">
+      <strong>{{ plugins.comdirect.finanzreport_count }}</strong> monthly <em>Finanzreport</em> PDF(s) archived in vault —
+      backfill historical Girokonto &amp; Visa transactions with balance proof &amp; overlap verification.
+    </div>
+    <form method="post" action="{{ base }}/reauth/comdirect/finanzreport/preview" style="margin:0;">
+      <input type="hidden" name="next_path" value="/reauth">
+      <button type="submit" class="btn-secondary" style="margin:0;">Preview Finanzreport Cash Backfill</button>
+    </form>
+  </div>
+  {% endif %}
+
+  <details style="margin-top:0.85rem;">
+    <summary class="muted" style="cursor:pointer; font-size:0.88rem;">Update saved API Client ID / Secret / Zugangsnummer</summary>
+    <form method="post" action="{{ base }}/reauth/comdirect/config" style="margin-top:0.6rem;">
+      <input type="hidden" name="next_path" value="/reauth">
+      <div class="grid">
+        <div>
+          <label>API Client ID</label>
+          <input name="client_id" placeholder="User_..." required>
+        </div>
+        <div>
+          <label>API Client Secret</label>
+          <input name="client_secret" type="password" placeholder="••••••••" required>
+        </div>
+        <div>
+          <label>Zugangsnummer</label>
+          <input name="username" inputmode="numeric" placeholder="12345678" required>
+        </div>
+      </div>
+      <button type="submit" class="btn-secondary">Update Credentials</button>
+    </form>
+  </details>
+  {% else %}
+  <form method="post" action="{{ base }}/reauth/comdirect/config">
+    <input type="hidden" name="next_path" value="/reauth">
+    <div class="grid">
+      <div>
+        <label>API Client ID</label>
+        <input name="client_id" placeholder="User_..." required>
+      </div>
+      <div>
+        <label>API Client Secret</label>
+        <input name="client_secret" type="password" placeholder="••••••••" required>
+      </div>
+      <div>
+        <label>Zugangsnummer</label>
+        <input name="username" inputmode="numeric" placeholder="12345678" required>
+      </div>
+    </div>
+    <button type="submit">Save comdirect API Credentials</button>
+  </form>
+  {% endif %}
+</div>

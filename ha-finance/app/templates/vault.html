@@ -36,7 +36,7 @@
         <select id="vault_provider" name="provider">
           <option value="trade_republic">Trade Republic (PDF statement — auto-parsed)</option>
           <option value="schwab">Charles Schwab (JSON / XLSX export — auto-parsed)</option>
-          <option value="comdirect">comdirect (archive PDF for future parser)</option>
+          <option value="comdirect">comdirect (PDF statement — auto-parsed)</option>
           <option value="dkb">DKB (archive PDF for future parser)</option>
           <option value="manual" selected>Manual / Other (archive PDF/document)</option>
         </select>
@@ -75,9 +75,23 @@
   </p>
   <form method="post" action="{{ base }}/vault/reanalyze" style="display:flex; gap:0.75rem; flex-wrap:wrap;">
     <button type="submit" name="provider" value="trade_republic">Re-Analyze Trade Republic PDFs</button>
+    <button type="submit" name="provider" value="comdirect" class="btn-secondary">Re-Analyze comdirect PDFs</button>
     <button type="submit" name="provider" value="schwab" class="btn-secondary">Re-Analyze Schwab Exports</button>
     <button type="submit" name="provider" value="all" class="btn-secondary">Re-Analyze All</button>
   </form>
+  {% if counts_by_provider.get('comdirect', 0) > 0 %}
+  <hr style="border:0; border-top:1px solid var(--border); margin:0.9rem 0;">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
+    <div class="muted" style="font-size:0.86rem;">
+      <strong>comdirect Finanzreport Cash &amp; Visa Backfill:</strong> parses all vaulted monthly Finanzreport PDFs,
+      verifies every month's <code>Alter Saldo + Σtx == Neuer Saldo</code>, and checks overlap against existing transactions before importing.
+    </div>
+    <form method="post" action="{{ base }}/reauth/comdirect/finanzreport/preview" style="margin:0;">
+      <input type="hidden" name="next_path" value="/vault">
+      <button type="submit" style="margin:0;">Preview Finanzreport Cash Backfill</button>
+    </form>
+  </div>
+  {% endif %}
 </div>
 
 <div class="card">
@@ -113,7 +127,7 @@
         <td class="num">{{ "%.1f"|format((d.size_bytes or 0) / 1024) }} KiB</td>
         <td style="white-space:nowrap;">
           <a class="btn btn-secondary" style="margin-top:0; padding:0.25rem 0.6rem; font-size:0.8rem;" href="{{ base }}/vault/download/{{ d.doc_key }}">Download</a>
-          {% if d.provider in ('trade_republic', 'schwab') %}
+          {% if d.provider in ('trade_republic', 'schwab', 'comdirect') %}
           <form method="post" action="{{ base }}/vault/reanalyze" style="display:inline; margin:0;">
             <input type="hidden" name="doc_key" value="{{ d.doc_key }}">
             <button type="submit" class="btn-secondary" style="margin-top:0; padding:0.25rem 0.6rem; font-size:0.8rem;">Re-Analyze</button>

@@ -69,24 +69,35 @@ def readonly_http_client(
     *,
     base_url: str = "",
     allowed_post_urls: Iterable[str] = (),
+    allowed_patch_urls: Iterable[str] = (),
+    allowed_delete_urls: Iterable[str] = (),
     allowed_hosts: Iterable[str] = (),
     timeout: float = 30.0,
 ) -> httpx.AsyncClient:
-    """Return an httpx.AsyncClient enforcing HTTPS:443, GET-only + exact POST allowlist."""
+    """Return an httpx.AsyncClient enforcing HTTPS:443, GET-only + exact auth allowlists."""
     host_allowlist = {("https", h.strip().lower(), 443) for h in allowed_hosts if h.strip()}
-    allowed_targets: set[tuple[str, str, int, str]] = set()
+    allowed_targets: dict[str, set[tuple[str, str, int, str]]] = {
+        "POST": set(),
+        "PATCH": set(),
+        "DELETE": set(),
+    }
     base = httpx.URL(base_url) if base_url else None
     if base is not None:
         host_allowlist.add(_https_443_origin(base))
 
-    for target in allowed_post_urls:
-        resolved = (
-            base.join(target) if (base and not target.startswith("http")) else httpx.URL(target)
-        )
-        origin = _https_443_origin(resolved)
-        host_allowlist.add(origin)
-        raw_target = resolved.raw_path.split(b"?", 1)[0].decode("ascii")
-        allowed_targets.add((*origin, raw_target))
+    for method, urls in (
+        ("POST", allowed_post_urls),
+        ("PATCH", allowed_patch_urls),
+        ("DELETE", allowed_delete_urls),
+    ):
+        for target in urls:
+            resolved = (
+                base.join(target) if (base and not target.startswith("http")) else httpx.URL(target)
+            )
+            origin = _https_443_origin(resolved)
+            host_allowlist.add(origin)
+            raw_target = resolved.raw_path.split(b"?", 1)[0].decode("ascii")
+            allowed_targets[method].add((*origin, raw_target))
 
     if not host_allowlist:
         raise ValueError("readonly_http_client requires at least one allowed host or base_url")
@@ -105,9 +116,9 @@ def readonly_http_client(
         if request.method == "GET":
             return
         if (
-            request.method == "POST"
+            request.method in allowed_targets
             and not request.url.query
-            and (*origin, raw_path_only) in allowed_targets
+            and (*origin, raw_path_only) in allowed_targets[request.method]
         ):
             return
         raise WriteMethodBlockedError(

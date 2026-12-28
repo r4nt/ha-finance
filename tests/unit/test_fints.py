@@ -546,3 +546,194 @@ async def test_fints_multistep_tan_balance_non_clobber_and_pin_lockout_guard(
     assert await fints.remove_connection("dkb") is True
     assert await fints.remove_connection("dkb") is False
     assert all(c["conn_id"] != "dkb" for c in fints.list_connections_summary())
+
+
+def test_fints_readonly_allowlist_includes_credit_card_and_statement_segments() -> None:
+    readonly_card_and_stmt = SimpleNamespace(
+        header=SimpleNamespace(type="HNVSD"),
+        data=SimpleNamespace(
+            segments=[
+                SimpleNamespace(header=SimpleNamespace(type="DKKKU")),
+                SimpleNamespace(header=SimpleNamespace(type="DKKKS")),
+                SimpleNamespace(header=SimpleNamespace(type="HKKAU")),
+                SimpleNamespace(header=SimpleNamespace(type="HKEKA")),
+                SimpleNamespace(header=SimpleNamespace(type="HKEKP")),
+            ]
+        ),
+    )
+    _assert_readonly_hbci_segments([readonly_card_and_stmt])
+
+
+def test_fints_dikku_parser_extracts_balance_fx_txs_and_masks_pan() -> None:
+    from app.connectors.fints.connector import parse_dikku_responses
+
+    fake_seg = SimpleNamespace(
+        _additional_data=[
+            "4748123456789999",
+            ["123,45", "EUR", "D", "20261220"],
+            [
+                "4748123456789999",
+                "20261218",
+                "20261219",
+                "42,00",
+                "GBP",
+                "D",
+                "50,12",
+                "EUR",
+                "D",
+                "0,8380",
+                "LONDON COFFEE SHOP",
+                "LONDON GB",
+            ],
+            [
+                "4748123456789999",
+                "20261220",
+                "20261220",
+                "100,00",
+                "EUR",
+                "C",
+                "100,00",
+                "EUR",
+                "C",
+                "",
+                "EINZAHLUNG KREDITKARTE",
+            ],
+        ]
+    )
+    bal, ccy, txs = parse_dikku_responses([fake_seg], account_external_id="12030000:card:9999")
+    assert bal == Decimal("-123.45")
+    assert ccy == "EUR"
+    assert len(txs) == 2
+
+    assert txs[0].amount == Decimal("-50.1200")
+    assert txs[0].booked_at.date() == date(2026, 12, 19)
+    assert txs[0].value_date == date(2026, 12, 18)
+    assert "LONDON COFFEE SHOP" in txs[0].description
+    assert txs[0].raw_payload["original_currency"] == "GBP"
+    assert txs[0].raw_payload["card_masked"] == "****9999"
+    assert "474812345678" not in str(txs[0].raw_payload)
+
+    assert txs[1].amount == Decimal("100.0000")
+
+
+@pytest.mark.asyncio
+async def test_fints_discovers_hiupd_visa_card_filters_credit_cards_only_and_archives_pdfs(
+    tmp_path: Path,
+) -> None:
+    from fints.models import SEPAAccount
+
+    from app.connectors.fints.connector import _discover_all_accounts
+    from app.domain.models import AccountType
+    from app.security.doc_vault import DocumentVault
+
+    fake_upd_seg_card = SimpleNamespace(
+        iban=None,
+        account_information=SimpleNamespace(account_number="4748123456789999"),
+        allowed_transactions=[
+            SimpleNamespace(transaction="DKKKU"),
+            SimpleNamespace(transaction="DKKKS"),
+        ],
+    )
+    fake_upd_seg_giro = SimpleNamespace(
+        iban="DE89370400440532013000",
+        account_information=SimpleNamespace(account_number="0532013000"),
+        allowed_transactions=[
+            SimpleNamespace(transaction="HKKAZ"),
+            SimpleNamespace(transaction="HKKAU"),
+            SimpleNamespace(transaction="HKEKA"),
+        ],
+    )
+    fake_client = SimpleNamespace(
+        get_information=lambda: {
+            "accounts": [
+                {
+                    "iban": "DE89370400440532013000",
+                    "account_number": "0532013000",
+                    "subaccount_number": "",
+                    "bank_identifier": SimpleNamespace(bank_code="12030000"),
+                    "type": 1,
+                    "currency": "EUR",
+                    "product_name": "Girokonto",
+                    "supported_operations": {},
+                },
+                {
+                    "iban": None,
+                    "account_number": "4748123456789999",
+                    "subaccount_number": "",
+                    "bank_identifier": SimpleNamespace(bank_code="12030000"),
+                    "type": 50,
+                    "currency": "EUR",
+                    "product_name": "DKB-VISA-Card",
+                    "supported_operations": {},
+                },
+            ]
+        },
+        upd=SimpleNamespace(find_segments=lambda _name: [fake_upd_seg_giro, fake_upd_seg_card]),
+    )
+    sepa = [
+        SEPAAccount(
+            iban="DE89370400440532013000",
+            bic="BYLADEM1001",
+            accountnumber="0532013000",
+            subaccount="",
+            blz="12030000",
+        )
+    ]
+    discovered = _discover_all_accounts(fake_client, sepa, blz="12030000")  # type: ignore[arg-type]
+    assert len(discovered) == 2
+    card = next(a for a in discovered if a["account_type"] == AccountType.CREDIT_CARD.value)
+    assert card["stable_id"] == "12030000:card:9999"
+    assert card["supports_dkkku"] is True
+
+    # Verify credit_cards_only=True skips Girokonto in fetch_accounts()
+    vault = SecretVault(tmp_path / "vault")
+    doc_vault = DocumentVault(tmp_path / "doc_vault", vault)
+    fints = FinTSConnector(vault, doc_vault=doc_vault)
+    fints.configure_connection(
+        preset="dkb",
+        conn_id="dkb",
+        user_id="user",
+        pin="pin",
+        product_id="PID",
+        credit_cards_only=True,
+        archive_statements=True,
+    )
+    fints._update_connection_state("dkb", accounts=discovered, needs_sca=False)
+    accts = await fints.fetch_accounts()
+    assert len(accts) == 1
+    assert accts[0].account_type == AccountType.CREDIT_CARD
+    assert accts[0].external_id == "12030000:card:9999"
+    assert "474812345678" not in accts[0].alias
+
+    # Verify electronic PDF statement archival + deduplication
+    stmt_calls = 0
+
+    def _get_stmt(sepa_acct: Any, *, number: int, year: int, format: Any = None) -> Any:
+        nonlocal stmt_calls
+        stmt_calls += 1
+        return SimpleNamespace(data=b"%PDF-1.4 synthetic dkb statement")
+
+    stmt_client = SimpleNamespace(
+        get_statements=lambda _s: [
+            SimpleNamespace(year=2026, statement_number=11, date_created=date(2026, 11, 30))
+        ],
+        get_statement=_get_stmt,
+    )
+    cfg = (vault.get_json(FINTS_CONNECTIONS_NAMESPACE) or {})["dkb"]
+    giro_meta = next(a for a in discovered if a["account_type"] == AccountType.CHECKING.value)
+    archived_1 = fints._archive_electronic_statements_sync(
+        stmt_client,  # type: ignore[arg-type]
+        cfg=cfg,
+        acct_meta=giro_meta,
+        sepa=sepa[0],
+    )
+    archived_2 = fints._archive_electronic_statements_sync(
+        stmt_client,  # type: ignore[arg-type]
+        cfg=cfg,
+        acct_meta=giro_meta,
+        sepa=sepa[0],
+    )
+    assert archived_1 == 1
+    assert archived_2 == 0
+    assert stmt_calls == 1
+    assert len(doc_vault.list_docs("dkb")) == 1
