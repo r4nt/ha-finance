@@ -25,6 +25,7 @@ from app.domain.models import (
     CanonicalTransaction,
     CategoryMoveRequest,
     CategoryUpsertRequest,
+    ClassificationRuleUpsertRequest,
     ClassifyBatchRequest,
     ClassifyItemInput,
     FlowType,
@@ -32,11 +33,20 @@ from app.domain.models import (
     ListBrokerageEventsQuery,
     ListTransactionsQuery,
     PositionSnapshot,
+    StaticMatchRunRequest,
     TransferCandidatesQuery,
+    TripUpsertRequest,
     UntrackedAccountUpsertRequest,
     quantize_money,
     validate_allocation_sum,
     validate_transfer_pair,
+)
+from app.ledger.discovery import discover_vacation_candidates, is_opaque_merchant
+from app.ledger.static_matcher import (
+    STARTER_CATEGORIES,
+    STARTER_RULES,
+    FxLookup,
+    build_static_match_plan,
 )
 
 
@@ -105,7 +115,7 @@ async def _replace_allocations_with_audit(
     prev_rows = await _fetchall(
         conn,
         """
-        SELECT id, amount, flow_type, category_id, transfer_group_id,
+        SELECT id, amount, flow_type, category_id, trip_id, transfer_group_id,
                counterparty_account_id, tags, note, evidence_keys, metadata
         FROM finance.transaction_allocations
         WHERE transaction_id = %s ORDER BY id ASC
@@ -121,15 +131,16 @@ async def _replace_allocations_with_audit(
         await conn.execute(
             """
             INSERT INTO finance.transaction_allocations (
-                transaction_id, amount, flow_type, category_id, transfer_group_id,
+                transaction_id, amount, flow_type, category_id, trip_id, transfer_group_id,
                 counterparty_account_id, tags, note, evidence_keys, metadata, classified_by
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 tx_id,
                 quantize_money(Decimal(str(a["amount"]))),
                 str(a["flow_type"]),
                 a.get("category_id"),
+                a.get("trip_id"),
                 a.get("transfer_group_id"),
                 a.get("counterparty_account_id"),
                 list(a.get("tags") or []),
@@ -929,6 +940,1065 @@ class IngestorRepository:
             )
         return [dict(r) for r in rows]
 
+    async def search_transactions(
+        self,
+        *,
+        query: str | None = None,
+        account_id: UUID | None = None,
+        trip_id: UUID | None = None,
+        direction: str | None = None,
+        classified: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Server-side filtered & paginated transaction explorer for the Ingress UI."""
+        pattern = f"%{query}%" if query else None
+        filter_params: tuple[Any, ...] = (
+            pattern,
+            pattern,
+            pattern,
+            pattern,
+            account_id,
+            account_id,
+            trip_id,
+            trip_id,
+            direction,
+            direction,
+            direction,
+            classified,
+            classified,
+            classified,
+            date_from,
+            date_from,
+            date_to,
+            date_to,
+        )
+        async with self._pools.ingestor_conn() as conn:
+            summary_rows = await _fetchall(
+                conn,
+                """
+                SELECT t.currency,
+                       COUNT(*) AS cnt,
+                       COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0) AS inflows,
+                       COALESCE(SUM(CASE WHEN t.amount < 0 THEN t.amount ELSE 0 END), 0) AS outflows
+                FROM finance.transactions t
+                WHERE (%s::text IS NULL OR COALESCE(t.counterparty_name, '') ILIKE %s
+                       OR COALESCE(t.description, '') ILIKE %s
+                       OR COALESCE(t.merchant_raw, '') ILIKE %s)
+                  AND (%s::uuid IS NULL OR t.account_id = %s)
+                  AND (%s::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM finance.transaction_allocations al
+                       WHERE al.transaction_id = t.id AND al.trip_id = %s
+                  ))
+                  AND (%s::text IS NULL
+                       OR (%s = 'in' AND t.amount > 0)
+                       OR (%s = 'out' AND t.amount < 0))
+                  AND (%s::text IS NULL
+                       OR (%s = 'yes' AND EXISTS (
+                           SELECT 1 FROM finance.transaction_allocations al
+                           WHERE al.transaction_id = t.id
+                       ))
+                       OR (%s = 'no' AND NOT EXISTS (
+                           SELECT 1 FROM finance.transaction_allocations al
+                           WHERE al.transaction_id = t.id
+                       )))
+                  AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date >= %s)
+                  AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date <= %s)
+                GROUP BY t.currency
+                ORDER BY COUNT(*) DESC
+                """,
+                filter_params,
+            )
+            items = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, t.booked_at, t.value_date, t.amount, t.currency,
+                       t.status, t.counterparty_name, t.description, t.merchant_raw,
+                       a.alias AS account_alias, a.provider AS account_provider,
+                       COALESCE(
+                           (SELECT array_agg(DISTINCT COALESCE(c.name, al.flow_type))
+                            FROM finance.transaction_allocations al
+                            LEFT JOIN finance.categories c ON c.id = al.category_id
+                            WHERE al.transaction_id = t.id),
+                           ARRAY[]::text[]
+                       ) AS category_labels,
+                       COALESCE(
+                           (SELECT json_agg(DISTINCT jsonb_build_object(
+                                'id', tr.id::text, 'name', tr.name, 'slug', tr.slug
+                            ))
+                            FROM finance.transaction_allocations al
+                            JOIN finance.trips tr ON tr.id = al.trip_id
+                            WHERE al.transaction_id = t.id),
+                           '[]'::json
+                       ) AS trip_badges,
+                       (SELECT COUNT(*) FROM finance.transaction_allocations al
+                        WHERE al.transaction_id = t.id) AS allocation_count,
+                       (SELECT COUNT(*) FROM finance.evidence_links el
+                        WHERE el.transaction_id = t.id) AS evidence_count
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE (%s::text IS NULL OR COALESCE(t.counterparty_name, '') ILIKE %s
+                       OR COALESCE(t.description, '') ILIKE %s
+                       OR COALESCE(t.merchant_raw, '') ILIKE %s)
+                  AND (%s::uuid IS NULL OR t.account_id = %s)
+                  AND (%s::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM finance.transaction_allocations al
+                       WHERE al.transaction_id = t.id AND al.trip_id = %s
+                  ))
+                  AND (%s::text IS NULL
+                       OR (%s = 'in' AND t.amount > 0)
+                       OR (%s = 'out' AND t.amount < 0))
+                  AND (%s::text IS NULL
+                       OR (%s = 'yes' AND EXISTS (
+                           SELECT 1 FROM finance.transaction_allocations al
+                           WHERE al.transaction_id = t.id
+                       ))
+                       OR (%s = 'no' AND NOT EXISTS (
+                           SELECT 1 FROM finance.transaction_allocations al
+                           WHERE al.transaction_id = t.id
+                       )))
+                  AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date >= %s)
+                  AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date <= %s)
+                ORDER BY t.booked_at DESC, t.ingested_at DESC
+                LIMIT %s OFFSET %s
+                """,
+                (*filter_params, limit, offset),
+            )
+            accounts = await _fetchall(
+                conn,
+                """
+                SELECT a.id, a.alias, a.provider, a.account_type, COUNT(t.id) AS tx_count
+                FROM finance.accounts a
+                LEFT JOIN finance.transactions t ON t.account_id = a.id
+                GROUP BY a.id
+                HAVING COUNT(t.id) > 0
+                ORDER BY a.alias ASC
+                """,
+            )
+            trips = await _fetchall(
+                conn,
+                """
+                SELECT id, slug, name, start_date, end_date
+                FROM finance.trips
+                WHERE is_archived = false
+                ORDER BY start_date DESC, name ASC
+                """,
+            )
+
+        total_count = sum(int(r["cnt"]) for r in summary_rows)
+        currency_summary = [
+            {
+                "currency": str(r["currency"]).strip(),
+                "count": int(r["cnt"]),
+                "inflows": Decimal(str(r["inflows"])),
+                "outflows": Decimal(str(r["outflows"])),
+                "net": Decimal(str(r["inflows"])) + Decimal(str(r["outflows"])),
+            }
+            for r in summary_rows
+        ]
+        return {
+            "items": [dict(r) for r in items],
+            "total_count": total_count,
+            "currency_summary": currency_summary,
+            "accounts": [dict(r) for r in accounts],
+            "trips": [dict(r) for r in trips],
+        }
+
+    async def get_trips_and_spending_for_ui(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        """Fetch active trips, trip-linked allocations, and vacation category presence."""
+        async with self._pools.ingestor_conn() as conn:
+            trips = await _fetchall(
+                conn,
+                """
+                SELECT id, slug, name, start_date, end_date, destination, country, region,
+                       trip_type, travelers_count, tags, notes, is_archived, metadata
+                FROM finance.trips
+                WHERE is_archived = false
+                ORDER BY start_date DESC, name ASC
+                """,
+            )
+            allocs = await _fetchall(
+                conn,
+                """
+                SELECT trip_id, trip_slug, trip_name, start_date, end_date, duration_days,
+                       trip_year, payment_year, destination, country, region, trip_type,
+                       travelers_count, trip_tags, transaction_id, booked_at, account_id,
+                       account_alias, counterparty_name, description, currency,
+                       allocation_id, amount, flow_type, category_id, category_name,
+                       category_path, allocation_tags, allocation_note
+                FROM finance.v_trip_spending
+                ORDER BY booked_at DESC
+                """,
+            )
+            vac_cat = await _fetchone(
+                conn,
+                "SELECT id FROM finance.categories WHERE slug = 'vacation' AND is_archived = false",
+            )
+        return [dict(r) for r in trips], [dict(r) for r in allocs], (vac_cat is not None)
+
+    async def upsert_trip_ui(self, req: TripUpsertRequest) -> dict[str, Any]:
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            row = await _fetchone(
+                conn,
+                """
+                INSERT INTO finance.trips (
+                    slug, name, start_date, end_date, destination, country, region,
+                    trip_type, travelers_count, tags, notes, metadata
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (slug) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    start_date = EXCLUDED.start_date,
+                    end_date = EXCLUDED.end_date,
+                    destination = EXCLUDED.destination,
+                    country = EXCLUDED.country,
+                    region = EXCLUDED.region,
+                    trip_type = EXCLUDED.trip_type,
+                    travelers_count = EXCLUDED.travelers_count,
+                    tags = EXCLUDED.tags,
+                    notes = EXCLUDED.notes,
+                    metadata = EXCLUDED.metadata,
+                    is_archived = false,
+                    updated_at = now()
+                RETURNING id, slug, name, start_date, end_date, destination, country, region,
+                          trip_type, travelers_count, tags, notes, is_archived, metadata
+                """,
+                (
+                    req.slug,
+                    req.name,
+                    req.start_date,
+                    req.end_date,
+                    req.destination,
+                    req.country,
+                    req.region,
+                    req.trip_type,
+                    req.travelers_count,
+                    req.tags,
+                    req.notes,
+                    Jsonb(req.metadata),
+                ),
+            )
+            assert row is not None
+            return _serialize_row(dict(row))
+
+    async def archive_trip_ui(self, trip_id: UUID) -> bool:
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            row = await _fetchone(
+                conn,
+                "UPDATE finance.trips SET is_archived = true, updated_at = now() "
+                "WHERE id = %s RETURNING id",
+                (trip_id,),
+            )
+            return row is not None
+
+    async def seed_vacation_categories(self) -> int:
+        """Idempotently create the starter Vacation parent + subcategory tree."""
+        subs = [
+            ("vacation_flights_rail", "Flights & Rail"),
+            ("vacation_lodging", "Lodging & Rentals"),
+            ("vacation_food_dining", "Food & Dining"),
+            ("vacation_activities", "Activities & Day Trips"),
+            ("vacation_local_transport", "Local Transport & Car"),
+            ("vacation_souvenirs_shopping", "Souvenirs & Shopping"),
+            ("vacation_insurance_fees", "Insurance, Visa & Fees"),
+        ]
+        created = 0
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            parent = await _fetchone(
+                conn,
+                """
+                INSERT INTO finance.categories (slug, name, parent_id, default_flow_type)
+                VALUES ('vacation', 'Vacation & Travel', NULL, 'expense')
+                ON CONFLICT (slug) DO UPDATE SET is_archived = false, updated_at = now()
+                RETURNING id
+                """,
+            )
+            assert parent is not None
+            parent_id = parent["id"]
+            for slug, name in subs:
+                res = await conn.execute(
+                    """
+                    INSERT INTO finance.categories (slug, name, parent_id, default_flow_type)
+                    VALUES (%s, %s, %s, 'expense')
+                    ON CONFLICT (slug) DO NOTHING
+                    """,
+                    (slug, name, parent_id),
+                )
+                created += res.rowcount or 0
+        return created
+
+    async def seed_starter_categories_and_rules(self) -> dict[str, int]:
+        """Idempotently seed generic German/EU starter categories and built-in accounting rules."""
+        cats_created = 0
+        rules_created = 0
+        slug_to_id: dict[str, UUID] = {}
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            for slug, name, parent_slug, default_flow in STARTER_CATEGORIES:
+                parent_id = slug_to_id.get(parent_slug) if parent_slug else None
+                existing = await _fetchone(
+                    conn, "SELECT id FROM finance.categories WHERE slug = %s", (slug,)
+                )
+                if existing is not None:
+                    slug_to_id[slug] = UUID(str(existing["id"]))
+                    continue
+                row = await _fetchone(
+                    conn,
+                    """
+                    INSERT INTO finance.categories (slug, name, parent_id, default_flow_type)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (slug, name, parent_id, default_flow),
+                )
+                assert row is not None
+                slug_to_id[slug] = UUID(str(row["id"]))
+                cats_created += 1
+
+            for r in STARTER_RULES:
+                cat_slug = r.get("category_slug")
+                cat_id = slug_to_id.get(str(cat_slug)) if cat_slug else None
+                res = await conn.execute(
+                    """
+                    INSERT INTO finance.classification_rules (
+                        slug, name, priority, enabled, is_builtin, provider, account_type,
+                        direction, counterparty_regex, description_regex, full_text_regex,
+                        flow_type, category_id, tags, note
+                    ) VALUES (%s, %s, %s, true, true, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (slug) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        priority = EXCLUDED.priority,
+                        provider = EXCLUDED.provider,
+                        account_type = EXCLUDED.account_type,
+                        direction = EXCLUDED.direction,
+                        counterparty_regex = EXCLUDED.counterparty_regex,
+                        description_regex = EXCLUDED.description_regex,
+                        full_text_regex = EXCLUDED.full_text_regex,
+                        flow_type = EXCLUDED.flow_type,
+                        category_id = EXCLUDED.category_id,
+                        tags = EXCLUDED.tags,
+                        note = EXCLUDED.note,
+                        updated_at = now()
+                    WHERE finance.classification_rules.is_builtin = true
+                    """,
+                    (
+                        r["slug"],
+                        r["name"],
+                        int(r["priority"]),
+                        r.get("provider"),
+                        r.get("account_type"),
+                        r.get("direction", "any"),
+                        r.get("counterparty_regex"),
+                        r.get("description_regex"),
+                        r.get("full_text_regex"),
+                        r["flow_type"],
+                        cat_id,
+                        list(r.get("tags") or []),
+                        r.get("note"),
+                    ),
+                )
+                rules_created += res.rowcount or 0
+        return {"categories_created": cats_created, "rules_created": rules_created}
+
+    async def list_rules_ui(self) -> list[dict[str, Any]]:
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT r.id, r.slug, r.name, r.priority, r.enabled, r.is_builtin,
+                       r.account_id, a.alias AS account_alias, r.provider, r.account_type,
+                       r.direction, r.currency, r.min_amount, r.max_amount,
+                       r.counterparty_regex, r.description_regex, r.full_text_regex,
+                       r.flow_type, r.category_id, c.name AS category_name,
+                       c.slug AS category_slug, r.tags, r.note
+                FROM finance.classification_rules r
+                LEFT JOIN finance.accounts a ON a.id = r.account_id
+                LEFT JOIN finance.categories c ON c.id = r.category_id
+                ORDER BY r.priority ASC, r.slug ASC
+                """,
+            )
+        return [dict(r) for r in rows]
+
+    async def list_categories_ui(self) -> list[dict[str, Any]]:
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT cp.id, cp.slug, cp.name, cp.parent_id, cp.default_flow_type,
+                       cp.full_path, cp.slug_path
+                FROM finance.v_category_paths cp
+                WHERE cp.is_archived = false
+                ORDER BY cp.full_path ASC
+                """,
+            )
+        return [dict(r) for r in rows]
+
+    async def upsert_rule_ui(self, req: ClassificationRuleUpsertRequest) -> dict[str, Any]:
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            row = await _fetchone(
+                conn,
+                """
+                INSERT INTO finance.classification_rules (
+                    slug, name, priority, enabled, is_builtin, account_id, provider,
+                    account_type, direction, currency, min_amount, max_amount,
+                    counterparty_regex, description_regex, full_text_regex,
+                    flow_type, category_id, tags, note
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT (slug) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    priority = EXCLUDED.priority,
+                    enabled = EXCLUDED.enabled,
+                    account_id = EXCLUDED.account_id,
+                    provider = EXCLUDED.provider,
+                    account_type = EXCLUDED.account_type,
+                    direction = EXCLUDED.direction,
+                    currency = EXCLUDED.currency,
+                    min_amount = EXCLUDED.min_amount,
+                    max_amount = EXCLUDED.max_amount,
+                    counterparty_regex = EXCLUDED.counterparty_regex,
+                    description_regex = EXCLUDED.description_regex,
+                    full_text_regex = EXCLUDED.full_text_regex,
+                    flow_type = EXCLUDED.flow_type,
+                    category_id = EXCLUDED.category_id,
+                    tags = EXCLUDED.tags,
+                    note = EXCLUDED.note,
+                    updated_at = now()
+                RETURNING id, slug, name, priority, enabled
+                """,
+                (
+                    req.slug,
+                    req.name,
+                    req.priority,
+                    req.enabled,
+                    req.is_builtin,
+                    req.account_id,
+                    req.provider,
+                    req.account_type.value if req.account_type else None,
+                    req.direction,
+                    req.currency,
+                    req.min_amount,
+                    req.max_amount,
+                    req.counterparty_regex,
+                    req.description_regex,
+                    req.full_text_regex,
+                    req.flow_type.value,
+                    req.category_id,
+                    req.tags,
+                    req.note,
+                ),
+            )
+            assert row is not None
+            return _serialize_row(dict(row))
+
+    async def toggle_rule_ui(self, rule_id: UUID) -> bool:
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            row = await _fetchone(
+                conn,
+                "UPDATE finance.classification_rules SET enabled = NOT enabled, updated_at = now() "
+                "WHERE id = %s RETURNING id",
+                (rule_id,),
+            )
+            return row is not None
+
+    async def delete_rule_ui(self, rule_id: UUID) -> bool:
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            row = await _fetchone(
+                conn,
+                "DELETE FROM finance.classification_rules WHERE id = %s RETURNING id",
+                (rule_id,),
+            )
+            return row is not None
+
+    async def run_static_matcher_ui(
+        self, req: StaticMatchRunRequest, *, fx_lookup: FxLookup | None = None
+    ) -> dict[str, Any]:
+        """Preview or atomically apply deterministic static matching with full audit rollback."""
+        async with self._pools.ingestor_conn() as conn:
+            accounts = await _fetchall(
+                conn,
+                """
+                SELECT id, alias, provider, institution_name, external_id, account_type,
+                       currency, is_tracked
+                FROM finance.accounts
+                WHERE is_tracked = true
+                """,
+            )
+            unclassified = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, a.alias AS account_alias,
+                       t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                       t.counterparty_iban, t.description, t.merchant_raw
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                  )
+                ORDER BY t.booked_at DESC, t.id ASC
+                """,
+            )
+            pp_outflows = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, a.alias AS account_alias,
+                       t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                       t.description, t.merchant_raw
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true AND t.amount < 0
+                  AND (a.institution_name ILIKE '%paypal%' OR a.alias ILIKE '%paypal%')
+                """,
+            )
+            rules = await _fetchall(
+                conn,
+                """
+                SELECT id, slug, name, priority, enabled, account_id, provider, account_type,
+                       direction, currency, min_amount, max_amount,
+                       counterparty_regex, description_regex, full_text_regex,
+                       flow_type, category_id, tags, note
+                FROM finance.classification_rules
+                WHERE enabled = true
+                ORDER BY priority ASC, slug ASC
+                """,
+            )
+
+        effective_rules = [dict(r) for r in rules]
+        if req.dry_run and req.include_starter_rules:
+            existing_slugs = {str(r["slug"]) for r in effective_rules}
+            for sr in STARTER_RULES:
+                if sr["slug"] not in existing_slugs:
+                    effective_rules.append({**sr, "enabled": True, "category_id": None})
+            effective_rules.sort(key=lambda r: (int(r.get("priority", 100)), str(r["slug"])))
+
+        plan = build_static_match_plan(
+            unclassified_txs=[dict(r) for r in unclassified],
+            all_paypal_outflows=[dict(r) for r in pp_outflows],
+            accounts=[dict(r) for r in accounts],
+            rules=effective_rules,
+            stages=req.stages,
+            days_window=req.days_window,
+            fx_lookup=fx_lookup,
+            sample_limit=req.sample_limit,
+        )
+        summary = plan.to_summary_dict()
+        summary["dry_run"] = req.dry_run
+        summary["batch_id"] = None
+
+        if req.dry_run or not plan.items:
+            return summary
+
+        batch_id = uuid4()
+        reason = f"Static matcher ({', '.join(req.stages)}): {len(plan.items)} tx(s) matched"
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            await _lock_transactions(conn, [item.tx_id for item in plan.items])
+            for item in plan.items:
+                await _replace_allocations_with_audit(
+                    conn,
+                    tx_id=item.tx_id,
+                    allocations=[a.model_dump(mode="json") for a in item.allocations],
+                    batch_id=batch_id,
+                    actor="static_matcher",
+                    batch_reason=reason,
+                )
+        summary["batch_id"] = str(batch_id)
+        return summary
+
+    async def get_ledger_overview(self) -> dict[str, Any]:
+        """Single-call executive ledger snapshot for AI agents connecting over REST/MCP."""
+        async with self._pools.agent_conn() as conn:
+            totals = await _fetchone(
+                conn,
+                """
+                SELECT
+                    COUNT(*) AS total_transactions,
+                    COUNT(*) FILTER (
+                        WHERE EXISTS (
+                            SELECT 1 FROM finance.transaction_allocations al
+                            WHERE al.transaction_id = t.id
+                        )
+                    ) AS classified_count,
+                    MIN(t.booked_at)::date AS min_date,
+                    MAX(t.booked_at)::date AS max_date
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                """,
+            )
+            accts = await _fetchall(
+                conn,
+                """
+                SELECT a.id, a.alias, a.provider, a.institution_name, a.account_type, a.currency,
+                       COUNT(t.id) AS total_txs,
+                       COUNT(t.id) FILTER (
+                           WHERE NOT EXISTS (
+                               SELECT 1 FROM finance.transaction_allocations al
+                               WHERE al.transaction_id = t.id
+                           )
+                       ) AS unclassified_txs,
+                       MIN(t.booked_at)::date AS min_date,
+                       MAX(t.booked_at)::date AS max_date
+                FROM finance.accounts a
+                LEFT JOIN finance.transactions t ON t.account_id = a.id
+                WHERE a.is_tracked = true
+                GROUP BY a.id
+                ORDER BY a.alias ASC
+                """,
+            )
+            counts = await _fetchone(
+                conn,
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM finance.categories WHERE is_archived = false)
+                        AS categories_count,
+                    (SELECT COUNT(*) FROM finance.classification_rules WHERE enabled = true)
+                        AS active_rules_count,
+                    (SELECT COUNT(*) FROM finance.trips WHERE is_archived = false)
+                        AS trips_count,
+                    (SELECT COUNT(DISTINCT transaction_id) FROM finance.evidence_links)
+                        AS linked_evidence_tx_count,
+                    (SELECT COUNT(*) FROM finance.v_latest_positions)
+                        AS positions_count,
+                    (SELECT COUNT(*) FROM finance.brokerage_events)
+                        AS brokerage_events_count
+                """,
+            )
+        total_txs = int(totals["total_transactions"]) if totals else 0
+        classified_txs = int(totals["classified_count"]) if totals else 0
+        unclassified_txs = total_txs - classified_txs
+        return _serialize_row(
+            {
+                "total_transactions": total_txs,
+                "classified_count": classified_txs,
+                "unclassified_count": unclassified_txs,
+                "classified_pct": (
+                    round((classified_txs / total_txs) * 100.0, 1) if total_txs > 0 else 0.0
+                ),
+                "min_date": totals["min_date"] if totals else None,
+                "max_date": totals["max_date"] if totals else None,
+                "categories_count": int(counts["categories_count"]) if counts else 0,
+                "active_rules_count": int(counts["active_rules_count"]) if counts else 0,
+                "trips_count": int(counts["trips_count"]) if counts else 0,
+                "linked_evidence_tx_count": (
+                    int(counts["linked_evidence_tx_count"]) if counts else 0
+                ),
+                "positions_count": int(counts["positions_count"]) if counts else 0,
+                "brokerage_events_count": int(counts["brokerage_events_count"]) if counts else 0,
+                "accounts": [dict(a) for a in accts],
+            }
+        )
+
+    async def get_unclassified_counterparties(
+        self,
+        *,
+        limit: int = 80,
+        min_count: int = 2,
+        direction: str = "any",
+        account_id: UUID | None = None,
+    ) -> list[dict[str, Any]]:
+        """Aggregate unclassified transactions by normalized counterparty for rule discovery."""
+        clean_dir = direction if direction in {"in", "out"} else None
+        capped_limit = max(1, min(limit, 250))
+        capped_min = max(1, min(min_count, 500))
+        async with self._pools.agent_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                WITH uncls AS (
+                    SELECT
+                        t.id,
+                        t.account_id,
+                        t.booked_at,
+                        t.amount,
+                        t.currency,
+                        TRIM(COALESCE(
+                            NULLIF(t.counterparty_name, ''),
+                            NULLIF(t.merchant_raw, ''),
+                            LEFT(t.description, 40)
+                        )) AS raw_cp,
+                        LEFT(t.description, 90) AS short_desc,
+                        EXISTS (
+                            SELECT 1 FROM finance.evidence_links el
+                            WHERE el.transaction_id = t.id
+                        ) AS has_evidence
+                    FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND NOT EXISTS (
+                          SELECT 1 FROM finance.transaction_allocations al
+                          WHERE al.transaction_id = t.id
+                      )
+                      AND (%s::uuid IS NULL OR t.account_id = %s)
+                      AND (%s::text IS NULL
+                           OR (%s = 'in' AND t.amount > 0)
+                           OR (%s = 'out' AND t.amount < 0))
+                )
+                SELECT
+                    REGEXP_REPLACE(raw_cp, '\\s+', ' ', 'g') AS counterparty,
+                    currency,
+                    COUNT(*) AS tx_count,
+                    SUM(amount) AS total_amount,
+                    AVG(amount) AS avg_amount,
+                    MIN(amount) AS min_amount,
+                    MAX(amount) AS max_amount,
+                    MIN(booked_at)::date AS first_date,
+                    MAX(booked_at)::date AS last_date,
+                    COUNT(*) FILTER (WHERE has_evidence) AS evidence_count,
+                    (ARRAY_AGG(DISTINCT short_desc)
+                        FILTER (WHERE short_desc <> ''))[1:3] AS sample_descriptions
+                FROM uncls
+                WHERE raw_cp <> ''
+                GROUP BY 1, 2
+                HAVING COUNT(*) >= %s
+                ORDER BY COUNT(*) DESC, ABS(SUM(amount)) DESC
+                LIMIT %s
+                """,
+                (
+                    account_id,
+                    account_id,
+                    clean_dir,
+                    clean_dir,
+                    clean_dir,
+                    capped_min,
+                    capped_limit,
+                ),
+            )
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            cp = str(r["counterparty"])
+            samps = [str(s) for s in (r["sample_descriptions"] or [])]
+            min_a = Decimal(str(r["min_amount"]))
+            max_a = Decimal(str(r["max_amount"]))
+            tx_dir = "out" if max_a < 0 else ("in" if min_a > 0 else "mixed")
+            results.append(
+                _serialize_row(
+                    {
+                        "counterparty": cp,
+                        "currency": str(r["currency"]).strip(),
+                        "tx_count": int(r["tx_count"]),
+                        "direction": tx_dir,
+                        "total_amount": Decimal(str(r["total_amount"])).quantize(Decimal("0.01")),
+                        "avg_amount": Decimal(str(r["avg_amount"])).quantize(Decimal("0.01")),
+                        "first_date": r["first_date"],
+                        "last_date": r["last_date"],
+                        "evidence_count": int(r["evidence_count"]),
+                        "sample_descriptions": samps,
+                        "is_opaque_hint": is_opaque_merchant(cp, samps),
+                    }
+                )
+            )
+        return results
+
+    async def discover_vacation_candidates(
+        self,
+        *,
+        min_year: int | None = None,
+        max_year: int | None = None,
+        gap_days: int = 5,
+    ) -> dict[str, Any]:
+        """Scan non-trip-linked transactions for vacation clusters & pre-trip bookings."""
+        async with self._pools.agent_conn() as conn:
+            accounts = await _fetchall(
+                conn,
+                """
+                SELECT id, alias, provider, institution_name, account_type, currency, is_tracked
+                FROM finance.accounts
+                WHERE is_tracked = true
+                """,
+            )
+            txs = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, a.alias AS account_alias, t.booked_at, t.value_date,
+                       t.amount, t.currency, t.counterparty_name, t.merchant_raw, t.description,
+                       (SELECT COUNT(*) FROM finance.evidence_links el
+                        WHERE el.transaction_id = t.id) AS evidence_count
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND t.amount < 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                        AND (al.trip_id IS NOT NULL OR al.flow_type = 'transfer_internal')
+                  )
+                ORDER BY t.booked_at ASC
+                """,
+            )
+        return discover_vacation_candidates(
+            [dict(t) for t in txs],
+            [dict(a) for a in accounts],
+            gap_days=max(1, min(gap_days, 21)),
+            min_year=min_year,
+            max_year=max_year,
+        )
+
+    async def export_portable_config(self) -> dict[str, Any]:
+        """Export zero-PII portable config: categories, static rules, and trip definitions."""
+        async with self._pools.ingestor_conn() as conn:
+            cats = await _fetchall(
+                conn,
+                """
+                SELECT cp.slug, cp.name, p.slug AS parent_slug, cp.default_flow_type,
+                       c.metadata
+                FROM finance.v_category_paths cp
+                JOIN finance.categories c ON c.id = cp.id
+                LEFT JOIN finance.categories p ON p.id = cp.parent_id
+                WHERE cp.is_archived = false
+                ORDER BY cp.depth ASC, cp.slug ASC
+                """,
+            )
+            rules = await _fetchall(
+                conn,
+                """
+                SELECT r.slug, r.name, r.priority, r.enabled, r.is_builtin,
+                       r.provider, r.account_type, r.direction, r.currency,
+                       r.min_amount, r.max_amount,
+                       r.counterparty_regex, r.description_regex, r.full_text_regex,
+                       r.flow_type, c.slug AS category_slug, r.tags, r.note
+                FROM finance.classification_rules r
+                LEFT JOIN finance.categories c ON c.id = r.category_id
+                ORDER BY r.priority ASC, r.slug ASC
+                """,
+            )
+            trips = await _fetchall(
+                conn,
+                """
+                SELECT slug, name, start_date, end_date, destination, country, region,
+                       trip_type, travelers_count, tags, notes, metadata
+                FROM finance.trips
+                WHERE is_archived = false
+                ORDER BY start_date DESC, slug ASC
+                """,
+            )
+        return {
+            "schema_version": 1,
+            "categories": [_serialize_row(dict(c)) for c in cats],
+            "rules": [_serialize_row(dict(r)) for r in rules],
+            "trips": [_serialize_row(dict(t)) for t in trips],
+        }
+
+    async def import_portable_config(self, payload: dict[str, Any]) -> dict[str, int]:
+        """Idempotently import categories, rules, and trips from a portable config JSON."""
+        cats_in = payload.get("categories") or []
+        rules_in = payload.get("rules") or []
+        trips_in = payload.get("trips") or []
+        if (
+            not isinstance(cats_in, list)
+            or not isinstance(rules_in, list)
+            or not isinstance(trips_in, list)
+        ):
+            raise ValueError("Invalid config format: categories, rules, and trips must be lists")
+
+        cats_saved = 0
+        rules_saved = 0
+        trips_saved = 0
+        slug_to_cat: dict[str, UUID] = {}
+
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            existing_cats = await _fetchall(conn, "SELECT id, slug FROM finance.categories")
+            for ec in existing_cats:
+                slug_to_cat[str(ec["slug"])] = UUID(str(ec["id"]))
+
+            # Multi-pass category insert so parents always resolve regardless of ordering
+            remaining = [c for c in cats_in if isinstance(c, dict)]
+            for _ in range(10):
+                if not remaining:
+                    break
+                next_rem: list[dict[str, Any]] = []
+                progressed = False
+                for c in remaining:
+                    pslug = c.get("parent_slug")
+                    if pslug and str(pslug) not in slug_to_cat:
+                        next_rem.append(c)
+                        continue
+                    req_c = CategoryUpsertRequest(
+                        slug=str(c["slug"]),
+                        name=str(c["name"]),
+                        parent_id=slug_to_cat.get(str(pslug)) if pslug else None,
+                        default_flow_type=(
+                            FlowType(str(c["default_flow_type"]))
+                            if c.get("default_flow_type")
+                            else None
+                        ),
+                        metadata=dict(c.get("metadata") or {}),
+                    )
+                    row = await _fetchone(
+                        conn,
+                        """
+                        INSERT INTO finance.categories (
+                            slug, name, parent_id, default_flow_type, metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (slug) DO UPDATE SET
+                            name = EXCLUDED.name,
+                            parent_id = EXCLUDED.parent_id,
+                            default_flow_type = EXCLUDED.default_flow_type,
+                            metadata = EXCLUDED.metadata,
+                            is_archived = false,
+                            updated_at = now()
+                        RETURNING id
+                        """,
+                        (
+                            req_c.slug,
+                            req_c.name,
+                            req_c.parent_id,
+                            req_c.default_flow_type.value if req_c.default_flow_type else None,
+                            Jsonb(req_c.metadata),
+                        ),
+                    )
+                    assert row is not None
+                    slug_to_cat[req_c.slug] = UUID(str(row["id"]))
+                    cats_saved += 1
+                    progressed = True
+                remaining = next_rem
+                if not progressed:
+                    break
+
+            for r in rules_in:
+                if not isinstance(r, dict):
+                    continue
+                cat_slug = r.get("category_slug")
+                req_r = ClassificationRuleUpsertRequest(
+                    slug=str(r["slug"]),
+                    name=str(r["name"]),
+                    priority=int(r.get("priority", 100)),
+                    enabled=bool(r.get("enabled", True)),
+                    is_builtin=bool(r.get("is_builtin", False)),
+                    provider=r.get("provider"),
+                    account_type=(
+                        AccountType(str(r["account_type"])) if r.get("account_type") else None
+                    ),
+                    direction=r.get("direction", "any"),
+                    currency=r.get("currency"),
+                    min_amount=Decimal(str(r["min_amount"]))
+                    if r.get("min_amount") is not None
+                    else None,
+                    max_amount=Decimal(str(r["max_amount"]))
+                    if r.get("max_amount") is not None
+                    else None,
+                    counterparty_regex=r.get("counterparty_regex"),
+                    description_regex=r.get("description_regex"),
+                    full_text_regex=r.get("full_text_regex"),
+                    flow_type=FlowType(str(r["flow_type"])),
+                    category_id=slug_to_cat.get(str(cat_slug)) if cat_slug else None,
+                    tags=list(r.get("tags") or []),
+                    note=r.get("note"),
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO finance.classification_rules (
+                        slug, name, priority, enabled, is_builtin, provider, account_type,
+                        direction, currency, min_amount, max_amount,
+                        counterparty_regex, description_regex, full_text_regex,
+                        flow_type, category_id, tags, note
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT (slug) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        priority = EXCLUDED.priority,
+                        enabled = EXCLUDED.enabled,
+                        provider = EXCLUDED.provider,
+                        account_type = EXCLUDED.account_type,
+                        direction = EXCLUDED.direction,
+                        currency = EXCLUDED.currency,
+                        min_amount = EXCLUDED.min_amount,
+                        max_amount = EXCLUDED.max_amount,
+                        counterparty_regex = EXCLUDED.counterparty_regex,
+                        description_regex = EXCLUDED.description_regex,
+                        full_text_regex = EXCLUDED.full_text_regex,
+                        flow_type = EXCLUDED.flow_type,
+                        category_id = EXCLUDED.category_id,
+                        tags = EXCLUDED.tags,
+                        note = EXCLUDED.note,
+                        updated_at = now()
+                    """,
+                    (
+                        req_r.slug,
+                        req_r.name,
+                        req_r.priority,
+                        req_r.enabled,
+                        req_r.is_builtin,
+                        req_r.provider,
+                        req_r.account_type.value if req_r.account_type else None,
+                        req_r.direction,
+                        req_r.currency,
+                        req_r.min_amount,
+                        req_r.max_amount,
+                        req_r.counterparty_regex,
+                        req_r.description_regex,
+                        req_r.full_text_regex,
+                        req_r.flow_type.value,
+                        req_r.category_id,
+                        req_r.tags,
+                        req_r.note,
+                    ),
+                )
+                rules_saved += 1
+
+            for t in trips_in:
+                if not isinstance(t, dict):
+                    continue
+                req_t = TripUpsertRequest(
+                    slug=str(t["slug"]),
+                    name=str(t["name"]),
+                    start_date=date.fromisoformat(str(t["start_date"])[:10]),
+                    end_date=date.fromisoformat(str(t["end_date"])[:10]),
+                    destination=str(t.get("destination") or ""),
+                    country=str(t.get("country") or ""),
+                    region=str(t.get("region") or ""),
+                    trip_type=str(t.get("trip_type") or ""),
+                    travelers_count=int(t.get("travelers_count") or 1),
+                    tags=list(t.get("tags") or []),
+                    notes=str(t.get("notes") or ""),
+                    metadata=dict(t.get("metadata") or {}),
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO finance.trips (
+                        slug, name, start_date, end_date, destination, country, region,
+                        trip_type, travelers_count, tags, notes, metadata
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (slug) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        start_date = EXCLUDED.start_date,
+                        end_date = EXCLUDED.end_date,
+                        destination = EXCLUDED.destination,
+                        country = EXCLUDED.country,
+                        region = EXCLUDED.region,
+                        trip_type = EXCLUDED.trip_type,
+                        travelers_count = EXCLUDED.travelers_count,
+                        tags = EXCLUDED.tags,
+                        notes = EXCLUDED.notes,
+                        metadata = EXCLUDED.metadata,
+                        is_archived = false,
+                        updated_at = now()
+                    """,
+                    (
+                        req_t.slug,
+                        req_t.name,
+                        req_t.start_date,
+                        req_t.end_date,
+                        req_t.destination,
+                        req_t.country,
+                        req_t.region,
+                        req_t.trip_type,
+                        req_t.travelers_count,
+                        req_t.tags,
+                        req_t.notes,
+                        Jsonb(req_t.metadata),
+                    ),
+                )
+                trips_saved += 1
+
+        return {"categories": cats_saved, "rules": rules_saved, "trips": trips_saved}
+
     async def get_transaction_evidence_keys(self, tx_id: UUID) -> dict[str, Any] | None:
         async with self._pools.ingestor_conn() as conn:
             tx = await _fetchone(
@@ -1094,6 +2164,12 @@ class AgentRepository:
                     "WHERE al.transaction_id = t.id AND al.category_id = %s)"
                 )
             params.append(query.category_id)
+        if query.trip_id is not None:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM finance.transaction_allocations al "
+                "WHERE al.transaction_id = t.id AND al.trip_id = %s)"
+            )
+            params.append(query.trip_id)
         if query.tag:
             clauses.append(
                 "EXISTS (SELECT 1 FROM finance.transaction_allocations al "
@@ -1122,6 +2198,7 @@ class AgentRepository:
                            SELECT json_agg(json_build_object(
                                'id', al.id::text, 'amount', al.amount::text,
                                'flow_type', al.flow_type, 'category_id', al.category_id::text,
+                               'trip_id', al.trip_id::text,
                                'transfer_group_id', al.transfer_group_id::text,
                                'counterparty_account_id', al.counterparty_account_id::text,
                                'tags', al.tags, 'note', al.note, 'evidence_keys', al.evidence_keys
@@ -1161,7 +2238,7 @@ class AgentRepository:
 
             allocs = await _fetchall(
                 conn,
-                "SELECT id, amount, flow_type, category_id, transfer_group_id, "
+                "SELECT id, amount, flow_type, category_id, trip_id, transfer_group_id, "
                 "counterparty_account_id, tags, note, evidence_keys, metadata "
                 "FROM finance.transaction_allocations WHERE transaction_id = %s ORDER BY id ASC",
                 (tx_id,),
@@ -1293,6 +2370,143 @@ class AgentRepository:
                 raise LookupError(f"Category {category_id} not found")
             return {"dry_run": dry_run, "category_id": str(category_id), "archived": True}
 
+    async def list_trips(
+        self,
+        *,
+        include_archived: bool = False,
+        year: int | None = None,
+        trip_type: str | None = None,
+        region: str | None = None,
+        tag: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_type = trip_type.strip().lower() if trip_type and trip_type.strip() else None
+        clean_region = region.strip() if region and region.strip() else None
+        clean_tag = tag.strip().lower() if tag and tag.strip() else None
+        async with self._pools.agent_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT tr.id, tr.slug, tr.name, tr.start_date, tr.end_date,
+                       (tr.end_date - tr.start_date + 1) AS duration_days,
+                       EXTRACT(YEAR FROM tr.start_date)::int AS trip_year,
+                       tr.destination, tr.country, tr.region, tr.trip_type,
+                       tr.travelers_count, tr.tags, tr.notes, tr.is_archived, tr.metadata,
+                       COUNT(DISTINCT al.transaction_id) AS tx_count,
+                       COUNT(al.id) AS allocation_count
+                FROM finance.trips tr
+                LEFT JOIN finance.transaction_allocations al ON al.trip_id = tr.id
+                WHERE (%s OR tr.is_archived = false)
+                  AND (%s::int IS NULL OR EXTRACT(YEAR FROM tr.start_date)::int = %s)
+                  AND (%s::text IS NULL OR LOWER(tr.trip_type) = %s)
+                  AND (%s::text IS NULL OR tr.region ILIKE %s)
+                  AND (%s::text IS NULL OR %s = ANY(tr.tags))
+                GROUP BY tr.id
+                ORDER BY tr.start_date DESC, tr.name ASC
+                LIMIT 500
+                """,
+                (
+                    include_archived,
+                    year,
+                    year,
+                    clean_type,
+                    clean_type,
+                    clean_region,
+                    clean_region,
+                    clean_tag,
+                    clean_tag,
+                ),
+            )
+        return [_serialize_row(dict(r)) for r in rows]
+
+    async def upsert_trip(self, req: TripUpsertRequest) -> dict[str, Any]:
+        async with (
+            self._pools.agent_conn() as conn,
+            conn.transaction(force_rollback=req.dry_run),
+        ):
+            row = await _fetchone(
+                conn,
+                """
+                INSERT INTO finance.trips (
+                    slug, name, start_date, end_date, destination, country, region,
+                    trip_type, travelers_count, tags, notes, metadata
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (slug) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    start_date = EXCLUDED.start_date,
+                    end_date = EXCLUDED.end_date,
+                    destination = EXCLUDED.destination,
+                    country = EXCLUDED.country,
+                    region = EXCLUDED.region,
+                    trip_type = EXCLUDED.trip_type,
+                    travelers_count = EXCLUDED.travelers_count,
+                    tags = EXCLUDED.tags,
+                    notes = EXCLUDED.notes,
+                    metadata = EXCLUDED.metadata,
+                    is_archived = false,
+                    updated_at = now()
+                RETURNING id, slug, name, start_date, end_date, destination, country, region,
+                          trip_type, travelers_count, tags, notes, is_archived, metadata
+                """,
+                (
+                    req.slug,
+                    req.name,
+                    req.start_date,
+                    req.end_date,
+                    req.destination,
+                    req.country,
+                    req.region,
+                    req.trip_type,
+                    req.travelers_count,
+                    req.tags,
+                    req.notes,
+                    Jsonb(req.metadata),
+                ),
+            )
+            assert row is not None
+            return {**_serialize_row(dict(row)), "dry_run": req.dry_run}
+
+    async def archive_trip(self, trip_id: UUID, *, dry_run: bool = False) -> dict[str, Any]:
+        async with self._pools.agent_conn() as conn, conn.transaction(force_rollback=dry_run):
+            updated = await _fetchone(
+                conn,
+                "UPDATE finance.trips SET is_archived = true, updated_at = now() "
+                "WHERE id = %s RETURNING id",
+                (trip_id,),
+            )
+            if not updated:
+                raise LookupError(f"Trip {trip_id} not found")
+            return {"dry_run": dry_run, "trip_id": str(trip_id), "archived": True}
+
+    async def get_trip_analytics_inputs(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Fetch active trips & v_trip_spending rows using the restricted agent role."""
+        async with self._pools.agent_conn() as conn:
+            trips = await _fetchall(
+                conn,
+                """
+                SELECT id, slug, name, start_date, end_date, destination, country, region,
+                       trip_type, travelers_count, tags, notes, is_archived, metadata
+                FROM finance.trips
+                WHERE is_archived = false
+                ORDER BY start_date DESC, name ASC
+                """,
+            )
+            allocs = await _fetchall(
+                conn,
+                """
+                SELECT trip_id, trip_slug, trip_name, start_date, end_date, duration_days,
+                       trip_year, payment_year, destination, country, region, trip_type,
+                       travelers_count, trip_tags, transaction_id, booked_at, account_id,
+                       account_alias, counterparty_name, description, currency,
+                       allocation_id, amount, flow_type, category_id, category_name,
+                       category_path, allocation_tags, allocation_note
+                FROM finance.v_trip_spending
+                ORDER BY booked_at DESC
+                """,
+            )
+        return [dict(r) for r in trips], [dict(r) for r in allocs]
+
     async def upsert_untracked_account(self, req: UntrackedAccountUpsertRequest) -> dict[str, Any]:
         async with (
             self._pools.agent_conn() as conn,
@@ -1394,15 +2608,59 @@ class AgentRepository:
         for item in req.items:
             validate_allocation_sum(Decimal(str(tx_map[item.tx_id]["amount"])), item.allocations)
 
+        # Resolve optional category_slug / trip_slug aliases into UUIDs cleanly
+        needed_cat_slugs = {
+            a.category_slug
+            for item in req.items
+            for a in item.allocations
+            if a.category_id is None and a.category_slug
+        }
+        needed_trip_slugs = {
+            a.trip_slug
+            for item in req.items
+            for a in item.allocations
+            if a.trip_id is None and a.trip_slug
+        }
+        cat_slug_map: dict[str, UUID] = {}
+        trip_slug_map: dict[str, UUID] = {}
+        if needed_cat_slugs:
+            c_rows = await _fetchall(
+                conn,
+                "SELECT id, slug FROM finance.categories WHERE slug = ANY(%s)",
+                (list(needed_cat_slugs),),
+            )
+            cat_slug_map = {str(r["slug"]): UUID(str(r["id"])) for r in c_rows}
+            unknown_cats = sorted(needed_cat_slugs - set(cat_slug_map))
+            if unknown_cats:
+                raise ValueError(f"Unknown category_slug(s): {', '.join(unknown_cats)}")
+        if needed_trip_slugs:
+            t_rows = await _fetchall(
+                conn,
+                "SELECT id, slug FROM finance.trips WHERE slug = ANY(%s)",
+                (list(needed_trip_slugs),),
+            )
+            trip_slug_map = {str(r["slug"]): UUID(str(r["id"])) for r in t_rows}
+            unknown_trips = sorted(needed_trip_slugs - set(trip_slug_map))
+            if unknown_trips:
+                raise ValueError(f"Unknown trip_slug(s): {', '.join(unknown_trips)}")
+
         batch_id = uuid4()
         diff_preview: list[dict[str, Any]] = []
         try:
             for item in req.items:
+                serialized_allocs: list[dict[str, Any]] = []
+                for a in item.allocations:
+                    d = a.model_dump(mode="json", exclude={"category_slug", "trip_slug"})
+                    if d.get("category_id") is None and a.category_slug:
+                        d["category_id"] = str(cat_slug_map[a.category_slug])
+                    if d.get("trip_id") is None and a.trip_slug:
+                        d["trip_id"] = str(trip_slug_map[a.trip_slug])
+                    serialized_allocs.append(d)
                 diff_preview.append(
                     await _replace_allocations_with_audit(
                         conn,
                         tx_id=item.tx_id,
-                        allocations=[a.model_dump(mode="json") for a in item.allocations],
+                        allocations=serialized_allocs,
                         batch_id=batch_id,
                         actor=actor,
                         batch_reason=req.batch_reason,
@@ -1625,3 +2883,581 @@ class AgentRepository:
                 source_account=source_account,
                 match_method="agent_search",
             )
+
+    async def list_rules(self, *, include_disabled: bool = False) -> list[dict[str, Any]]:
+        where = "" if include_disabled else "WHERE r.enabled = true"
+        async with self._pools.agent_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                f"""
+                SELECT r.id, r.slug, r.name, r.priority, r.enabled, r.is_builtin,
+                       r.account_id, r.provider, r.account_type, r.direction, r.currency,
+                       r.min_amount, r.max_amount,
+                       r.counterparty_regex, r.description_regex, r.full_text_regex,
+                       r.flow_type, r.category_id, c.slug AS category_slug,
+                       c.name AS category_name, r.tags, r.note
+                FROM finance.classification_rules r
+                LEFT JOIN finance.categories c ON c.id = r.category_id
+                {where}
+                ORDER BY r.priority ASC, r.slug ASC
+                LIMIT 500
+                """,  # noqa: S608
+            )
+        return [_serialize_row(dict(r)) for r in rows]
+
+    async def upsert_rule(self, req: ClassificationRuleUpsertRequest) -> dict[str, Any]:
+        async with (
+            self._pools.agent_conn() as conn,
+            conn.transaction(force_rollback=req.dry_run),
+        ):
+            resolved_cat_id = req.category_id
+            if resolved_cat_id is None and req.category_slug:
+                cat_row = await _fetchone(
+                    conn,
+                    "SELECT id FROM finance.categories WHERE slug = %s",
+                    (req.category_slug,),
+                )
+                if cat_row is not None:
+                    resolved_cat_id = UUID(str(cat_row["id"]))
+            row = await _fetchone(
+                conn,
+                """
+                INSERT INTO finance.classification_rules (
+                    slug, name, priority, enabled, is_builtin, account_id, provider,
+                    account_type, direction, currency, min_amount, max_amount,
+                    counterparty_regex, description_regex, full_text_regex,
+                    flow_type, category_id, tags, note
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT (slug) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    priority = EXCLUDED.priority,
+                    enabled = EXCLUDED.enabled,
+                    account_id = EXCLUDED.account_id,
+                    provider = EXCLUDED.provider,
+                    account_type = EXCLUDED.account_type,
+                    direction = EXCLUDED.direction,
+                    currency = EXCLUDED.currency,
+                    min_amount = EXCLUDED.min_amount,
+                    max_amount = EXCLUDED.max_amount,
+                    counterparty_regex = EXCLUDED.counterparty_regex,
+                    description_regex = EXCLUDED.description_regex,
+                    full_text_regex = EXCLUDED.full_text_regex,
+                    flow_type = EXCLUDED.flow_type,
+                    category_id = EXCLUDED.category_id,
+                    tags = EXCLUDED.tags,
+                    note = EXCLUDED.note,
+                    updated_at = now()
+                RETURNING id, slug, name, priority, enabled, flow_type, category_id, tags, note
+                """,
+                (
+                    req.slug,
+                    req.name,
+                    req.priority,
+                    req.enabled,
+                    req.is_builtin,
+                    req.account_id,
+                    req.provider,
+                    req.account_type.value if req.account_type else None,
+                    req.direction,
+                    req.currency,
+                    req.min_amount,
+                    req.max_amount,
+                    req.counterparty_regex,
+                    req.description_regex,
+                    req.full_text_regex,
+                    req.flow_type.value,
+                    resolved_cat_id,
+                    req.tags,
+                    req.note,
+                ),
+            )
+            assert row is not None
+            result = {**_serialize_row(dict(row)), "dry_run": req.dry_run}
+
+            if req.dry_run:
+                # Also preview how many currently unclassified transactions this rule matches!
+                accounts = await _fetchall(
+                    conn,
+                    "SELECT id, alias, provider, institution_name, account_type, currency, "
+                    "is_tracked FROM finance.accounts WHERE is_tracked = true",
+                )
+                unclassified = await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.account_id, a.alias AS account_alias,
+                           t.booked_at, t.amount, t.currency, t.counterparty_name,
+                           t.description, t.merchant_raw
+                    FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND NOT EXISTS (
+                          SELECT 1 FROM finance.transaction_allocations al
+                          WHERE al.transaction_id = t.id
+                      )
+                    ORDER BY t.booked_at DESC, t.id ASC
+                    """,
+                )
+                preview = build_static_match_plan(
+                    unclassified_txs=[dict(r) for r in unclassified],
+                    all_paypal_outflows=[],
+                    accounts=[dict(a) for a in accounts],
+                    rules=[
+                        {
+                            "slug": req.slug,
+                            "name": req.name,
+                            "priority": req.priority,
+                            "enabled": True,
+                            "account_id": req.account_id,
+                            "provider": req.provider,
+                            "account_type": req.account_type.value if req.account_type else None,
+                            "direction": req.direction,
+                            "currency": req.currency,
+                            "min_amount": req.min_amount,
+                            "max_amount": req.max_amount,
+                            "counterparty_regex": req.counterparty_regex,
+                            "description_regex": req.description_regex,
+                            "full_text_regex": req.full_text_regex,
+                            "flow_type": req.flow_type.value,
+                            "category_id": resolved_cat_id,
+                            "tags": req.tags,
+                            "note": req.note,
+                        }
+                    ],
+                    stages=["rules"],
+                    sample_limit=5,
+                )
+                result["matched_unclassified_count"] = len(preview.items)
+                result["sample_matches"] = preview.samples_by_stage.get("rules", [])
+            return result
+
+    async def delete_rule(self, rule_id: UUID, *, dry_run: bool = False) -> dict[str, Any]:
+        async with self._pools.agent_conn() as conn, conn.transaction(force_rollback=dry_run):
+            row = await _fetchone(
+                conn,
+                "DELETE FROM finance.classification_rules WHERE id = %s RETURNING id",
+                (rule_id,),
+            )
+            if not row:
+                raise LookupError(f"Classification rule {rule_id} not found")
+            return {"dry_run": dry_run, "rule_id": str(rule_id), "deleted": True}
+
+    async def seed_starter_categories_and_rules(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Idempotently seed starter taxonomy & built-in accounting rules via agent role."""
+        cats_created = 0
+        rules_created = 0
+        slug_to_id: dict[str, UUID] = {}
+        async with self._pools.agent_conn() as conn, conn.transaction(force_rollback=dry_run):
+            await self._lock_category_tree(conn)
+            for slug, name, parent_slug, default_flow in STARTER_CATEGORIES:
+                parent_id = slug_to_id.get(parent_slug) if parent_slug else None
+                existing = await _fetchone(
+                    conn, "SELECT id FROM finance.categories WHERE slug = %s", (slug,)
+                )
+                if existing is not None:
+                    slug_to_id[slug] = UUID(str(existing["id"]))
+                    continue
+                row = await _fetchone(
+                    conn,
+                    """
+                    INSERT INTO finance.categories (slug, name, parent_id, default_flow_type)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (slug, name, parent_id, default_flow),
+                )
+                assert row is not None
+                slug_to_id[slug] = UUID(str(row["id"]))
+                cats_created += 1
+
+            for r in STARTER_RULES:
+                cat_slug = r.get("category_slug")
+                cat_id = slug_to_id.get(str(cat_slug)) if cat_slug else None
+                res = await conn.execute(
+                    """
+                    INSERT INTO finance.classification_rules (
+                        slug, name, priority, enabled, is_builtin, provider, account_type,
+                        direction, counterparty_regex, description_regex, full_text_regex,
+                        flow_type, category_id, tags, note
+                    ) VALUES (%s, %s, %s, true, true, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (slug) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        priority = EXCLUDED.priority,
+                        provider = EXCLUDED.provider,
+                        account_type = EXCLUDED.account_type,
+                        direction = EXCLUDED.direction,
+                        counterparty_regex = EXCLUDED.counterparty_regex,
+                        description_regex = EXCLUDED.description_regex,
+                        full_text_regex = EXCLUDED.full_text_regex,
+                        flow_type = EXCLUDED.flow_type,
+                        category_id = EXCLUDED.category_id,
+                        tags = EXCLUDED.tags,
+                        note = EXCLUDED.note,
+                        updated_at = now()
+                    WHERE finance.classification_rules.is_builtin = true
+                    """,
+                    (
+                        r["slug"],
+                        r["name"],
+                        int(r["priority"]),
+                        r.get("provider"),
+                        r.get("account_type"),
+                        r.get("direction", "any"),
+                        r.get("counterparty_regex"),
+                        r.get("description_regex"),
+                        r.get("full_text_regex"),
+                        r["flow_type"],
+                        cat_id,
+                        list(r.get("tags") or []),
+                        r.get("note"),
+                    ),
+                )
+                rules_created += res.rowcount or 0
+        return {
+            "dry_run": dry_run,
+            "categories_created": cats_created,
+            "rules_created": rules_created,
+            "starter_categories": [
+                {"slug": s, "name": n, "parent_slug": p, "default_flow_type": f}
+                for s, n, p, f in STARTER_CATEGORIES
+            ],
+            "starter_rules": [
+                {
+                    "slug": r["slug"],
+                    "name": r["name"],
+                    "priority": r["priority"],
+                    "flow_type": r["flow_type"],
+                    "category_slug": r.get("category_slug"),
+                }
+                for r in STARTER_RULES
+            ],
+        }
+
+    async def run_static_matcher(
+        self,
+        req: StaticMatchRunRequest,
+        *,
+        fx_lookup: FxLookup | None = None,
+        actor: str = "agent_static_matcher",
+    ) -> dict[str, Any]:
+        """Run deterministic static matching using restricted agent_conn with full audit trail."""
+        async with self._pools.agent_conn() as conn:
+            accounts = await _fetchall(
+                conn,
+                """
+                SELECT id, alias, provider, institution_name, account_type, currency, is_tracked
+                FROM finance.accounts
+                WHERE is_tracked = true
+                """,
+            )
+            unclassified = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, a.alias AS account_alias,
+                       t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                       t.description, t.merchant_raw
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                  )
+                ORDER BY t.booked_at DESC, t.id ASC
+                """,
+            )
+            pp_outflows = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, a.alias AS account_alias,
+                       t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                       t.description, t.merchant_raw
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true AND t.amount < 0
+                  AND (a.institution_name ILIKE '%paypal%' OR a.alias ILIKE '%paypal%')
+                """,
+            )
+            rules = await _fetchall(
+                conn,
+                """
+                SELECT id, slug, name, priority, enabled, account_id, provider, account_type,
+                       direction, currency, min_amount, max_amount,
+                       counterparty_regex, description_regex, full_text_regex,
+                       flow_type, category_id, tags, note
+                FROM finance.classification_rules
+                WHERE enabled = true
+                ORDER BY priority ASC, slug ASC
+                """,
+            )
+
+        effective_rules = [dict(r) for r in rules]
+        if req.dry_run and req.include_starter_rules:
+            existing_slugs = {str(r["slug"]) for r in effective_rules}
+            for sr in STARTER_RULES:
+                if sr["slug"] not in existing_slugs:
+                    effective_rules.append({**sr, "enabled": True, "category_id": None})
+            effective_rules.sort(key=lambda r: (int(r.get("priority", 100)), str(r["slug"])))
+
+        plan = build_static_match_plan(
+            unclassified_txs=[dict(r) for r in unclassified],
+            all_paypal_outflows=[dict(r) for r in pp_outflows],
+            accounts=[dict(r) for r in accounts],
+            rules=effective_rules,
+            stages=req.stages,
+            days_window=req.days_window,
+            fx_lookup=fx_lookup,
+            sample_limit=req.sample_limit,
+        )
+        summary = plan.to_summary_dict()
+        summary["dry_run"] = req.dry_run
+        summary["batch_id"] = None
+
+        if req.dry_run or not plan.items:
+            return summary
+
+        batch_id = uuid4()
+        reason = f"Agent static matcher ({', '.join(req.stages)}): {len(plan.items)} tx(s) matched"
+        async with self._pools.agent_conn() as conn, conn.transaction():
+            await _lock_transactions(conn, [item.tx_id for item in plan.items])
+            for item in plan.items:
+                await _replace_allocations_with_audit(
+                    conn,
+                    tx_id=item.tx_id,
+                    allocations=[a.model_dump(mode="json") for a in item.allocations],
+                    batch_id=batch_id,
+                    actor=actor,
+                    batch_reason=reason,
+                )
+        summary["batch_id"] = str(batch_id)
+        return summary
+
+    async def get_ledger_overview(self) -> dict[str, Any]:
+        """Single-call executive ledger snapshot for AI agents connecting over REST/MCP."""
+        async with self._pools.agent_conn() as conn:
+            totals = await _fetchone(
+                conn,
+                """
+                SELECT
+                    COUNT(*) AS total_transactions,
+                    COUNT(*) FILTER (
+                        WHERE EXISTS (
+                            SELECT 1 FROM finance.transaction_allocations al
+                            WHERE al.transaction_id = t.id
+                        )
+                    ) AS classified_count,
+                    MIN(t.booked_at)::date AS min_date,
+                    MAX(t.booked_at)::date AS max_date
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                """,
+            )
+            accts = await _fetchall(
+                conn,
+                """
+                SELECT a.id, a.alias, a.provider, a.institution_name, a.account_type, a.currency,
+                       COUNT(t.id) AS total_txs,
+                       COUNT(t.id) FILTER (
+                           WHERE NOT EXISTS (
+                               SELECT 1 FROM finance.transaction_allocations al
+                               WHERE al.transaction_id = t.id
+                           )
+                       ) AS unclassified_txs,
+                       MIN(t.booked_at)::date AS min_date,
+                       MAX(t.booked_at)::date AS max_date
+                FROM finance.accounts a
+                LEFT JOIN finance.transactions t ON t.account_id = a.id
+                WHERE a.is_tracked = true
+                GROUP BY a.id
+                ORDER BY a.alias ASC
+                """,
+            )
+            counts = await _fetchone(
+                conn,
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM finance.categories WHERE is_archived = false)
+                        AS categories_count,
+                    (SELECT COUNT(*) FROM finance.classification_rules WHERE enabled = true)
+                        AS active_rules_count,
+                    (SELECT COUNT(*) FROM finance.trips WHERE is_archived = false)
+                        AS trips_count,
+                    (SELECT COUNT(DISTINCT transaction_id) FROM finance.evidence_links)
+                        AS linked_evidence_tx_count,
+                    (SELECT COUNT(*) FROM finance.v_latest_positions)
+                        AS positions_count,
+                    (SELECT COUNT(*) FROM finance.brokerage_events)
+                        AS brokerage_events_count
+                """,
+            )
+        total_txs = int(totals["total_transactions"]) if totals else 0
+        classified_txs = int(totals["classified_count"]) if totals else 0
+        unclassified_txs = total_txs - classified_txs
+        return _serialize_row(
+            {
+                "total_transactions": total_txs,
+                "classified_count": classified_txs,
+                "unclassified_count": unclassified_txs,
+                "classified_pct": (
+                    round((classified_txs / total_txs) * 100.0, 1) if total_txs > 0 else 0.0
+                ),
+                "min_date": totals["min_date"] if totals else None,
+                "max_date": totals["max_date"] if totals else None,
+                "categories_count": int(counts["categories_count"]) if counts else 0,
+                "active_rules_count": int(counts["active_rules_count"]) if counts else 0,
+                "trips_count": int(counts["trips_count"]) if counts else 0,
+                "linked_evidence_tx_count": (
+                    int(counts["linked_evidence_tx_count"]) if counts else 0
+                ),
+                "positions_count": int(counts["positions_count"]) if counts else 0,
+                "brokerage_events_count": int(counts["brokerage_events_count"]) if counts else 0,
+                "accounts": [dict(a) for a in accts],
+            }
+        )
+
+    async def get_unclassified_counterparties(
+        self,
+        *,
+        limit: int = 80,
+        min_count: int = 2,
+        direction: str = "any",
+        account_id: UUID | None = None,
+    ) -> list[dict[str, Any]]:
+        """Aggregate unclassified transactions by normalized counterparty for rule discovery."""
+        clean_dir = direction if direction in {"in", "out"} else None
+        capped_limit = max(1, min(limit, 250))
+        capped_min = max(1, min(min_count, 500))
+        async with self._pools.agent_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                WITH uncls AS (
+                    SELECT
+                        t.id,
+                        t.account_id,
+                        t.booked_at,
+                        t.amount,
+                        t.currency,
+                        TRIM(COALESCE(
+                            NULLIF(t.counterparty_name, ''),
+                            NULLIF(t.merchant_raw, ''),
+                            LEFT(t.description, 40)
+                        )) AS raw_cp,
+                        LEFT(t.description, 90) AS short_desc,
+                        EXISTS (
+                            SELECT 1 FROM finance.evidence_links el
+                            WHERE el.transaction_id = t.id
+                        ) AS has_evidence
+                    FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND NOT EXISTS (
+                          SELECT 1 FROM finance.transaction_allocations al
+                          WHERE al.transaction_id = t.id
+                      )
+                      AND (%s::uuid IS NULL OR t.account_id = %s)
+                      AND (%s::text IS NULL
+                           OR (%s = 'in' AND t.amount > 0)
+                           OR (%s = 'out' AND t.amount < 0))
+                )
+                SELECT
+                    REGEXP_REPLACE(raw_cp, '\\s+', ' ', 'g') AS counterparty,
+                    currency,
+                    COUNT(*) AS tx_count,
+                    SUM(amount) AS total_amount,
+                    AVG(amount) AS avg_amount,
+                    MIN(amount) AS min_amount,
+                    MAX(amount) AS max_amount,
+                    MIN(booked_at)::date AS first_date,
+                    MAX(booked_at)::date AS last_date,
+                    COUNT(*) FILTER (WHERE has_evidence) AS evidence_count,
+                    (ARRAY_AGG(DISTINCT short_desc)
+                        FILTER (WHERE short_desc <> ''))[1:3] AS sample_descriptions
+                FROM uncls
+                WHERE raw_cp <> ''
+                GROUP BY 1, 2
+                HAVING COUNT(*) >= %s
+                ORDER BY COUNT(*) DESC, ABS(SUM(amount)) DESC
+                LIMIT %s
+                """,
+                (
+                    account_id,
+                    account_id,
+                    clean_dir,
+                    clean_dir,
+                    clean_dir,
+                    capped_min,
+                    capped_limit,
+                ),
+            )
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            cp = str(r["counterparty"])
+            samps = [str(s) for s in (r["sample_descriptions"] or [])]
+            min_a = Decimal(str(r["min_amount"]))
+            max_a = Decimal(str(r["max_amount"]))
+            tx_dir = "out" if max_a < 0 else ("in" if min_a > 0 else "mixed")
+            results.append(
+                _serialize_row(
+                    {
+                        "counterparty": cp,
+                        "currency": str(r["currency"]).strip(),
+                        "tx_count": int(r["tx_count"]),
+                        "direction": tx_dir,
+                        "total_amount": Decimal(str(r["total_amount"])).quantize(Decimal("0.01")),
+                        "avg_amount": Decimal(str(r["avg_amount"])).quantize(Decimal("0.01")),
+                        "first_date": r["first_date"],
+                        "last_date": r["last_date"],
+                        "evidence_count": int(r["evidence_count"]),
+                        "sample_descriptions": samps,
+                        "is_opaque_hint": is_opaque_merchant(cp, samps),
+                    }
+                )
+            )
+        return results
+
+    async def discover_vacation_candidates(
+        self,
+        *,
+        min_year: int | None = None,
+        max_year: int | None = None,
+        gap_days: int = 5,
+    ) -> dict[str, Any]:
+        """Scan non-trip-linked transactions for vacation clusters & pre-trip bookings."""
+        async with self._pools.agent_conn() as conn:
+            accounts = await _fetchall(
+                conn,
+                """
+                SELECT id, alias, provider, institution_name, account_type, currency, is_tracked
+                FROM finance.accounts
+                WHERE is_tracked = true
+                """,
+            )
+            txs = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, a.alias AS account_alias, t.booked_at, t.value_date,
+                       t.amount, t.currency, t.counterparty_name, t.merchant_raw, t.description,
+                       (SELECT COUNT(*) FROM finance.evidence_links el
+                        WHERE el.transaction_id = t.id) AS evidence_count
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND t.amount < 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                        AND (al.trip_id IS NOT NULL OR al.flow_type = 'transfer_internal')
+                  )
+                ORDER BY t.booked_at ASC
+                """,
+            )
+        return discover_vacation_candidates(
+            [dict(t) for t in txs],
+            [dict(a) for a in accounts],
+            gap_days=max(1, min(gap_days, 21)),
+            min_year=min_year,
+            max_year=max_year,
+        )

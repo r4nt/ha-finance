@@ -5,183 +5,161 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" href="data:,">
   {% if auto_refresh %}<meta http-equiv="refresh" content="5">{% endif %}
-  <title>ha-finance — Read-Only Financial Ingestion</title>
-  <style>
-    :root {
-      --bg: #0f172a;
-      --card: #1e293b;
-      --border: #334155;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --err: #ef4444;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    a, a:visited { color: var(--accent); text-underline-offset: 2px; }
-    a:hover { color: #7dd3fc; }
-    header {
-      background: var(--card);
-      border-bottom: 1px solid var(--border);
-      padding: 0.9rem 1.5rem;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 1rem;
-    }
-    .brand { font-weight: 700; font-size: 1.1rem; color: var(--accent); }
-    .badge-ro {
-      font-size: 0.72rem;
-      padding: 0.15rem 0.5rem;
-      border-radius: 999px;
-      background: rgba(34, 197, 94, 0.15);
-      color: var(--ok);
-      border: 1px solid rgba(34, 197, 94, 0.35);
-      margin-left: 0.5rem;
-    }
-    nav a, nav a:visited {
-      color: var(--muted);
-      text-decoration: none;
-      margin-left: 1rem;
-      font-weight: 500;
-    }
-    nav a.active, nav a.active:visited, nav a:hover { color: var(--accent); }
-    main { max-width: 1240px; margin: 1.5rem auto; padding: 0 1.25rem 3rem; }
-    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-bottom: 1.25rem; }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 1.1rem 1.25rem;
-      margin-bottom: 1.25rem;
-    }
-    h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
-    h3 { margin: 0 0 0.5rem; font-size: 0.95rem; color: var(--muted); }
-    .metric { font-size: 1.7rem; font-weight: 700; }
-    .muted { color: var(--muted); font-size: 0.88rem; }
-    .hint { color: var(--muted); font-size: 0.78rem; margin: 0.2rem 0 0.45rem; }
-    .steps {
-      background: rgba(56, 189, 248, 0.08);
-      border: 1px solid rgba(56, 189, 248, 0.25);
-      border-radius: 8px;
-      padding: 0.75rem 1rem;
-      margin: 0.75rem 0 1rem;
-      font-size: 0.88rem;
-    }
-    .steps ol { margin: 0.35rem 0 0 1.2rem; padding: 0; }
-    .steps li { margin: 0.25rem 0; }
-    details.advanced {
-      margin-top: 0.85rem;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.55rem 0.85rem;
-      background: rgba(15, 23, 42, 0.45);
-    }
-    details.advanced summary {
-      cursor: pointer;
-      color: var(--muted);
-      font-size: 0.86rem;
-      font-weight: 600;
-    }
-    .alert {
-      padding: 0.8rem 1rem;
-      border-radius: 8px;
-      margin-bottom: 1rem;
-      border: 1px solid var(--border);
-    }
-    .alert-ok { background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.4); }
-    .alert-err { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.4); }
-    .pill {
-      display: inline-block;
-      padding: 0.12rem 0.55rem;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 600;
-    }
-    .pill-ok { background: rgba(34, 197, 94, 0.16); color: var(--ok); }
-    .pill-warn { background: rgba(245, 158, 11, 0.16); color: var(--warn); }
-    .pill-err { background: rgba(239, 68, 68, 0.16); color: var(--err); }
-    .pill-muted { background: rgba(148, 163, 184, 0.16); color: var(--muted); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    th, td { text-align: left; padding: 0.55rem 0.6rem; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; }
-    .num { text-align: right; font-variant-numeric: tabular-nums; }
-    label { display: block; font-size: 0.85rem; color: var(--muted); margin: 0.55rem 0 0.25rem; }
-    input, textarea, select {
-      width: 100%;
-      padding: 0.5rem 0.65rem;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-      font-family: inherit;
-    }
-    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }
-    button, .btn, a.btn, a.btn:visited, a.btn:hover {
-      display: inline-block;
-      margin-top: 0.7rem;
-      padding: 0.5rem 0.95rem;
-      border-radius: 6px;
-      border: none;
-      background: var(--accent);
-      color: #082f49;
-      font-weight: 600;
-      cursor: pointer;
-      text-decoration: none;
-      user-select: none;
-      -webkit-user-select: none;
-    }
-    button.btn-secondary, a.btn-secondary, a.btn-secondary:visited {
-      background: var(--border);
-      color: var(--text);
-    }
-    button.btn-secondary:hover, a.btn-secondary:hover {
-      background: #475569;
-      color: #fff;
-    }
-    button.danger { background: var(--err); color: #fff; }
-    code {
-      background: var(--bg);
-      padding: 0.15rem 0.4rem;
-      border-radius: 4px;
-      font-size: 0.85rem;
-      word-break: break-all;
-    }
-  </style>
+  <title>{% block title %}ha-finance{% endblock %} — ha-finance</title>
+  <link rel="stylesheet" href="{{ base }}/static/app.css?v=5">
+  <script src="{{ base }}/static/app.js?v=5" defer></script>
 </head>
 <body>
-  <header>
-    <div>
-      <span class="brand">ha-finance</span>
-      <span class="badge-ro">STRICTLY READ-ONLY</span>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">ha-finance</div>
+          <div class="brand-sub"><span class="brand-dot"></span> Read-Only Ledger</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <div class="nav-section">Finance</div>
+        <a href="{{ base }}/" class="nav-link {% if page == 'dashboard' %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>
+          </svg>
+          <span>Overview</span>
+        </a>
+        <a href="{{ base }}/inspector" class="nav-link {% if page == 'inspector' %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.29 7 12 12 20.71 7"/><line x1="12" y1="22" x2="12" y2="12"/>
+          </svg>
+          <span>Portfolio</span>
+        </a>
+        <a href="{{ base }}/transactions" class="nav-link {% if page == 'transactions' %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
+          </svg>
+          <span>Transactions</span>
+        </a>
+        <a href="{{ base }}/vacations" class="nav-link {% if page == 'vacations' %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/>
+          </svg>
+          <span>Vacations</span>
+        </a>
+        <a href="{{ base }}/fifo" class="nav-link {% if page == 'fifo' %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>
+          </svg>
+          <span>Taxes &amp; Returns</span>
+        </a>
+
+        <div class="nav-section">Manage</div>
+        <a href="{{ base }}/reauth" class="nav-link {% if page == 'reauth' %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+          </svg>
+          <span>Connections</span>
+          {% if needs_attention_count is defined and needs_attention_count > 0 %}
+            <span class="nav-badge">{{ needs_attention_count }}</span>
+          {% endif %}
+        </a>
+        <a href="{{ base }}/vault" class="nav-link {% if page == 'vault' %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+          <span>Document Vault</span>
+        </a>
+        <a href="{{ base }}/rules" class="nav-link {% if page == 'rules' %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+          </svg>
+          <span>Static Rules</span>
+        </a>
+        <a href="{{ base }}/agent" class="nav-link {% if page == 'agent' %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+          </svg>
+          <span>Agent &amp; Audit</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="theme-toggle" role="group" aria-label="Color theme">
+          <button type="button" class="theme-btn active" data-theme-set="auto" title="Match system / Home Assistant">Auto</button>
+          <button type="button" class="theme-btn" data-theme-set="light" title="Light theme">Light</button>
+          <button type="button" class="theme-btn" data-theme-set="dark" title="Dark theme">Dark</button>
+        </div>
+        {% if auto_refresh %}
+          <span class="sync-pulse">Live</span>
+        {% endif %}
+      </div>
+    </aside>
+
+    <div class="sidebar-backdrop" data-sidebar-backdrop></div>
+
+    <div class="app-content">
+      <div class="mobile-topbar">
+        <button type="button" class="mobile-menu-btn" data-sidebar-toggle aria-label="Toggle menu">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+          </svg>
+          Menu
+        </button>
+        <div class="brand-name">ha-finance</div>
+        <span class="brand-sub"><span class="brand-dot"></span> RO</span>
+      </div>
+
+      <main>
+        {% if msg %}
+          <div class="alert alert-ok" role="status">
+            <div>{{ msg }}</div>
+          </div>
+        {% endif %}
+        {% if err %}
+          <div class="alert alert-err" role="alert">
+            <div>{{ err }}</div>
+          </div>
+        {% endif %}
+        {% block content %}{% endblock %}
+      </main>
     </div>
-    <nav>
-      <a href="{{ base }}/" class="{% if page == 'dashboard' %}active{% endif %}">Dashboard</a>
-      <a href="{{ base }}/reauth" class="{% if page == 'reauth' %}active{% endif %}">Re-Auth &amp; Connectors</a>
-      <a href="{{ base }}/inspector" class="{% if page == 'inspector' %}active{% endif %}">Inspector</a>
-      <a href="{{ base }}/fifo" class="{% if page == 'fifo' %}active{% endif %}">FIFO &amp; Taxes</a>
-      <a href="{{ base }}/vault" class="{% if page == 'vault' %}active{% endif %}">Document Vault</a>
-      <a href="{{ base }}/agent" class="{% if page == 'agent' %}active{% endif %}">Agent API &amp; Audit</a>
+
+    <nav class="mobile-bottom-nav" aria-label="Mobile quick navigation">
+      <a href="{{ base }}/" class="mobile-tab {% if page == 'dashboard' %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>
+        </svg>
+        <span>Overview</span>
+      </a>
+      <a href="{{ base }}/inspector" class="mobile-tab {% if page == 'inspector' %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+        </svg>
+        <span>Portfolio</span>
+      </a>
+      <a href="{{ base }}/transactions" class="mobile-tab {% if page == 'transactions' %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
+        </svg>
+        <span>Activity</span>
+      </a>
+      <a href="{{ base }}/fifo" class="mobile-tab {% if page == 'fifo' %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>
+        </svg>
+        <span>Taxes</span>
+      </a>
+      <a href="{{ base }}/reauth" class="mobile-tab {% if page in ('reauth', 'vault', 'agent') %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+        </svg>
+        <span>Manage</span>
+      </a>
     </nav>
-  </header>
-  <main>
-    {% if msg %}
-      <div class="alert alert-ok">{{ msg }}</div>
-    {% endif %}
-    {% if err %}
-      <div class="alert alert-err">{{ err }}</div>
-    {% endif %}
-    {% block content %}{% endblock %}
-  </main>
+  </div>
 </body>
 </html>

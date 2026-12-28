@@ -820,19 +820,27 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
         base_url="http://ingress.local",
         headers={"Origin": "http://ingress.local"},
     ) as client:
-        for path in ("/", "/reauth", "/inspector", "/agent"):
+        for path in ("/", "/reauth", "/inspector", "/transactions", "/agent"):
             r = await client.get(path, headers={"X-Ingress-Path": "/api/hassio_ingress/xyz"})
             assert r.status_code == 200
             assert r.headers["cache-control"] == "no-store, private"
             assert r.headers["referrer-policy"] == "same-origin"
             assert "frame-ancestors 'self'" in r.headers["content-security-policy"]
+            assert "/api/hassio_ingress/xyz/static/app.css" in r.text
+
+        # Static assets served locally with strict allowlist (no traversal)
+        r_css = await client.get("/static/app.css")
+        assert r_css.status_code == 200 and "text/css" in r_css.headers["content-type"]
+        r_js = await client.get("/static/app.js")
+        assert r_js.status_code == 200 and "javascript" in r_js.headers["content-type"]
+        assert (await client.get("/static/../config.py")).status_code == 404
 
         # SIMP-5: unconfigured connectors render with neutral pill-muted (not bright red pill-err)
         dash_html = (await client.get("/")).text
         assert "pill-muted" in dash_html
-        assert "Portfolio &amp; Cash Summary" in dash_html or "Depot Positions" in dash_html
+        assert "Overview" in dash_html and "Sync Accounts" in dash_html
 
-        # Inspector linked Gmail evidence + brokerage positions/events sections
+        # Inspector + Transactions linked Gmail evidence & brokerage sections
         await ingestor.link_evidence(
             transaction_id=UUID(str(txs[0]["id"])),
             evidence_key="gmail:personal:msg123",
@@ -850,9 +858,11 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
             },
         )
         insp_html = (await client.get("/inspector")).text
-        assert "Depot Positions (Latest Snapshot)" in insp_html
+        assert "Holdings" in insp_html
         assert "Brokerage &amp; Tax Events" in insp_html
-        assert f"/inspector/tx/{txs[0]['id']}" in insp_html
+        txs_html = (await client.get("/transactions?q=Coffee")).text
+        assert "Coffee" in txs_html
+        assert f"/inspector/tx/{txs[0]['id']}" in txs_html
         ev_page = await client.get(f"/inspector/tx/{txs[0]['id']}")
         assert ev_page.status_code == 200
         assert "Coffee Receipt" in ev_page.text and "Espresso 20,00 EUR" in ev_page.text
@@ -1349,3 +1359,441 @@ async def test_ingress_document_vault_upload_download_and_reanalyze(
         r_insp = await client.get("/inspector")
         assert r_insp.status_code == 200
         assert f"/vault/download/{tr_key}" in r_insp.text
+
+
+@pytest.mark.asyncio
+async def test_first_class_trips_agent_rest_rollback_and_ingress_ui(
+    live_pg_settings: Settings, clean_pools: DualRolePools, tmp_path: Path
+) -> None:
+    """End-to-end test for Trips across Agent REST API, audit rollback, and Ingress UI."""
+    settings = live_pg_settings.model_copy(update={"dev_mode": True, "data_dir": tmp_path})
+    ingestor = IngestorRepository(clean_pools)
+    agent = AgentRepository(clean_pools)
+    vault = SecretVault(settings.vault_dir)
+    token_mgr = AgentTokenManager(vault.scoped(AgentTokenManager.NAMESPACE))
+    token = token_mgr.rotate_token()
+    kv = EvidenceKVStore(settings.evidence_kv_path)
+    gmail = GmailReadOnlyConnector(vault.scoped(*GmailReadOnlyConnector.VAULT_NAMESPACES))
+    ev_svc = EvidenceService(gmail, kv)
+    orch = SyncOrchestrator(
+        settings=settings,
+        ingestor_repo=ingestor,
+        connectors=[],
+        gmail_connector=gmail,
+        evidence_service=ev_svc,
+        ha_client=HASupervisorClient(settings),
+    )
+    agent_app = create_agent_app(agent_repo=agent, evidence_service=ev_svc, token_manager=token_mgr)
+    ingress_app = create_ingress_app(
+        settings=settings,
+        ingestor_repo=ingestor,
+        kv_store=kv,
+        orchestrator=orch,
+        token_manager=token_mgr,
+        reauth_plugins=[],
+    )
+
+    acct_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="enable_banking",
+            institution_name="DKB",
+            external_id="DE89370400440532013000",
+            alias="DKB Giro",
+            account_type=AccountType.CHECKING,
+            currency="EUR",
+        )
+    )
+    txs = await ingestor.insert_transactions(
+        acct_id,
+        [
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="DE89370400440532013000",
+                booked_at=datetime(2025, 11, 5, tzinfo=UTC),
+                amount=Decimal("-1200.00"),
+                currency="EUR",
+                counterparty_name="Lufthansa",
+                description="Flights for spring 2026 trip",
+                dedup_key="trip:tx1",
+                raw_external_id="trip_tx1",
+                raw_payload={},
+            ),
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="DE89370400440532013000",
+                booked_at=datetime(2026, 4, 4, tzinfo=UTC),
+                amount=Decimal("-180.00"),
+                currency="EUR",
+                counterparty_name="Ramen Bar",
+                description="Dinner on trip",
+                dedup_key="trip:tx2",
+                raw_external_id="trip_tx2",
+                raw_payload={},
+            ),
+        ],
+    )
+    tx1_id, tx2_id = str(txs[0]["id"]), str(txs[1]["id"])
+
+    auth_hdr = {"Authorization": f"Bearer {token}"}
+    async with (
+        agent_app.router.lifespan_context(agent_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=agent_app), base_url="http://agent.local"
+        ) as aclient,
+    ):
+        # 1. Dry-run trip creation rolls back cleanly
+        r_dry = await aclient.post(
+            "/api/v1/trips",
+            headers=auth_hdr,
+            json={
+                "slug": "2026-japan",
+                "name": "Japan 2026",
+                "start_date": "2026-04-01",
+                "end_date": "2026-04-14",
+                "country": "Japan",
+                "region": "Asia",
+                "trip_type": "long-haul",
+                "travelers_count": 2,
+                "tags": ["family", "spring"],
+                "dry_run": True,
+            },
+        )
+        assert r_dry.status_code == 200 and r_dry.json()["dry_run"] is True
+        assert (await aclient.get("/api/v1/trips", headers=auth_hdr)).json() == []
+
+        # 2. Real trip creation + vacation subcategory creation
+        r_trip = await aclient.post(
+            "/api/v1/trips",
+            headers=auth_hdr,
+            json={
+                "slug": "2026-japan",
+                "name": "Japan 2026",
+                "start_date": "2026-04-01",
+                "end_date": "2026-04-14",
+                "destination": "Tokyo & Kyoto",
+                "country": "Japan",
+                "region": "Asia",
+                "trip_type": "long-haul",
+                "travelers_count": 2,
+                "tags": ["family", "spring"],
+            },
+        )
+        assert r_trip.status_code == 200
+        trip_id = r_trip.json()["id"]
+
+        cat_fl = (
+            await aclient.post(
+                "/api/v1/categories",
+                headers=auth_hdr,
+                json={"slug": "vacation_flights", "name": "Flights & Rail"},
+            )
+        ).json()["id"]
+        cat_fd = (
+            await aclient.post(
+                "/api/v1/categories",
+                headers=auth_hdr,
+                json={"slug": "vacation_food", "name": "Food & Dining"},
+            )
+        ).json()["id"]
+
+        # 3. Classify both cross-year transactions with trip_id
+        r_cls = await aclient.post(
+            "/api/v1/classify",
+            headers=auth_hdr,
+            json={
+                "batch_reason": "Assign Japan 2026 trip expenses",
+                "items": [
+                    {
+                        "tx_id": tx1_id,
+                        "allocations": [
+                            {
+                                "amount": "-1200.00",
+                                "flow_type": "expense",
+                                "category_id": cat_fl,
+                                "trip_id": trip_id,
+                            }
+                        ],
+                    },
+                    {
+                        "tx_id": tx2_id,
+                        "allocations": [
+                            {
+                                "amount": "-180.00",
+                                "flow_type": "expense",
+                                "category_id": cat_fd,
+                                "trip_id": trip_id,
+                            }
+                        ],
+                    },
+                ],
+            },
+        )
+        assert r_cls.status_code == 200
+
+        # Filter transactions by trip_id returns both
+        r_txs = await aclient.get(
+            f"/api/v1/transactions?classified=all&trip_id={trip_id}", headers=auth_hdr
+        )
+        assert r_txs.status_code == 200 and len(r_txs.json()) == 2
+        assert r_txs.json()[0]["allocations"][0]["trip_id"] == trip_id
+
+        # Analytics: trip_year -> €1,380 in 2026; payment_year -> €1,200 (2025) & €180 (2026)
+        an_acc = (
+            await aclient.get("/api/v1/trips/analytics?year_mode=trip_year", headers=auth_hdr)
+        ).json()
+        assert an_acc["total_spend_eur"] == "1380.00"
+        assert an_acc["cross_year_trips"] == 1
+        assert an_acc["years"][0]["year"] == 2026
+        assert an_acc["years"][0]["total_eur"] == "1380.00"
+
+        an_pay = (
+            await aclient.get("/api/v1/trips/analytics?year_mode=payment_year", headers=auth_hdr)
+        ).json()
+        by_yr = {y["year"]: y["total_eur"] for y in an_pay["years"]}
+        assert by_yr == {2025: "1200.00", 2026: "180.00"}
+
+        # Reclassify tx2 without trip_id, then roll back via Ingestor -> trip_id must be restored!
+        r_cls2 = await aclient.post(
+            "/api/v1/classify",
+            headers=auth_hdr,
+            json={
+                "batch_reason": "Clear trip temporarily",
+                "items": [
+                    {
+                        "tx_id": tx2_id,
+                        "allocations": [
+                            {"amount": "-180.00", "flow_type": "expense", "category_id": cat_fd}
+                        ],
+                    }
+                ],
+            },
+        )
+        assert r_cls2.status_code == 200
+        batch2 = UUID(r_cls2.json()["batch_id"])
+        await ingestor.rollback_batch(batch2)
+        tx2_after = (await aclient.get(f"/api/v1/transactions/{tx2_id}", headers=auth_hdr)).json()
+        assert tx2_after["allocations"][0]["trip_id"] == trip_id
+
+    # 4. Ingress UI /vacations & /transactions?trip_id=...
+    hdrs = {"Origin": "http://127.0.0.1:8099"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ingress_app), base_url="http://127.0.0.1:8099"
+    ) as iclient:
+        r_vac = await iclient.get("/vacations")
+        assert r_vac.status_code == 200
+        assert "Japan 2026" in r_vac.text
+        assert "1,380.00" in r_vac.text
+        assert "Paid across 2025" in r_vac.text
+
+        r_seed = await iclient.post("/vacations/seed-categories", headers=hdrs)
+        assert r_seed.status_code == 303
+
+        r_tx = await iclient.get(f"/transactions?trip_id={trip_id}")
+        assert r_tx.status_code == 200
+        assert "Lufthansa" in r_tx.text and "Ramen Bar" in r_tx.text
+
+
+@pytest.mark.asyncio
+async def test_static_matching_pipeline_and_portable_config_export_import(
+    live_pg_settings: Settings, clean_pools: DualRolePools, tmp_path: Path
+) -> None:
+    """End-to-end test for static rules, PayPal dedup, rollback, and portable config export."""
+    settings = live_pg_settings.model_copy(update={"dev_mode": True, "data_dir": tmp_path})
+    ingestor = IngestorRepository(clean_pools)
+    agent = AgentRepository(clean_pools)
+    vault = SecretVault(settings.vault_dir)
+    token_mgr = AgentTokenManager(vault.scoped(AgentTokenManager.NAMESPACE))
+    token = token_mgr.rotate_token()
+    kv = EvidenceKVStore(settings.evidence_kv_path)
+    gmail = GmailReadOnlyConnector(vault.scoped(*GmailReadOnlyConnector.VAULT_NAMESPACES))
+    ev_svc = EvidenceService(gmail, kv)
+    orch = SyncOrchestrator(
+        settings=settings,
+        ingestor_repo=ingestor,
+        connectors=[],
+        gmail_connector=gmail,
+        evidence_service=ev_svc,
+        ha_client=HASupervisorClient(settings),
+    )
+    agent_app = create_agent_app(agent_repo=agent, evidence_service=ev_svc, token_manager=token_mgr)
+    ingress_app = create_ingress_app(
+        settings=settings,
+        ingestor_repo=ingestor,
+        kv_store=kv,
+        orchestrator=orch,
+        token_manager=token_mgr,
+        reauth_plugins=[],
+    )
+
+    dkb_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="enable_banking",
+            institution_name="DKB",
+            external_id="DE89370400440532013000",
+            alias="DKB Giro",
+            account_type=AccountType.CHECKING,
+            currency="EUR",
+        )
+    )
+    pp_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="enable_banking",
+            institution_name="PayPal",
+            external_id="PP_ACCOUNT_1",
+            alias="PayPal",
+            account_type=AccountType.CHECKING,
+            currency="EUR",
+        )
+    )
+    await ingestor.insert_transactions(
+        dkb_id,
+        [
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="DE89370400440532013000",
+                booked_at=datetime(2026, 4, 30, tzinfo=UTC),
+                amount=Decimal("4500.00"),
+                currency="EUR",
+                counterparty_name="Employer AG",
+                description="Lohn/Gehalt 04/2026",
+                dedup_key="sm:sal1",
+                raw_external_id="sm_sal1",
+                raw_payload={},
+            ),
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="DE89370400440532013000",
+                booked_at=datetime(2026, 4, 12, tzinfo=UTC),
+                amount=Decimal("-19.99"),
+                currency="EUR",
+                counterparty_name="PayPal Europe S.a.r.l.",
+                description="PP.9999.PP STREAMING",
+                dedup_key="sm:ppbank1",
+                raw_external_id="sm_ppbank1",
+                raw_payload={},
+            ),
+        ],
+    )
+    await ingestor.insert_transactions(
+        pp_id,
+        [
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="PP_ACCOUNT_1",
+                booked_at=datetime(2026, 4, 10, tzinfo=UTC),
+                amount=Decimal("-19.99"),
+                currency="EUR",
+                counterparty_name="Streaming Co",
+                description="Monthly plan",
+                dedup_key="sm:ppreal1",
+                raw_external_id="sm_ppreal1",
+                raw_payload={},
+            ),
+        ],
+    )
+
+    auth_hdr = {"Authorization": f"Bearer {token}"}
+    async with (
+        agent_app.router.lifespan_context(agent_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=agent_app), base_url="http://agent.local"
+        ) as aclient,
+    ):
+        r_seed = await aclient.post("/api/v1/rules/seed-starter", headers=auth_hdr)
+        assert r_seed.status_code == 200
+        assert r_seed.json()["categories_created"] > 10
+        assert r_seed.json()["rules_created"] >= 10
+
+        # Dry run matches salary + PayPal pass-through (leaving real PayPal spend unclassified)
+        r_dry = await aclient.post(
+            "/api/v1/static-match/run", headers=auth_hdr, json={"dry_run": True}
+        )
+        assert r_dry.status_code == 200
+        body = r_dry.json()
+        assert body["dry_run"] is True
+        assert body["stage_counts"]["paypal_passthrough"] == 1
+        assert body["stage_counts"]["rules"] == 1
+        assert await ingestor.get_unclassified_count() == 3
+
+        # Apply commits atomically with batch_id
+        r_apply = await aclient.post(
+            "/api/v1/static-match/run", headers=auth_hdr, json={"dry_run": False}
+        )
+        assert r_apply.status_code == 200
+        batch_id = UUID(r_apply.json()["batch_id"])
+        assert await ingestor.get_unclassified_count() == 1  # only Streaming Co on PayPal remains
+
+        # One-click rollback restores all 3 back to unclassified
+        await ingestor.rollback_batch(batch_id)
+        assert await ingestor.get_unclassified_count() == 3
+
+        # Discovery endpoints & MCP playbook / prompts work over HTTP
+        r_ov = await aclient.get("/api/v1/overview", headers=auth_hdr)
+        assert r_ov.status_code == 200
+        assert r_ov.json()["total_transactions"] == 3
+        assert r_ov.json()["unclassified_count"] == 3
+
+        r_cp = await aclient.get(
+            "/api/v1/unclassified/counterparties?min_count=1", headers=auth_hdr
+        )
+        assert r_cp.status_code == 200
+        cps = {c["counterparty"]: c for c in r_cp.json()}
+        assert cps["PayPal Europe S.a.r.l."]["is_opaque_hint"] is True
+        assert cps["Employer AG"]["is_opaque_hint"] is False
+
+        r_vd = await aclient.get("/api/v1/trips/discover", headers=auth_hdr)
+        assert r_vd.status_code == 200
+        assert "candidate_trips" in r_vd.json()
+
+        # MCP prompts & playbook resource accessible over Streamable HTTP
+        mcp_hdrs = {
+            **auth_hdr,
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        r_pr = await aclient.post(
+            "/mcp",
+            headers=mcp_hdrs,
+            json={"jsonrpc": "2.0", "id": 1, "method": "prompts/list", "params": {}},
+        )
+        assert r_pr.status_code == 200
+        prompt_names = {p["name"] for p in r_pr.json()["result"]["prompts"]}
+        assert {
+            "onboarding_full_classification",
+            "incremental_sync_classification",
+            "discover_and_tag_vacations",
+        }.issubset(prompt_names)
+
+        r_res = await aclient.post(
+            "/mcp",
+            headers=mcp_hdrs,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": {"uri": "ha-finance://playbook"},
+            },
+        )
+        assert r_res.status_code == 200
+        assert "Deterministic first, LLM second" in r_res.json()["result"]["contents"][0]["text"]
+
+    # Ingress UI /rules + portable config export/import round-trip
+    hdrs = {"Origin": "http://127.0.0.1:8099"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ingress_app), base_url="http://127.0.0.1:8099"
+    ) as iclient:
+        r_pg = await iclient.get("/rules?preview=1")
+        assert r_pg.status_code == 200
+        assert "Dry-Run Preview" in r_pg.text
+
+        r_exp = await iclient.get("/rules/export.json")
+        assert r_exp.status_code == 200
+        exp_json = r_exp.json()
+        assert len(exp_json["categories"]) > 10 and len(exp_json["rules"]) >= 10
+
+        r_imp = await iclient.post(
+            "/rules/import",
+            headers=hdrs,
+            files=[("config_file", ("cfg.json", r_exp.content, "application/json"))],
+        )
+        assert r_imp.status_code == 303 and "Imported+" in r_imp.headers["location"]

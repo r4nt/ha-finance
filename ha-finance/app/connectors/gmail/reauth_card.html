@@ -3,138 +3,118 @@
 {% set gmail_client_id = g.client_id %}
 {% set gmail_redirect_url = g.redirect_url %}
 {% set gmail_accounts = g.accounts %}
-<div class="card">
-  <h2>Gmail Read-Only Evidence (Multi-Account)</h2>
-  <p class="muted">
-    Connects one or more Gmail accounts strictly with <code>gmail.readonly</code> scope (enforced fail-closed on token exchange &amp; refresh — zero send/draft/delete/SMTP capability).
-    Used to match opaque bank charges (e.g. Amazon, PayPal) to item-level email receipts stored privately in <code>/data/evidence_kv.sqlite</code>.
-  </p>
-
-  <details class="advanced" {% if not gmail_configured %}open{% endif %}>
-    <summary>One-Time Setup: Google Cloud OAuth Client (do once for the whole household)</summary>
-    <div class="steps" style="margin-bottom: 0.25rem;">
-      <ol>
-        <li>
-          Open <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer">Google Cloud Console</a>,
-          create a project (e.g. <code>ha-finance</code>), and enable the
-          <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noopener noreferrer">Gmail API</a>.
-        </li>
-        <li>
-          Open <a href="https://console.cloud.google.com/auth/branding" target="_blank" rel="noopener noreferrer">Google Auth Platform &rarr; Branding</a>:
-          set App name, User support email, Developer email, plus a Home page URL, Privacy policy URL, and matching Authorized domain (a domain you own), and click <strong>Save</strong>.
-          Then open <a href="https://console.cloud.google.com/auth/audience" target="_blank" rel="noopener noreferrer">Audience</a>,
-          select <strong>External</strong>, and click <strong>Publish App</strong> (Production mode) so refresh tokens do <strong>not</strong> expire every 7 days
-          — no Google verification needed for personal use.
-        </li>
-        <li>
-          Open <a href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noopener noreferrer">Google Auth Platform &rarr; Clients</a>
-          &rarr; <strong>Create Client</strong> &rarr; Application type: <strong>Web application</strong>.
-          Under <strong>Authorized redirect URIs</strong>, add exactly <code>https://localhost/gmail-callback</code>
-          (no public domain needed).
-        </li>
-        <li>
-          Paste the generated <strong>Client ID</strong> and <strong>Client Secret</strong> below and click <strong>Save Gmail OAuth Client</strong>.
-        </li>
-      </ol>
-    </div>
-  </details>
-
-  <form method="post" action="{{ base }}/reauth/gmail/config" style="margin-top:0.75rem;">
-    <div class="grid">
+<details class="provider-card" {% if g.pending_auth %}open{% endif %}>
+  <summary>
+    <div class="provider-card-left">
+      <div class="acct-avatar" data-prov="gmail">GM</div>
       <div>
-        <label>1. Google OAuth Client ID</label>
-        <input name="client_id" value="{{ gmail_client_id }}" placeholder="1234567890-xxxx.apps.googleusercontent.com" required>
-        <div class="hint">From Google Cloud &rarr; Clients &rarr; your Web application client.</div>
-
-        <label>2. Google OAuth Client Secret</label>
-        <input name="client_secret" type="password" placeholder="GOCSPX-..." required>
-        <div class="hint">Encrypted locally in private <code>/data/vault</code>.</div>
-      </div>
-      <div>
-        <label>3. Redirect URL</label>
-        <input name="redirect_url" value="{{ gmail_redirect_url }}" required>
-        <div class="hint">Must match the Authorized redirect URI in Google Cloud (default <code>https://localhost/gmail-callback</code> needs zero port exposure).</div>
+        <div class="provider-card-title">Gmail Receipt Evidence</div>
+        <div class="provider-card-desc">Read-only email receipt matching (Amazon, PayPal, etc.) stored privately</div>
       </div>
     </div>
-    <button type="submit">Save Gmail OAuth Client</button>
-  </form>
+    <div class="provider-card-right">
+      {% if g.pending_auth %}
+        <span class="pill pill-warn">Consent pending</span>
+      {% elif gmail_accounts %}
+        <span class="pill pill-ok">{{ gmail_accounts | length }} inbox{% if gmail_accounts | length != 1 %}es{% endif %}</span>
+      {% elif gmail_configured %}
+        <span class="pill pill-muted">OAuth saved · 0 inboxes</span>
+      {% else %}
+        <span class="pill pill-muted">Not configured</span>
+      {% endif %}
+      <span class="provider-chevron">▸</span>
+    </div>
+  </summary>
 
-  {% if gmail_configured %}
-  <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
-  <h3>Connected Gmail Accounts</h3>
-  {% if gmail_accounts %}
-  <table style="margin-bottom: 0.75rem;">
-    <thead>
-      <tr><th>Alias</th><th>Status</th><th>Action</th></tr>
-    </thead>
-    <tbody>
-      {% for ga in gmail_accounts %}
-      <tr>
-        <td><code>{{ ga.alias }}</code></td>
-        <td>
-          {% if ga.needs_reauth %}
-            <span class="pill pill-warn">Re-auth needed</span>
-            {% if ga.reauth_reason %}<span class="muted"> {{ ga.reauth_reason }}</span>{% endif %}
-          {% else %}
-            <span class="pill pill-ok">Connected (gmail.readonly)</span>
-          {% endif %}
-        </td>
-        <td>
-          <form method="post" action="{{ base }}/reauth/gmail/disconnect" style="margin:0;">
-            <input type="hidden" name="account_alias" value="{{ ga.alias }}">
-            <button type="submit" class="danger" style="margin:0; padding:0.3rem 0.7rem;">Disconnect</button>
-          </form>
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  <div class="hint" style="margin-bottom:0.85rem;">
-    Disconnecting deletes the stored OAuth tokens from local <code>/data/vault</code> (historical synced data stays intact).
-    To also revoke access on Google's side, visit <a href="https://myaccount.google.com/connections" target="_blank" rel="noopener noreferrer">myaccount.google.com/connections</a>.
-  </div>
-  {% else %}
-  <p class="muted">No Gmail accounts connected yet.</p>
-  {% endif %}
-
-  <div class="steps">
-    <strong>How to add each Gmail account (repeat once per person / inbox — shares the same OAuth client above):</strong>
-    <ol>
-      <li><strong>Step A:</strong> Pick a short alias (e.g. <code>personal</code>, <code>wife</code>, <code>amazon_de</code>) and click <strong>Generate Gmail Read-Only Link</strong>.</li>
-      <li>Open the generated link in a tab signed into <strong>that person's Gmail account</strong>, click <em>Advanced &rarr; Go to app (unsafe)</em>, check the <strong>read-only Gmail</strong> box, and click <strong>Continue</strong>.</li>
-      <li><strong>Step B:</strong> The browser will redirect to <code>https://localhost/gmail-callback?code=...&amp;state=...</code> and show a <strong>"This site can't be reached"</strong> error page (expected!). Copy the <strong>full URL from the address bar</strong>, paste it into Step B below, and click <strong>Complete Gmail Connection</strong>.</li>
-    </ol>
-  </div>
-
-  {% if g.pending_auth %}
-  <div class="steps" style="border-color: var(--accent);">
-    <strong>Gmail Authorization Link Ready ({{ g.pending_auth.account_alias }}):</strong>
-    <p style="margin:0.4rem 0;">
-      <a class="btn" href="{{ g.pending_auth.url }}" target="_blank" rel="noopener noreferrer">Open Google Authorization Page</a>
+  <div class="provider-card-body" style="padding-top:1rem;">
+    <p class="muted" style="margin-top:0;">
+      Connects strictly with <code>gmail.readonly</code> scope (enforced fail-closed). Matches opaque bank charges to item-level email receipts stored locally in <code>/data/evidence_kv.sqlite</code>.
     </p>
-    <p class="hint" style="word-break:break-all;"><code>{{ g.pending_auth.url }}</code></p>
-  </div>
-  {% endif %}
 
-  <div class="grid">
-    <form method="post" action="{{ base }}/reauth/gmail/start">
-      <label>Step A: Account Alias</label>
-      <input name="account_alias" placeholder="personal" required>
-      <div class="hint">Short lowercase label (e.g. <code>personal</code>, <code>wife</code>, <code>amazon_de</code>).</div>
-      <button type="submit">Generate Gmail Read-Only Link</button>
-    </form>
+    {% if gmail_configured and gmail_accounts %}
+    <div class="table-wrap" style="margin-bottom:0.85rem;">
+      <table>
+        <thead><tr><th>Inbox Alias</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>
+          {% for ga in gmail_accounts %}
+          <tr>
+            <td><code>{{ ga.alias }}</code></td>
+            <td>
+              {% if ga.needs_reauth %}
+                <span class="pill pill-warn">Re-auth needed</span>
+                {% if ga.reauth_reason %}<span class="muted"> {{ ga.reauth_reason }}</span>{% endif %}
+              {% else %}
+                <span class="pill pill-ok">Connected (gmail.readonly)</span>
+              {% endif %}
+            </td>
+            <td>
+              <form method="post" action="{{ base }}/reauth/gmail/disconnect" style="margin:0;">
+                <input type="hidden" name="account_alias" value="{{ ga.alias }}">
+                <button type="submit" class="danger btn-sm">Disconnect</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
 
-    <form method="post" action="{{ base }}/reauth/gmail/complete">
-      <label>Step B: Paste Final Callback URL</label>
-      <input name="callback_input" placeholder="https://localhost/gmail-callback?code=...&state=..." required>
-      <div class="hint">Copy the full <code>https://localhost/gmail-callback?code=...&amp;state=...</code> URL from the error tab's address bar.</div>
-      <details class="advanced">
-        <summary>Advanced (only if pasting a raw code without state)</summary>
-        <label>Fallback Alias</label>
-        <input name="fallback_alias" placeholder="Leave blank when pasting full URL">
-      </details>
-      <button type="submit">Complete Gmail Connection</button>
-    </form>
+    {% if gmail_configured %}
+      {% if g.pending_auth %}
+      <div class="steps" style="border-color: var(--accent);">
+        <strong>Gmail Authorization Link Ready ({{ g.pending_auth.account_alias }}):</strong>
+        <p style="margin:0.45rem 0;">
+          <a class="btn btn-sm" href="{{ g.pending_auth.url }}" target="_blank" rel="noopener noreferrer">Open Google Authorization Page &#8599;</a>
+        </p>
+        <p class="hint" style="word-break:break-all; margin-bottom:0;"><code>{{ g.pending_auth.url }}</code></p>
+      </div>
+      {% endif %}
+
+      <div class="grid" style="margin-bottom:0.5rem;">
+        <form method="post" action="{{ base }}/reauth/gmail/start">
+          <label>Step A: Add Inbox Alias</label>
+          <input name="account_alias" placeholder="personal" required>
+          <div class="hint">Short lowercase label (e.g. <code>personal</code>, <code>wife</code>).</div>
+          <button type="submit">Generate Gmail Read-Only Link</button>
+        </form>
+
+        <form method="post" action="{{ base }}/reauth/gmail/complete">
+          <label>Step B: Paste Final Callback URL</label>
+          <input name="callback_input" placeholder="https://localhost/gmail-callback?code=...&state=..." required>
+          <details class="advanced">
+            <summary>Advanced (fallback alias)</summary>
+            <input name="fallback_alias" placeholder="Leave blank when pasting full URL" style="margin-top:0.45rem;">
+          </details>
+          <button type="submit">Complete Gmail Connection</button>
+        </form>
+      </div>
+    {% endif %}
+
+    <details class="advanced" {% if not gmail_configured %}open{% endif %}>
+      <summary>{% if gmail_configured %}Update Google Cloud OAuth Client &amp; Setup Guide{% else %}One-Time Setup: Google Cloud OAuth Client{% endif %}</summary>
+      <div class="steps" style="margin-top:0.75rem;">
+        <ol>
+          <li>Create a project in <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer">Google Cloud Console</a> and enable the <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noopener noreferrer">Gmail API</a>.</li>
+          <li>Publish the OAuth app in Production mode (External) so refresh tokens do not expire after 7 days.</li>
+          <li>Create a Web application OAuth client with Authorized redirect URI <code>https://localhost/gmail-callback</code>.</li>
+        </ol>
+      </div>
+      <form method="post" action="{{ base }}/reauth/gmail/config">
+        <div class="grid" style="margin-bottom:0;">
+          <div>
+            <label>1. Google OAuth Client ID</label>
+            <input name="client_id" value="{{ gmail_client_id }}" placeholder="1234567890-xxxx.apps.googleusercontent.com" required>
+            <label>2. Google OAuth Client Secret</label>
+            <input name="client_secret" type="password" placeholder="GOCSPX-..." required>
+          </div>
+          <div>
+            <label>3. Redirect URL</label>
+            <input name="redirect_url" value="{{ gmail_redirect_url }}" required>
+          </div>
+        </div>
+        <button type="submit">Save Gmail OAuth Client</button>
+      </form>
+    </details>
   </div>
-  {% endif %}
-</div>
+</details>

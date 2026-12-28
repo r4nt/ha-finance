@@ -18,6 +18,7 @@ from app.evidence.kv_store import EvidenceKVStore
 logger = logging.getLogger(__name__)
 
 _GMAIL_RESERVED_OPERATORS = frozenset({"or", "and", "not", "around"})
+_AMAZON_ORDER_ID_RE = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
 _MERCHANT_NOISE_TOKENS = frozenset(
     {
         "gmbh",
@@ -180,6 +181,11 @@ def build_deterministic_gmail_query(
 
     amount_terms = [f'"{v}"' for v in format_amount_variants(amount)]
     platform_anchor = _extract_opaque_platform_anchor(merchant_text, description)
+    order_match = _AMAZON_ORDER_ID_RE.search(f"{merchant_text} {description}")
+    if order_match:
+        order_term = f'"{order_match.group(1)}"'
+        if order_term not in amount_terms:
+            amount_terms.append(order_term)
 
     sanitized_kws: list[str] = []
     if extra_keywords:

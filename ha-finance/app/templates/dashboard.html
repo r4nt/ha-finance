@@ -1,280 +1,510 @@
 {% extends "base.html" %}
+{% block title %}Overview{% endblock %}
 {% block content %}
-{% if dash.totals_by_currency %}
-<div class="card">
-  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
-    <h2 style="margin:0;">Portfolio &amp; Cash Summary (Tracked Accounts)</h2>
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Overview</h1>
+    <p class="page-subtitle">Unified read-only snapshot of your cash, cards, and brokerage accounts.</p>
+  </div>
+  <div class="page-actions">
     {% if dash.positions_count > 0 %}
     <form method="post" action="{{ base }}/prices/refresh" style="margin:0;">
       <input type="hidden" name="next_path" value="/">
-      <button type="submit" class="btn-secondary" style="margin:0; padding:0.32rem 0.7rem; font-size:0.82rem;">Refresh Live Prices</button>
+      <button type="submit" class="btn-secondary btn-flat">Refresh Prices</button>
     </form>
     {% endif %}
-  </div>
-  <table>
-    <thead>
-      <tr>
-        <th>Currency</th>
-        <th class="num">Cash</th>
-        <th class="num">Brokerage Portfolio</th>
-        <th class="num">Combined Total</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for t in dash.totals_by_currency %}
-      <tr>
-        <td><strong>{{ t.currency }}</strong></td>
-        <td class="num">{{ "%.2f"|format(t.cash_total) }} {{ t.currency }}</td>
-        <td class="num">
-          {% if t.brokerage_positions > 0 %}
-            {{ "%.2f"|format(t.brokerage_total) }} {{ t.currency }}
-            <span class="muted" style="font-size:0.8rem;">
-              ({{ t.brokerage_positions }} pos{% if not t.brokerage_has_market %}, at cost basis{% endif %})
-            </span>
-          {% else %}
-            <span class="muted">—</span>
-          {% endif %}
-        </td>
-        <td class="num"><strong>{{ "%.2f"|format(t.combined_total) }} {{ t.currency }}</strong></td>
-      </tr>
-      {% endfor %}
-      {% if eur_summary %}
-      <tr style="border-top:2px solid var(--border);">
-        <td><strong>Total (EUR equiv.)</strong><br><span class="muted" style="font-size:0.74rem;">ECB FX: {{ eur_summary.fx_note }}</span></td>
-        <td class="num"><strong>{{ "%.2f"|format(eur_summary.cash_eur) }} EUR</strong></td>
-        <td class="num"><strong>{{ "%.2f"|format(eur_summary.brokerage_eur) }} EUR</strong></td>
-        <td class="num"><strong>{{ "%.2f"|format(eur_summary.combined_eur) }} EUR</strong></td>
-      </tr>
-      {% endif %}
-    </tbody>
-  </table>
-</div>
-{% endif %}
-
-<div class="grid">
-  <div class="card">
-    <h3>Accounts</h3>
-    <div class="metric">{{ dash.accounts | length }}</div>
-  </div>
-  <div class="card">
-    <h3>Depot Positions / Events</h3>
-    <div class="metric">{{ dash.positions_count }} <span class="muted" style="font-size:1rem;">/ {{ dash.brokerage_events_count }}</span></div>
-  </div>
-  <div class="card">
-    <h3>Unclassified Transactions</h3>
-    <div class="metric">{{ dash.unclassified_count }}</div>
-  </div>
-  <div class="card">
-    <h3>Receipts (KV) / Vault Docs</h3>
-    <div class="metric">{{ kv_count }} <span class="muted" style="font-size:1rem;">/ <a href="{{ base }}/vault">{{ vault_doc_count }}</a></span></div>
+    <button type="button" class="btn-flat" data-open-modal="sync-modal">Sync Accounts</button>
   </div>
 </div>
 
-<div class="card">
-  <h2>Connector Auth Health</h2>
-  <table>
-    <thead>
-      <tr><th>Provider</th><th>Account</th><th>Status</th><th>Detail</th></tr>
-    </thead>
-    <tbody>
-      {% for st in auth_statuses %}
-      <tr>
-        <td>{{ st.provider }}</td>
-        <td>{{ st.account_label }}</td>
-        <td>
-          {% if st.state.value == 'ok' %}
-            <span class="pill pill-ok">OK</span>
-          {% elif st.state.value == 'expiring_soon' %}
-            <span class="pill pill-warn">Expiring soon</span>
-          {% elif st.state.value == 'not_configured' %}
-            <span class="pill pill-muted">Not configured</span>
-          {% else %}
-            <span class="pill pill-err">{{ st.state.value }}</span>
-          {% endif %}
-        </td>
-        <td class="muted">{{ st.message }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  <form method="post" action="{{ base }}/sync/now" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap; margin-top:0.75rem;">
-    <div style="min-width:170px;">
-      <label for="sync_provider">Provider</label>
-      <select id="sync_provider" name="provider">
-        <option value="">All providers</option>
-        {% for p in sync_providers %}
-          <option value="{{ p }}">{{ p }}</option>
-        {% endfor %}
-      </select>
-    </div>
-    <div style="max-width:140px;">
-      <label for="lookback_days">Lookback days</label>
-      <input id="lookback_days" name="lookback_days" type="number" min="1" max="3650" value="30">
-    </div>
-    <button type="submit">Sync Now</button>
-    <button type="submit" name="lookback_days" value="3650" class="btn-secondary">Backfill Max History</button>
-  </form>
-
-  {% if plugins is defined and plugins.trade_republic is defined %}
+{# Pinned 2FA / Approval alerts if a manual sync is waiting on the phone #}
+{% if plugins is defined and plugins.trade_republic is defined and plugins.trade_republic.status.pending_2fa %}
   {% set tr_st = plugins.trade_republic.status %}
-  <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
-  {% if tr_st.pending_2fa %}
-  {% if tr_st.pending_2fa.needs_authenticator %}
-  <form method="post" action="{{ base }}/reauth/trade-republic/2fa" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap;">
-    <input type="hidden" name="next_path" value="/">
-    <div style="max-width:170px;">
-      <label>TR Authenticator Code</label>
-      <input name="code" inputmode="numeric" pattern="\d{4,8}" maxlength="8" placeholder="123456" autocomplete="one-time-code" required>
-    </div>
-    <button type="submit">Confirm &amp; Sync Trade Republic</button>
-  </form>
-  {% else %}
-  <div style="display:flex; gap:0.75rem; align-items:center; justify-content:space-between; flex-wrap:wrap;">
-    <div>
-      <span class="pill pill-warn">Waiting for phone approval</span>
-      <span class="muted">Tap <strong>Approve</strong> in your Trade Republic app — sync starts automatically. Refresh this page in ~30s.</span>
+  <div class="alert alert-warn">
+    <div style="flex:1;">
+      <strong>Trade Republic approval pending</strong>
+      {% if tr_st.pending_2fa.needs_authenticator %}
+        <form method="post" action="{{ base }}/reauth/trade-republic/2fa" style="display:flex; gap:0.6rem; align-items:flex-end; flex-wrap:wrap; margin-top:0.5rem;">
+          <input type="hidden" name="next_path" value="/">
+          <div style="max-width:170px;">
+            <label style="margin-top:0;">Authenticator Code</label>
+            <input name="code" inputmode="numeric" pattern="\d{4,8}" maxlength="8" placeholder="123456" autocomplete="one-time-code" required>
+          </div>
+          <button type="submit" class="btn-flat">Confirm &amp; Sync</button>
+        </form>
+      {% else %}
+        <div class="muted" style="margin-top:0.2rem;">Tap <strong>Approve</strong> in your Trade Republic app — sync starts automatically.</div>
+      {% endif %}
     </div>
     <form method="post" action="{{ base }}/reauth/trade-republic/disconnect" style="margin:0;">
       <input type="hidden" name="next_path" value="/">
-      <button type="submit" class="btn-secondary" style="margin:0; padding:0.3rem 0.7rem;">Cancel</button>
+      <button type="submit" class="btn-secondary btn-sm">Cancel</button>
     </form>
   </div>
-  {% endif %}
-  {% else %}
-  <form method="post" action="{{ base }}/reauth/trade-republic/login" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap;">
-    <input type="hidden" name="next_path" value="/">
-    {% if tr_st.depot_only %}<input type="hidden" name="depot_only" value="true">{% endif %}
-    {% if not tr_st.has_phone %}
-    <div style="max-width:190px;">
-      <label for="tr_phone">Trade Republic Phone</label>
-      <input id="tr_phone" name="phone_number" placeholder="+491701234567" pattern="\+\d{8,15}" required>
-    </div>
-    {% endif %}
-    <div style="max-width:150px;">
-      <label for="tr_pin">Trade Republic PIN{% if tr_st.phone_masked %} ({{ tr_st.phone_masked }}){% endif %}</label>
-      <input id="tr_pin" name="pin" type="password" inputmode="numeric" pattern="\d{4}" maxlength="4" placeholder="••••" required>
-    </div>
-    <button type="submit">Sync Trade Republic Now</button>
-    <button type="submit" name="full_backfill" value="true" class="btn-secondary">Backfill TR Max</button>
-    {% if tr_st.last_synced_at %}<span class="muted" style="font-size:0.85rem;">Last sync: {{ tr_st.last_synced_at }}</span>{% endif %}
-  </form>
-  {% endif %}
-  {% endif %}
+{% endif %}
 
-  {% if plugins is defined and plugins.comdirect is defined and plugins.comdirect.status.configured %}
+{% if plugins is defined and plugins.comdirect is defined and plugins.comdirect.status.pending_2fa %}
   {% set cd_st = plugins.comdirect.status %}
-  <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
-  {% if cd_st.pending_2fa %}
-  {% if cd_st.pending_2fa.tan_type == 'P_TAN_PUSH' %}
-  {% if cd_st.pending_2fa.auto_polling %}
-  <div style="display:flex; gap:0.75rem; align-items:center; justify-content:space-between; flex-wrap:wrap;">
-    <div>
-      <span class="pill pill-warn">Waiting for photoTAN approval</span>
-      <span class="muted">Tap <strong>Approve</strong> in your comdirect photoTAN app — sync starts automatically.</span>
+  <div class="alert alert-warn">
+    <div style="flex:1;">
+      <strong>comdirect photoTAN approval pending</strong>
+      {% if cd_st.pending_2fa.tan_type == 'P_TAN_PUSH' and cd_st.pending_2fa.auto_polling %}
+        <div class="muted" style="margin-top:0.2rem;">Tap <strong>Approve</strong> in your comdirect photoTAN app — Depot &amp; PostBox sync starts automatically.</div>
+      {% elif cd_st.pending_2fa.tan_type == 'P_TAN_PUSH' %}
+        <form method="post" action="{{ base }}/reauth/comdirect/2fa" style="display:flex; gap:0.6rem; align-items:center; flex-wrap:wrap; margin-top:0.45rem;">
+          <input type="hidden" name="next_path" value="/">
+          <span class="muted">Approved on phone?</span>
+          <button type="submit" class="btn-sm">Confirm &amp; Sync</button>
+        </form>
+      {% else %}
+        <div style="margin-top:0.45rem;">
+          <a class="btn btn-sm" href="{{ base }}/reauth">Open photoTAN Graphic &amp; Confirm</a>
+        </div>
+      {% endif %}
     </div>
     <form method="post" action="{{ base }}/reauth/comdirect/cancel" style="margin:0;">
       <input type="hidden" name="next_path" value="/">
-      <button type="submit" class="btn-secondary" style="margin:0; padding:0.3rem 0.7rem;">Cancel</button>
+      <button type="submit" class="btn-secondary btn-sm">Cancel</button>
     </form>
   </div>
-  {% else %}
-  <form method="post" action="{{ base }}/reauth/comdirect/2fa" style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
-    <input type="hidden" name="next_path" value="/">
-    <span class="pill pill-warn">comdirect photoTAN Push</span>
-    <span class="muted">Tap <strong>Approve</strong> in your photoTAN app, then click Confirm:</span>
-    <button type="submit" style="margin:0;">Confirm &amp; Sync comdirect</button>
-  </form>
-  {% endif %}
-  {% else %}
-  <div style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
-    <span class="pill pill-warn">comdirect photoTAN Pending</span>
-    <a class="btn" style="margin:0;" href="{{ base }}/reauth">Open photoTAN Graphic &amp; Confirm</a>
-  </div>
-  {% endif %}
-  {% else %}
-  <form method="post" action="{{ base }}/reauth/comdirect/login" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap;">
-    <input type="hidden" name="next_path" value="/">
-    <div style="max-width:170px;">
-      <label for="cd_pin">comdirect PIN ({{ cd_st.username_masked }})</label>
-      <input id="cd_pin" name="pin" type="password" inputmode="numeric" maxlength="32" placeholder="••••••" required>
-    </div>
-    <button type="submit">Sync comdirect Depot</button>
-    <button type="submit" name="full_backfill" value="true" class="btn-secondary">Backfill PostBox Max</button>
-    {% if cd_st.last_synced_at %}<span class="muted" style="font-size:0.85rem;">Last sync: {{ cd_st.last_synced_at }}</span>{% endif %}
-  </form>
-  {% endif %}
-  {% endif %}
-</div>
+{% endif %}
 
-<div class="card">
-  <h2>Accounts</h2>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr><th>Alias</th><th>Institution</th><th>Type</th><th>Mode</th><th class="num">Latest Balance / Portfolio</th><th>Sync</th></tr>
-      </thead>
-      <tbody>
-        {% for a in dash.accounts %}
-        <tr>
-          <td>{{ a.alias }}</td>
-          <td>{{ a.institution_name or '—' }}</td>
-          <td>{{ a.account_type }}</td>
-          <td>{% if a.is_tracked %}Tracked{% else %}Untracked Own{% endif %}</td>
-          <td class="num">
-            {% if a.latest_balance is not none %}
-              {{ "%.2f"|format(a.latest_balance) }} {{ a.balance_currency }}
-            {% elif a.portfolio_value is not none %}
-              {{ "%.2f"|format(a.portfolio_value) }} {{ a.portfolio_currency or a.currency }}
-              <span class="muted" style="font-size:0.8rem;">({{ a.position_count }} pos{% if not a.has_market_value %}, cost basis{% endif %})</span>
-            {% else %}—{% endif %}
-          </td>
-          <td style="white-space:nowrap;">
-            {% if a.provider in sync_providers %}
-            <form method="post" action="{{ base }}/sync/now" style="display:inline-flex; gap:0.35rem; margin:0;">
-              <input type="hidden" name="provider" value="{{ a.provider }}">
-              <input type="hidden" name="account_id" value="{{ a.id }}">
-              <button type="submit" name="lookback_days" value="30" style="margin:0; padding:0.26rem 0.55rem; font-size:0.78rem;">Sync</button>
-              <button type="submit" name="lookback_days" value="3650" class="btn-secondary" style="margin:0; padding:0.26rem 0.55rem; font-size:0.78rem;">Max Backfill</button>
-            </form>
-            {% elif a.provider == 'schwab' %}
-            <a class="btn btn-secondary" style="margin:0; padding:0.26rem 0.55rem; font-size:0.78rem;" href="{{ base }}/reauth">Import</a>
-            {% elif a.provider in ('trade_republic', 'comdirect') %}
-            <a class="btn btn-secondary" style="margin:0; padding:0.26rem 0.55rem; font-size:0.78rem;" href="{{ base }}/reauth">Sync (2FA)</a>
-            {% else %}
-            <span class="muted" style="font-size:0.8rem;">—</span>
-            {% endif %}
-          </td>
-        </tr>
-        {% else %}
-        <tr><td colspan="6" class="muted">No accounts synced yet. Visit Re-Auth &amp; Connectors to link DKB, comdirect, or Gmail.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-</div>
-
-<div class="card">
-  <h2>Recent Sync Runs</h2>
-  <table>
-    <thead>
-      <tr><th>Started</th><th>Provider</th><th>Status</th><th class="num">Fetched</th><th class="num">Inserted</th><th>Error</th></tr>
-    </thead>
-    <tbody>
-      {% for r in dash.sync_runs %}
-      <tr>
-        <td class="muted">{{ r.started_at }}</td>
-        <td>{{ r.provider }}</td>
-        <td>
-          <span class="pill {% if r.status == 'ok' %}pill-ok{% elif r.status == 'running' %}pill-warn{% else %}pill-err{% endif %}">{{ r.status }}</span>
-        </td>
-        <td class="num">{{ r.fetched_count }}</td>
-        <td class="num">{{ r.inserted_count }}</td>
-        <td class="muted">{{ r.error_summary or '' }}</td>
-      </tr>
+{# Hero Net Worth & Currency Summary #}
+{% if eur_summary or dash.totals_by_currency %}
+<div class="hero-grid">
+  <div class="hero-card">
+    <div>
+      <div class="hero-label">Total Net Worth (EUR Equivalent)</div>
+      {% if eur_summary %}
+        <div class="hero-figure">€{{ eur_summary.combined_eur | money }}</div>
+        <div class="hero-sub">ECB FX: {{ eur_summary.fx_note }}</div>
       {% else %}
-      <tr><td colspan="6" class="muted">No sync runs yet.</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+        {% set t0 = dash.totals_by_currency[0] %}
+        <div class="hero-figure">{{ t0.combined_total | money }} {{ t0.currency }}</div>
+        <div class="hero-sub">Tracked accounts</div>
+      {% endif %}
+
+      {% if eur_summary %}
+      <div class="alloc-bar" aria-label="Asset allocation">
+        {% if eur_summary.cash_pct > 0 %}
+        <div class="alloc-seg" style="width:{{ eur_summary.cash_pct }}%; background:var(--c-2);"
+             data-tooltip="Cash &amp; Cards: €{{ eur_summary.cash_eur | money }} ({{ eur_summary.cash_pct }}%)"></div>
+        {% endif %}
+        {% if eur_summary.brokerage_pct > 0 %}
+        <div class="alloc-seg" style="width:{{ eur_summary.brokerage_pct }}%; background:var(--c-1);"
+             data-tooltip="Investments: €{{ eur_summary.brokerage_eur | money }} ({{ eur_summary.brokerage_pct }}%)"></div>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+
+    {% if eur_summary %}
+    <div class="hero-splits">
+      <div>
+        <div class="split-item-label"><span class="swatch" style="background:var(--c-2);"></span>Cash &amp; Cards ({{ eur_summary.cash_pct }}%)</div>
+        <div class="split-item-val">€{{ eur_summary.cash_eur | money }}</div>
+      </div>
+      <div>
+        <div class="split-item-label"><span class="swatch" style="background:var(--c-1);"></span>Investments ({{ eur_summary.brokerage_pct }}%)</div>
+        <div class="split-item-val">€{{ eur_summary.brokerage_eur | money }}</div>
+      </div>
+      {% if eur_summary.unrealized_eur is not none %}
+      <div>
+        <div class="split-item-label">Unrealized P&amp;L</div>
+        <div class="split-item-val {% if eur_summary.unrealized_eur >= 0 %}pos{% else %}neg{% endif %}">
+          {{ eur_summary.unrealized_eur | signed_money }} EUR
+          {% if eur_summary.unrealized_pct is not none %}
+            <span class="pill {% if eur_summary.unrealized_eur >= 0 %}pill-ok{% else %}pill-err{% endif %}" style="margin-left:0.25rem; vertical-align:middle;">
+              {{ "%+.1f"|format(eur_summary.unrealized_pct) }}%
+            </span>
+          {% endif %}
+        </div>
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="hero-card" style="padding:1.25rem 1.35rem;">
+    <div>
+      <div class="card-head" style="margin-bottom:0.65rem;">
+        <h3 style="margin:0;">By Currency</h3>
+        <a href="{{ base }}/inspector" class="muted" style="font-size:0.78rem;">View portfolio &rarr;</a>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>CCY</th>
+            <th class="num">Cash</th>
+            <th class="num">Portfolio</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for t in dash.totals_by_currency %}
+          <tr>
+            <td><strong>{{ t.currency }}</strong></td>
+            <td class="num">{{ t.cash_total | money }}</td>
+            <td class="num">
+              {% if t.brokerage_positions > 0 %}
+                {{ t.brokerage_total | money }}
+              {% else %}
+                <span class="muted">—</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:0.6rem; margin-top:1rem; padding-top:0.9rem; border-top:1px solid var(--border);">
+      <div>
+        <div class="muted" style="font-size:0.72rem;">Accounts</div>
+        <div style="font-weight:700; font-size:1.05rem; font-variant-numeric:tabular-nums;">{{ dash.accounts | length }}</div>
+      </div>
+      <div>
+        <div class="muted" style="font-size:0.72rem;">Unclassified</div>
+        <div style="font-weight:700; font-size:1.05rem; font-variant-numeric:tabular-nums;">
+          <a href="{{ base }}/transactions?classified=no">{{ "{:,}".format(dash.unclassified_count) }}</a>
+        </div>
+      </div>
+      <div>
+        <div class="muted" style="font-size:0.72rem;">Vault Docs</div>
+        <div style="font-weight:700; font-size:1.05rem; font-variant-numeric:tabular-nums;">
+          <a href="{{ base }}/vault">{{ "{:,}".format(vault_doc_count) }}</a>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% else %}
+<div class="card empty-state">
+  <strong>Welcome to ha-finance</strong>
+  <p class="muted" style="margin:0.35rem auto 1rem; max-width:460px;">
+    Connect your first bank, brokerage, or upload a statement export to populate your local read-only financial ledger.
+  </p>
+  <a class="btn" href="{{ base }}/reauth">Connect Accounts</a>
+</div>
+{% endif %}
+
+{# Grouped Account Cards #}
+{% if cash_accounts or card_accounts or brokerage_accounts %}
+<div class="acct-groups">
+  {% if cash_accounts %}
+  <div class="acct-group-card">
+    <div class="acct-group-head">
+      <span class="acct-group-title">Checking &amp; Cash</span>
+      <span class="pill pill-muted">{{ cash_accounts | length }}</span>
+    </div>
+    {% for a in cash_accounts %}
+    <div class="acct-row">
+      <div class="acct-left">
+        <div class="acct-avatar" data-prov="{{ a.provider }}">{{ monogram(a.provider, a.institution_name) }}</div>
+        <div style="min-width:0;">
+          <div class="acct-name">
+            <a href="{{ base }}/transactions?account_id={{ a.id }}" style="color:inherit;">{{ a.alias }}</a>
+          </div>
+          <div class="acct-meta">{{ a.institution_name or a.provider }}</div>
+        </div>
+      </div>
+      <div class="acct-right">
+        <div class="acct-amount">
+          {% if a.latest_balance is not none %}
+            {{ a.latest_balance | money }} {{ a.balance_currency }}
+          {% else %}—{% endif %}
+        </div>
+        <div class="acct-actions">
+          {% if a.provider in sync_providers %}
+          <form method="post" action="{{ base }}/sync/now" style="display:inline; margin:0;">
+            <input type="hidden" name="provider" value="{{ a.provider }}">
+            <input type="hidden" name="account_id" value="{{ a.id }}">
+            <button type="submit" name="lookback_days" value="30" class="btn-ghost btn-sm">Sync</button>
+          </form>
+          {% endif %}
+          <a class="btn btn-ghost btn-sm" href="{{ base }}/transactions?account_id={{ a.id }}">Txs</a>
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if brokerage_accounts %}
+  <div class="acct-group-card">
+    <div class="acct-group-head">
+      <span class="acct-group-title">Investments &amp; Brokerages</span>
+      <span class="pill pill-muted">{{ brokerage_accounts | length }}</span>
+    </div>
+    {% for a in brokerage_accounts %}
+    <div class="acct-row">
+      <div class="acct-left">
+        <div class="acct-avatar" data-prov="{{ a.provider }}">{{ monogram(a.provider, a.institution_name) }}</div>
+        <div style="min-width:0;">
+          <div class="acct-name">
+            <a href="{{ base }}/inspector" style="color:inherit;">{{ a.alias }}</a>
+          </div>
+          <div class="acct-meta">
+            {{ a.institution_name or a.provider }}
+            {% if a.position_count %} · {{ a.position_count }} pos{% endif %}
+          </div>
+        </div>
+      </div>
+      <div class="acct-right">
+        <div class="acct-amount">
+          {% if a.portfolio_value is not none %}
+            {{ a.portfolio_value | money }} {{ a.portfolio_currency or a.currency }}
+          {% elif a.latest_balance is not none %}
+            {{ a.latest_balance | money }} {{ a.balance_currency }}
+          {% else %}—{% endif %}
+        </div>
+        {% if a.portfolio_value is not none and a.portfolio_cost_basis is not none and a.portfolio_cost_basis > 0 %}
+          {% set apnl = a.portfolio_value - a.portfolio_cost_basis %}
+          <div class="acct-sub {% if apnl >= 0 %}pos{% else %}neg{% endif %}">
+            {{ apnl | signed_money }} ({{ "%+.1f"|format((apnl / a.portfolio_cost_basis) * 100) }}%)
+          </div>
+        {% elif a.latest_balance is not none and a.portfolio_value is not none %}
+          <div class="acct-sub">+ {{ a.latest_balance | money }} {{ a.balance_currency }} cash</div>
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if card_accounts %}
+  <div class="acct-group-card">
+    <div class="acct-group-head">
+      <span class="acct-group-title">Credit Cards</span>
+      <span class="pill pill-muted">{{ card_accounts | length }}</span>
+    </div>
+    {% for a in card_accounts %}
+    <div class="acct-row">
+      <div class="acct-left">
+        <div class="acct-avatar" data-prov="{{ a.provider }}">{{ monogram(a.provider, a.institution_name) }}</div>
+        <div style="min-width:0;">
+          <div class="acct-name">
+            <a href="{{ base }}/transactions?account_id={{ a.id }}" style="color:inherit;">{{ a.alias }}</a>
+          </div>
+          <div class="acct-meta">{{ a.institution_name or a.provider }}</div>
+        </div>
+      </div>
+      <div class="acct-right">
+        <div class="acct-amount">
+          {% if a.latest_balance is not none %}
+            {{ a.latest_balance | money }} {{ a.balance_currency }}
+          {% else %}—{% endif %}
+        </div>
+        <div class="acct-actions">
+          <a class="btn btn-ghost btn-sm" href="{{ base }}/transactions?account_id={{ a.id }}">Txs</a>
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if untracked_accounts %}
+<details class="provider-card">
+  <summary>
+    <div class="provider-card-left">
+      <div class="provider-card-title">Untracked Own Accounts</div>
+      <span class="pill pill-muted">{{ untracked_accounts | length }}</span>
+    </div>
+    <span class="provider-chevron">▸</span>
+  </summary>
+  <div class="provider-card-body" style="padding:0;">
+    {% for a in untracked_accounts %}
+    <div class="acct-row">
+      <div class="acct-left">
+        <div class="acct-avatar" data-prov="{{ a.provider }}">{{ monogram(a.provider, a.institution_name) }}</div>
+        <div>
+          <div class="acct-name"><a href="{{ base }}/transactions?account_id={{ a.id }}" style="color:inherit;">{{ a.alias }}</a></div>
+          <div class="acct-meta">{{ a.institution_name or a.provider }} · {{ a.account_type }}</div>
+        </div>
+      </div>
+      <div class="acct-right">
+        <div class="acct-amount">
+          {% if a.latest_balance is not none %}{{ a.latest_balance | money }} {{ a.balance_currency }}{% else %}—{% endif %}
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</details>
+{% endif %}
+
+{# Collapsible System Activity & Connector Health (auto-expanded only if error or syncing) #}
+<details class="provider-card" {% if has_recent_error or auto_refresh or needs_attention_count > 0 %}open{% endif %}>
+  <summary>
+    <div class="provider-card-left">
+      <div>
+        <div class="provider-card-title">Connection Health &amp; Recent Sync Activity</div>
+        <div class="provider-card-desc">
+          {{ auth_statuses | selectattr('state.value', 'equalto', 'ok') | list | length }} healthy
+          {% if needs_attention_count > 0 %} · {{ needs_attention_count }} needing attention{% endif %}
+          · {{ dash.sync_runs | length }} recent run(s)
+        </div>
+      </div>
+    </div>
+    <div class="provider-card-right">
+      {% if needs_attention_count > 0 %}
+        <span class="pill pill-warn">{{ needs_attention_count }} attention</span>
+      {% elif has_recent_error %}
+        <span class="pill pill-err">Sync error</span>
+      {% else %}
+        <span class="pill pill-ok">Healthy</span>
+      {% endif %}
+      <span class="provider-chevron">▸</span>
+    </div>
+  </summary>
+  <div class="provider-card-body" style="padding-top:1rem;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
+      <h3 style="margin:0;">Connections</h3>
+      <a href="{{ base }}/reauth" class="muted" style="font-size:0.8rem;">Manage all connections &rarr;</a>
+    </div>
+    <div class="table-wrap" style="margin-bottom:1.25rem;">
+      <table>
+        <thead>
+          <tr><th>Provider</th><th>Account</th><th>Status</th><th>Detail</th></tr>
+        </thead>
+        <tbody>
+          {% for st in auth_statuses %}
+          <tr>
+            <td><strong>{{ st.provider }}</strong></td>
+            <td>{{ st.account_label }}</td>
+            <td>
+              {% if st.state.value == 'ok' %}
+                <span class="pill pill-ok">OK</span>
+              {% elif st.state.value == 'expiring_soon' %}
+                <span class="pill pill-warn">Expiring soon</span>
+              {% elif st.state.value == 'not_configured' %}
+                <span class="pill pill-muted">Not configured</span>
+              {% else %}
+                <span class="pill pill-err">{{ st.state.value }}</span>
+              {% endif %}
+            </td>
+            <td class="muted">{{ st.message }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <h3 style="margin-bottom:0.5rem;">Recent Sync Runs</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Started</th><th>Provider</th><th>Status</th><th class="num">Fetched</th><th class="num">Inserted</th><th>Note</th></tr>
+        </thead>
+        <tbody>
+          {% for r in dash.sync_runs[:10] %}
+          <tr>
+            <td class="muted">{{ r.started_at | short_dt }}</td>
+            <td><strong>{{ r.provider }}</strong></td>
+            <td>
+              <span class="pill {% if r.status == 'ok' %}pill-ok{% elif r.status == 'running' %}pill-warn{% else %}pill-err{% endif %}">{{ r.status }}</span>
+            </td>
+            <td class="num">{{ r.fetched_count }}</td>
+            <td class="num">{{ r.inserted_count }}</td>
+            <td class="muted">{{ r.error_summary or '' }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="6" class="muted">No sync runs yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</details>
+
+{# Clean Sync Accounts Modal (keeps PIN & lookback forms off the clean Overview canvas) #}
+<div class="modal-backdrop" id="sync-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="sync-modal-title">
+    <div class="modal-head">
+      <h2 id="sync-modal-title">Sync Accounts</h2>
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+    </div>
+
+    {% if sync_providers %}
+    <div style="margin-bottom:1.1rem;">
+      <h3>Automatic Providers (Enable Banking / FinTS / Gmail)</h3>
+      <form method="post" action="{{ base }}/sync/now" class="filter-bar">
+        <div class="field">
+          <label for="sync_provider">Provider</label>
+          <select id="sync_provider" name="provider">
+            <option value="">All configured</option>
+            {% for p in sync_providers %}
+              <option value="{{ p }}">{{ p }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field" style="max-width:130px;">
+          <label for="lookback_days">Lookback (days)</label>
+          <input id="lookback_days" name="lookback_days" type="number" min="1" max="3650" value="30">
+        </div>
+        <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+          <button type="submit" class="btn-flat">Sync Now</button>
+          <button type="submit" name="lookback_days" value="3650" class="btn-secondary btn-flat">Max Backfill</button>
+        </div>
+      </form>
+    </div>
+    {% endif %}
+
+    {% if plugins is defined and plugins.trade_republic is defined %}
+      {% set tr_st = plugins.trade_republic.status %}
+      <hr>
+      <div style="margin-bottom:1.1rem;">
+        <h3>Trade Republic (Push Approval)</h3>
+        <form method="post" action="{{ base }}/reauth/trade-republic/login" class="filter-bar">
+          <input type="hidden" name="next_path" value="/">
+          {% if tr_st.depot_only %}<input type="hidden" name="depot_only" value="true">{% endif %}
+          {% if not tr_st.has_phone %}
+          <div class="field">
+            <label for="tr_phone">Phone (E.164)</label>
+            <input id="tr_phone" name="phone_number" placeholder="+491701234567" pattern="\+\d{8,15}" required>
+          </div>
+          {% endif %}
+          <div class="field" style="max-width:160px;">
+            <label for="tr_pin">PIN{% if tr_st.phone_masked %} ({{ tr_st.phone_masked }}){% endif %}</label>
+            <input id="tr_pin" name="pin" type="password" inputmode="numeric" pattern="\d{4}" maxlength="4" placeholder="••••" required>
+          </div>
+          <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+            <button type="submit" class="btn-flat">Sync TR</button>
+            <button type="submit" name="full_backfill" value="true" class="btn-secondary btn-flat">Backfill Max</button>
+          </div>
+        </form>
+        {% if tr_st.last_synced_at %}<div class="hint">Last sync: {{ tr_st.last_synced_at }}</div>{% endif %}
+      </div>
+    {% endif %}
+
+    {% if plugins is defined and plugins.comdirect is defined and plugins.comdirect.status.configured %}
+      {% set cd_st = plugins.comdirect.status %}
+      <hr>
+      <div>
+        <h3>comdirect Depot &amp; PostBox (photoTAN Push)</h3>
+        <form method="post" action="{{ base }}/reauth/comdirect/login" class="filter-bar">
+          <input type="hidden" name="next_path" value="/">
+          <div class="field" style="max-width:180px;">
+            <label for="cd_pin">PIN ({{ cd_st.username_masked }})</label>
+            <input id="cd_pin" name="pin" type="password" inputmode="numeric" maxlength="32" placeholder="••••••" required>
+          </div>
+          <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+            <button type="submit" class="btn-flat">Sync Depot</button>
+            <button type="submit" name="full_backfill" value="true" class="btn-secondary btn-flat">Backfill PostBox</button>
+          </div>
+        </form>
+        {% if cd_st.last_synced_at %}<div class="hint">Last sync: {{ cd_st.last_synced_at }}</div>{% endif %}
+      </div>
+    {% endif %}
+
+    <hr>
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <span class="muted" style="font-size:0.8rem;">Need Schwab import, FinTS, or Banking4 backfill?</span>
+      <a class="btn btn-secondary btn-sm" href="{{ base }}/reauth">Open Connections</a>
+    </div>
+  </div>
 </div>
 {% endblock %}

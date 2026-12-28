@@ -1,164 +1,156 @@
 {% set fints_pending_tan = plugins.fints.pending_tan %}
 {% set fints_connections = plugins.fints.connections %}
 {% if fints_pending_tan %}
-<div class="card" style="border-color: var(--warn);">
-  <h2>FinTS 2FA / SCA Approval Required ({{ fints_pending_tan.conn_id }})</h2>
-  <p>{{ fints_pending_tan.challenge }}</p>
+<div class="alert alert-warn" style="flex-direction:column;">
+  <strong>FinTS 2FA / SCA Approval Required ({{ fints_pending_tan.conn_id }})</strong>
+  <p style="margin:0.35rem 0;">{{ fints_pending_tan.challenge }}</p>
   {% if fints_pending_tan.matrix_b64 and fints_pending_tan.matrix_mime %}
-    <p>
+    <div style="margin:0.45rem 0;">
       <img
         src="data:{{ fints_pending_tan.matrix_mime }};base64,{{ fints_pending_tan.matrix_b64 }}"
         alt="photoTAN Challenge Matrix"
-        style="max-width: 260px; background: #fff; padding: 8px; border-radius: 6px;"
+        style="max-width: 260px; background: #fff; padding: 8px; border-radius: 8px;"
       >
-    </p>
+    </div>
   {% endif %}
   {% if fints_pending_tan.decoupled and fints_pending_tan.auto_polling %}
-    <p class="muted">
-      Tap <strong>Approve</strong> in your banking app (DKB-App / photoTAN push, ~120s) —
-      sync will start automatically in the background. No extra click needed; refresh shortly.
+    <p class="muted" style="margin:0;">
+      Tap <strong>Approve</strong> in your banking app (DKB-App / photoTAN push, ~120s) — sync will start automatically in the background.
     </p>
   {% else %}
-  <form method="post" action="{{ base }}/reauth/fints/tan">
+  <form method="post" action="{{ base }}/reauth/fints/tan" style="display:flex; gap:0.65rem; align-items:flex-end; flex-wrap:wrap;">
     <input type="hidden" name="conn_id" value="{{ fints_pending_tan.conn_id }}">
     {% if fints_pending_tan.decoupled %}
-      <p class="muted">Approve the prompt in your banking app (DKB-App / photoTAN push), then click below.</p>
       <input type="hidden" name="tan_code" value="">
-      <button type="submit">I Approved in Banking App</button>
+      <button type="submit" class="btn-flat">I Approved in Banking App</button>
     {% else %}
-      <label>TAN Code</label>
-      <input name="tan_code" placeholder="123456" autocomplete="one-time-code" required>
-      <button type="submit">Submit TAN</button>
+      <div style="max-width:180px;">
+        <label style="margin-top:0;">TAN Code</label>
+        <input name="tan_code" placeholder="123456" autocomplete="one-time-code" required>
+      </div>
+      <button type="submit" class="btn-flat">Submit TAN</button>
     {% endif %}
   </form>
   {% endif %}
 </div>
 {% endif %}
 
-<div class="card">
-  <h2>Direct FinTS 3.0 / HBCI (DKB &amp; comdirect)</h2>
-  <p class="muted">
-    Connects directly to hardcoded DKB / comdirect FinTS servers with wire-enforced read-only HBCI queries
-    (accounts, <strong>DKB Visa Credit Cards via <code>DKKKU</code>/<code>DKKKS</code></strong>, balances, booked transactions,
-    and electronic PDF statements via <code>HKKAU</code>/<code>HKEKA</code> — zero payment capability).
-    Credentials and ~90-day client state are encrypted in private <code>/data/vault</code>.
-  </p>
-
-  <div class="steps">
-    <strong>Quick Setup (4 steps):</strong>
-    <ol>
-      <li>
-        <strong>One-time FinTS Product ID (free):</strong> Since PSD2, German banks require a registered Deutsche Kreditwirtschaft (DK) <code>product_id</code>.
-        Open <a href="https://www.fints.org/de/hersteller/produktregistrierung" target="_blank" rel="noopener noreferrer">fints.org/de/hersteller/produktregistrierung</a>,
-        download the registration PDF, fill it out for your personal/self-hosted instance, and email it to <code>registrierung@hbci-zka.de</code>
-        (free; DK emails back your 25-character ID in ~1–2 weeks — reuse the same ID for both DKB and comdirect).
-      </li>
-      <li>Fill in the 5 required fields below and click <strong>Save FinTS Connection</strong>.</li>
-      <li>Click <strong>Connect / Re-Auth</strong> in the table below and approve the push / photoTAN prompt on your phone.</li>
-      <li>Open <a href="{{ base }}/">Dashboard</a> and click <strong>Sync Now</strong>.</li>
-    </ol>
-  </div>
-
-  {% if fints_connections %}
-  <table style="margin-bottom: 1rem;">
-    <thead>
-      <tr><th>Alias</th><th>Bank</th><th>BLZ</th><th>Accounts</th><th>Mode</th><th>Status</th><th>Action</th></tr>
-    </thead>
-    <tbody>
-      {% for fc in fints_connections %}
-      <tr>
-        <td><code>{{ fc.conn_id }}</code></td>
-        <td>{{ fc.institution_name }}</td>
-        <td>{{ fc.blz }}</td>
-        <td>{{ fc.account_count }}{% if fc.card_count %} <span class="muted">({{ fc.card_count }} card)</span>{% endif %}</td>
-        <td class="muted">{% if fc.credit_cards_only %}Credit cards only{% else %}All accounts{% endif %}</td>
-        <td>
-          {% if fc.needs_sca %}
-            <span class="pill pill-warn">SCA needed</span>
-          {% else %}
-            <span class="pill pill-ok">Connected</span>
-          {% endif %}
-        </td>
-        <td style="display:flex; gap:0.4rem; flex-wrap:wrap;">
-          <form method="post" action="{{ base }}/reauth/fints/connect" style="margin:0;">
-            <input type="hidden" name="conn_id" value="{{ fc.conn_id }}">
-            <button type="submit" style="margin:0; padding:0.3rem 0.7rem;">Connect / Re-Auth</button>
-          </form>
-          <form method="post" action="{{ base }}/reauth/fints/disconnect" style="margin:0;">
-            <input type="hidden" name="conn_id" value="{{ fc.conn_id }}">
-            <button type="submit" class="danger" style="margin:0; padding:0.3rem 0.7rem;">Remove</button>
-          </form>
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  {% endif %}
-
-  <form method="post" action="{{ base }}/reauth/fints/config">
-    <div class="grid">
+<details class="provider-card" {% if fints_pending_tan or (fints_connections | selectattr('needs_sca') | list | length > 0) %}open{% endif %}>
+  <summary>
+    <div class="provider-card-left">
+      <div class="acct-avatar" data-prov="fints">FT</div>
       <div>
-        <label>1. Bank</label>
-        <select name="preset">
-          <option value="dkb">DKB (BLZ 12030000 — fints.dkb.de)</option>
-          <option value="comdirect">comdirect (BLZ 20041133 — fints.comdirect.de)</option>
-        </select>
-        <div class="hint">Hardcoded official bank FinTS endpoint.</div>
-
-        <label>2. Connection Alias</label>
-        <input name="conn_id" placeholder="dkb" required>
-        <div class="hint">Any short lowercase label you choose, e.g. <code>dkb</code> or <code>comdirect</code>.</div>
-
-        <label>3. FinTS Product ID (from Deutsche Kreditwirtschaft)</label>
-        <input name="product_id" placeholder="25-character DK FinTS Produkt-ID" required>
-        <div class="hint">
-          Required by German banks. Free PDF form at
-          <a href="https://www.fints.org/de/hersteller/produktregistrierung" target="_blank" rel="noopener noreferrer">fints.org/de/hersteller/produktregistrierung</a>
-          (email to <code>registrierung@hbci-zka.de</code>) — reuse the same ID for both DKB and comdirect.
-        </div>
-      </div>
-
-      <div>
-        <label>4. Bank Login (User ID)</label>
-        <input name="user_id" placeholder="DKB Anmeldename or comdirect Zugangsnummer" required>
-        <div class="hint"><strong>DKB:</strong> your <em>Anmeldename</em> &middot; <strong>comdirect:</strong> your 8-digit <em>Zugangsnummer</em>.</div>
-
-        <label>5. Online-Banking PIN / Password</label>
-        <input name="pin" type="password" placeholder="Online-banking password / PIN" required>
-        <div class="hint"><strong>DKB:</strong> your <em>Passwort</em> &middot; <strong>comdirect:</strong> your 6-digit <em>PIN</em>. Encrypted locally in <code>/data/vault</code>.</div>
+        <div class="provider-card-title">Direct FinTS 3.0 / HBCI (DKB &amp; comdirect)</div>
+        <div class="provider-card-desc">DKB Visa Credit Cards (DKKKU/DKKKS), checking accounts &amp; electronic PDF statements</div>
       </div>
     </div>
-
-    <div style="display:flex; gap:1.25rem; flex-wrap:wrap; margin:0.5rem 0 0.75rem;">
-      <label style="display:flex; align-items:center; gap:0.4rem; font-weight:normal; margin:0;">
-        <input name="credit_cards_only" type="checkbox" value="true" checked style="width:auto; margin:0;">
-        Credit cards only (skip Girokonto — let Enable Banking handle checking)
-      </label>
-      <label style="display:flex; align-items:center; gap:0.4rem; font-weight:normal; margin:0;">
-        <input name="archive_statements" type="checkbox" value="true" checked style="width:auto; margin:0;">
-        Archive electronic PDF statements into Vault (if bank supports HKKAU/HKEKA)
-      </label>
+    <div class="provider-card-right">
+      {% if fints_pending_tan %}
+        <span class="pill pill-warn">SCA pending</span>
+      {% elif fints_connections %}
+        <span class="pill pill-ok">{{ fints_connections | length }} connected</span>
+      {% else %}
+        <span class="pill pill-muted">Not configured</span>
+      {% endif %}
+      <span class="provider-chevron">▸</span>
     </div>
+  </summary>
 
-    <details class="advanced">
-      <summary>Advanced (optional — leave blank for auto-detection)</summary>
-      <div class="grid" style="margin-top:0.5rem; margin-bottom:0.25rem;">
-        <div>
-          <label>Customer ID (Kunden-ID)</label>
-          <input name="customer_id" placeholder="Leave blank for normal personal accounts">
-          <div class="hint">Only needed for joint/business accounts with a separate Kunden-ID.</div>
-        </div>
-        <div>
-          <label>TAN Mechanism &amp; Medium</label>
-          <div style="display:flex; gap:0.5rem;">
-            <input name="tan_mechanism" placeholder="Auto (e.g. 940 DKB, 902 comdirect)">
-            <input name="tan_medium" placeholder="Auto (device name)">
+  <div class="provider-card-body" style="padding-top:1rem;">
+    <p class="muted" style="margin-top:0;">
+      Connects directly to hardcoded DKB / comdirect FinTS servers with wire-enforced read-only HBCI queries
+      (accounts, <strong>DKB Visa Credit Cards via <code>DKKKU</code>/<code>DKKKS</code></strong>, balances, transactions, and PDF statements via <code>HKKAU</code>/<code>HKEKA</code>).
+    </p>
+
+    {% if fints_connections %}
+    <div class="table-wrap" style="margin-bottom:1rem;">
+      <table>
+        <thead>
+          <tr><th>Alias</th><th>Bank</th><th>BLZ</th><th>Accounts</th><th>Mode</th><th>Status</th><th>Action</th></tr>
+        </thead>
+        <tbody>
+          {% for fc in fints_connections %}
+          <tr>
+            <td><code>{{ fc.conn_id }}</code></td>
+            <td>{{ fc.institution_name }}</td>
+            <td>{{ fc.blz }}</td>
+            <td>{{ fc.account_count }}{% if fc.card_count %} <span class="muted">({{ fc.card_count }} card)</span>{% endif %}</td>
+            <td class="muted">{% if fc.credit_cards_only %}Credit cards only{% else %}All accounts{% endif %}</td>
+            <td>
+              {% if fc.needs_sca %}<span class="pill pill-warn">SCA needed</span>{% else %}<span class="pill pill-ok">Connected</span>{% endif %}
+            </td>
+            <td style="display:flex; gap:0.4rem; flex-wrap:wrap;">
+              <form method="post" action="{{ base }}/reauth/fints/connect" style="margin:0;">
+                <input type="hidden" name="conn_id" value="{{ fc.conn_id }}">
+                <button type="submit" class="btn-sm">Connect / Re-Auth</button>
+              </form>
+              <form method="post" action="{{ base }}/reauth/fints/disconnect" style="margin:0;">
+                <input type="hidden" name="conn_id" value="{{ fc.conn_id }}">
+                <button type="submit" class="danger btn-sm">Remove</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    <details class="advanced" {% if not fints_connections %}open{% endif %}>
+      <summary>{% if fints_connections %}Add another FinTS connection{% else %}Setup FinTS Connection (requires free DK Product ID){% endif %}</summary>
+      <div class="steps" style="margin-top:0.7rem;">
+        <strong>Quick Setup:</strong> Request a free personal 25-char <code>product_id</code> from
+        <a href="https://www.fints.org/de/hersteller/produktregistrierung" target="_blank" rel="noopener noreferrer">fints.org/de/hersteller/produktregistrierung</a>
+        (email to <code>registrierung@hbci-zka.de</code>), then save your credentials below.
+      </div>
+      <form method="post" action="{{ base }}/reauth/fints/config">
+        <div class="grid" style="margin-bottom:0.25rem;">
+          <div>
+            <label>1. Bank</label>
+            <select name="preset">
+              <option value="dkb">DKB (BLZ 12030000 — fints.dkb.de)</option>
+              <option value="comdirect">comdirect (BLZ 20041133 — fints.comdirect.de)</option>
+            </select>
+            <label>2. Connection Alias</label>
+            <input name="conn_id" placeholder="dkb" required>
+            <label>3. FinTS Product ID</label>
+            <input name="product_id" placeholder="25-character DK FinTS Produkt-ID" required>
           </div>
-          <div class="hint">Leave both blank; only set if auto-detection picks the wrong TAN method.</div>
+          <div>
+            <label>4. Bank Login (User ID)</label>
+            <input name="user_id" placeholder="DKB Anmeldename or comdirect Zugangsnummer" required>
+            <label>5. Online-Banking PIN / Password</label>
+            <input name="pin" type="password" placeholder="Online-banking password / PIN" required>
+          </div>
         </div>
-      </div>
+        <div style="display:flex; gap:1.25rem; flex-wrap:wrap; margin:0.45rem 0 0.75rem;">
+          <label style="display:inline-flex; align-items:center; gap:0.4rem; font-weight:500; margin:0;">
+            <input name="credit_cards_only" type="checkbox" value="true" checked>
+            Credit cards only (skip Girokonto)
+          </label>
+          <label style="display:inline-flex; align-items:center; gap:0.4rem; font-weight:500; margin:0;">
+            <input name="archive_statements" type="checkbox" value="true" checked>
+            Archive electronic PDF statements into Vault
+          </label>
+        </div>
+        <details class="advanced">
+          <summary>Advanced (optional — Kunden-ID / TAN mechanism)</summary>
+          <div class="grid" style="margin-top:0.5rem; margin-bottom:0;">
+            <div>
+              <label>Customer ID (Kunden-ID)</label>
+              <input name="customer_id" placeholder="Leave blank for personal accounts">
+            </div>
+            <div>
+              <label>TAN Mechanism &amp; Medium</label>
+              <div style="display:flex; gap:0.5rem;">
+                <input name="tan_mechanism" placeholder="Auto">
+                <input name="tan_medium" placeholder="Auto">
+              </div>
+            </div>
+          </div>
+        </details>
+        <button type="submit">Save FinTS Connection</button>
+      </form>
     </details>
-
-    <button type="submit">Save FinTS Connection</button>
-  </form>
-</div>
+  </div>
+</details>

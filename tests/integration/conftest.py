@@ -67,6 +67,8 @@ async def clean_pools(
                 finance.evidence_links,
                 finance.classification_audit,
                 finance.transaction_allocations,
+                finance.classification_rules,
+                finance.trips,
                 finance.categories,
                 finance.balance_snapshots,
                 finance.fx_rates,

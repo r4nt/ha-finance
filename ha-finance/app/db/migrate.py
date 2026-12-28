@@ -191,12 +191,19 @@ def _ensure_agent_grants(conn: psycopg.Connection, cfg: Settings) -> None:
                 finance.v_net_worth_daily,
                 finance.v_latest_positions,
                 finance.v_tax_summary_annual,
+                finance.v_trip_spending,
                 finance.v_unclassified_transactions
             TO {}
             """
         ).format(role)
     )
     conn.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON finance.categories TO {}").format(role))
+    conn.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON finance.trips TO {}").format(role))
+    conn.execute(
+        sql.SQL(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON finance.classification_rules TO {}"
+        ).format(role)
+    )
     conn.execute(
         sql.SQL(
             "GRANT SELECT, INSERT, UPDATE, DELETE ON finance.transaction_allocations TO {}"

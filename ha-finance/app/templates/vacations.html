@@ -1,0 +1,433 @@
+{% extends "base.html" %}
+{% block title %}Vacations{% endblock %}
+{% block content %}
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Vacations &amp; Trips</h1>
+    <p class="page-subtitle">
+      True all-in vacation cost across pre-trip bookings, on-trip spend, and post-trip refunds — slice by trip year, payment year, subcategory, or cluster.
+    </p>
+  </div>
+  <div class="page-actions">
+    {% if not has_vacation_categories %}
+    <form method="post" action="{{ base }}/vacations/seed-categories" style="margin:0;">
+      <button type="submit" class="btn-secondary btn-flat">Seed Vacation Subcategories</button>
+    </form>
+    {% endif %}
+    <button type="button" class="btn-flat" data-open-modal="trip-modal">+ New Trip</button>
+  </div>
+</div>
+
+{# Time Basis + Cluster Controls #}
+<div class="card" style="padding:0.95rem 1.2rem;">
+  <form method="get" action="{{ base }}/vacations" class="filter-bar">
+    <div class="field field-full" style="flex:1.6 1 250px;">
+      <label>Time Basis</label>
+      <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
+        <a class="btn btn-sm {% if year_mode != 'trip_year' %}btn-secondary{% endif %}"
+           href="{{ base }}/vacations?year_mode=trip_year&amp;cluster_by={{ cluster_by }}&amp;year={{ sel_year }}">
+          By Trip Year (Accrual)
+        </a>
+        <a class="btn btn-sm {% if year_mode != 'payment_year' %}btn-secondary{% endif %}"
+           href="{{ base }}/vacations?year_mode=payment_year&amp;cluster_by={{ cluster_by }}&amp;year={{ sel_year }}">
+          By Payment Year (Cashflow)
+        </a>
+      </div>
+    </div>
+    <input type="hidden" name="year_mode" value="{{ year_mode }}">
+    <div class="field" style="max-width:190px;">
+      <label for="v_cluster">Cluster By</label>
+      <select id="v_cluster" name="cluster_by">
+        <option value="trip_type" {% if cluster_by == 'trip_type' %}selected{% endif %}>Trip Type (ski, beach, …)</option>
+        <option value="region" {% if cluster_by == 'region' %}selected{% endif %}>Region</option>
+        <option value="country" {% if cluster_by == 'country' %}selected{% endif %}>Country</option>
+        <option value="duration" {% if cluster_by == 'duration' %}selected{% endif %}>Duration</option>
+        <option value="tag" {% if cluster_by == 'tag' %}selected{% endif %}>Custom Tags</option>
+      </select>
+    </div>
+    <div class="field" style="max-width:145px;">
+      <label for="v_year">Year</label>
+      <select id="v_year" name="year">
+        <option value="">All years</option>
+        {% for y in report.available_years %}
+          <option value="{{ y }}" {% if sel_year == (y|string) %}selected{% endif %}>{{ y }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div style="display:flex; gap:0.4rem;">
+      <button type="submit" class="btn-flat">Apply</button>
+      {% if sel_year %}
+        <a class="btn btn-secondary btn-flat" href="{{ base }}/vacations?year_mode={{ year_mode }}&amp;cluster_by={{ cluster_by }}">Reset</a>
+      {% endif %}
+    </div>
+  </form>
+</div>
+
+{% if report.total_trips > 0 %}
+{# KPI Strip #}
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Total Vacation Spend</div>
+    <div class="kpi-value">€{{ report.total_spend_eur | money }}</div>
+    <div class="kpi-sub">
+      {% if year_mode == 'trip_year' %}Accrual by travel year{% else %}Cashflow by payment year{% endif %}
+      {% if report.cross_year_trips > 0 %} · {{ report.cross_year_trips }} cross-year{% endif %}
+    </div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Trips &amp; Days</div>
+    <div class="kpi-value">{{ report.total_trips }} <span class="muted" style="font-size:0.9rem; font-weight:600;">· {{ report.total_days }}d</span></div>
+    <div class="kpi-sub">Across {{ report.years | length }} year{% if report.years | length != 1 %}s{% endif %}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Average / Trip</div>
+    <div class="kpi-value">€{{ report.avg_per_trip_eur | money }}</div>
+    <div class="kpi-sub">All-in EUR equivalent</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Average / Day</div>
+    <div class="kpi-value">€{{ report.avg_per_day_eur | money }}</div>
+    <div class="kpi-sub">Total spend ÷ travel days</div>
+  </div>
+</div>
+
+{# Multi-Year Stacked Subcategory Visual #}
+{% if report.years and report.max_year_spend_eur > 0 %}
+<div class="card">
+  <div class="card-head" style="margin-bottom:0.6rem;">
+    <div>
+      <h2>Multi-Year Vacation Spend by Subcategory</h2>
+      <p class="muted" style="margin:0.12rem 0 0; font-size:0.79rem;">
+        {% if year_mode == 'trip_year' %}
+          Grouped by <strong>trip start year</strong> (flights booked in the prior year count toward the year you traveled).
+        {% else %}
+          Grouped by <strong>payment booking year</strong> (when money actually left your accounts).
+        {% endif %}
+      </p>
+    </div>
+  </div>
+
+  <div style="display:flex; flex-direction:column; gap:0.65rem; margin-top:0.5rem;">
+    {% for yr in report.years %}
+    {% set bar_pct = ((yr.total_eur / report.max_year_spend_eur) * 100) if (report.max_year_spend_eur > 0 and yr.total_eur > 0) else 0 %}
+    <div style="display:grid; grid-template-columns:56px minmax(0, 1fr) 115px; align-items:center; gap:0.75rem;">
+      <div style="font-weight:700; font-variant-numeric:tabular-nums;">{{ yr.year }}</div>
+      <div style="background:var(--bg-subtle); border-radius:999px; height:14px; overflow:hidden;">
+        {% if yr.segments %}
+        <div style="display:flex; width:{{ '%.1f'|format(bar_pct) }}%; height:100%; gap:1.5px;">
+          {% for seg in yr.segments %}
+          <div class="alloc-seg"
+               style="width:{{ seg.pct }}%; background:var(--c-{{ seg.color_idx }});"
+               data-tooltip="{{ yr.year }} · {{ seg.label }}: €{{ seg.value_eur | money }} ({{ seg.pct }}%)"></div>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+      <div class="num" style="font-weight:700; font-size:0.86rem;">€{{ yr.total_eur | money }}</div>
+    </div>
+    {% endfor %}
+  </div>
+
+  {% if report.subcategories %}
+  <div class="alloc-legend" style="margin-top:0.9rem;">
+    {% for sc in report.subcategories %}
+    <span class="alloc-legend-item">
+      <span class="swatch" style="background:var(--c-{{ report.subcategory_colors[sc] }});"></span>
+      <span>{{ sc }}</span>
+    </span>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+{# 3-Tab Detailed Breakdown #}
+<div data-tabs data-default-tab="trips">
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" role="tab" data-tab-target="trips">
+      Per Vacation <span class="tab-count">{{ report.trips | length }}</span>
+    </button>
+    <button type="button" class="tab-btn" role="tab" data-tab-target="yearly">
+      By Year &times; Subcategory <span class="tab-count">{{ report.years | length }}</span>
+    </button>
+    <button type="button" class="tab-btn" role="tab" data-tab-target="clusters">
+      Clusters ({{ cluster_by | replace('_', ' ') | title }}) <span class="tab-count">{{ report.clusters | length }}</span>
+    </button>
+  </div>
+
+  {# TAB 1: PER VACATION #}
+  <div data-tab-panel="trips">
+    <div class="card card-flush">
+      <div class="table-wrap">
+        <table class="table-compact">
+          <thead>
+            <tr>
+              <th>Vacation</th>
+              <th>Dates</th>
+              <th>Clusters</th>
+              <th>Booking vs. On-Trip</th>
+              <th class="num">Total (EUR)</th>
+              <th class="num">€ / Day</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for t in report.trips %}
+            <tr>
+              <td>
+                <strong>{{ t.name }}</strong>
+                {% if t.destination or t.country %}
+                  <div class="muted" style="font-size:0.76rem;">
+                    {{ [t.destination, t.country] | select | join(', ') }}
+                  </div>
+                {% endif %}
+                {% if t.by_subcategory_eur %}
+                  <div class="muted" style="font-size:0.74rem; margin-top:0.18rem;">
+                    {% for sc, val in t.by_subcategory_eur.items() %}
+                      {% if loop.index <= 3 %}{{ sc }} €{{ val | money }}{% if not loop.last and loop.index < 3 %} · {% endif %}{% endif %}
+                    {% endfor %}
+                  </div>
+                {% endif %}
+              </td>
+              <td style="white-space:nowrap;">
+                <div>{{ t.start_date }} &rarr; {{ t.end_date }}</div>
+                <div class="muted" style="font-size:0.75rem;">
+                  {{ t.duration_days }}d{% if t.travelers_count > 1 %} · {{ t.travelers_count }} people{% endif %}
+                </div>
+              </td>
+              <td>
+                <div style="display:flex; gap:0.25rem; flex-wrap:wrap;">
+                  {% if t.trip_type %}<span class="pill pill-accent">{{ t.trip_type }}</span>{% endif %}
+                  {% if t.region %}<span class="pill pill-muted">{{ t.region }}</span>{% endif %}
+                  {% for tg in t.tags[:3] %}<span class="pill pill-muted">#{{ tg }}</span>{% endfor %}
+                </div>
+              </td>
+              <td style="font-size:0.78rem;">
+                {% if t.tx_count > 0 %}
+                  <div>
+                    {% if t.pre_trip_eur != 0 %}Pre: <strong>€{{ t.pre_trip_eur | money }}</strong>{% endif %}
+                    {% if t.pre_trip_eur != 0 and t.on_trip_eur != 0 %} · {% endif %}
+                    {% if t.on_trip_eur != 0 %}On-trip: <strong>€{{ t.on_trip_eur | money }}</strong>{% endif %}
+                    {% if t.post_trip_eur != 0 %} · Post: €{{ t.post_trip_eur | money }}{% endif %}
+                  </div>
+                  {% if t.payment_years | length > 1 %}
+                    <span class="pill pill-warn" style="margin-top:0.2rem;">Paid across {{ t.payment_years | join(' & ') }}</span>
+                  {% endif %}
+                {% else %}
+                  <span class="muted">No linked txs yet</span>
+                {% endif %}
+              </td>
+              <td class="num">
+                <strong>€{{ t.total_eur | money }}</strong>
+                {% for ccy, amt in t.unconverted_native.items() %}
+                  <div class="muted" style="font-size:0.72rem;">+ {{ amt | money }} {{ ccy }}</div>
+                {% endfor %}
+              </td>
+              <td class="num">
+                <strong>€{{ t.cost_per_day_eur | money }}</strong>
+                {% if t.travelers_count > 1 %}
+                  <div class="muted" style="font-size:0.73rem;">€{{ t.cost_per_person_day_eur | money }}/p</div>
+                {% endif %}
+              </td>
+              <td style="white-space:nowrap;">
+                <a class="btn btn-secondary btn-sm" href="{{ base }}/transactions?trip_id={{ t.trip_id }}">{{ t.tx_count }} tx{% if t.tx_count != 1 %}s{% endif %}</a>
+                <form method="post" action="{{ base }}/vacations/trips/{{ t.trip_id }}/archive" style="display:inline; margin:0;">
+                  <button type="submit" class="btn-ghost btn-sm" title="Archive trip">Archive</button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  {# TAB 2: YEAR x SUBCATEGORY MATRIX #}
+  <div data-tab-panel="yearly" hidden>
+    <div class="card card-flush">
+      <div class="table-wrap">
+        <table class="table-compact">
+          <thead>
+            <tr>
+              <th>Year</th>
+              <th class="num">Trips</th>
+              <th class="num">Days</th>
+              {% for sc in report.subcategories %}
+                <th class="num">{{ sc }}</th>
+              {% endfor %}
+              <th class="num">Total (EUR)</th>
+              <th class="num">€ / Day</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for yr in report.years %}
+            <tr>
+              <td><strong>{{ yr.year }}</strong></td>
+              <td class="num">{{ yr.trip_count }}</td>
+              <td class="num muted">{{ yr.total_days }}d</td>
+              {% for sc in report.subcategories %}
+                {% set v = yr.by_subcategory_eur.get(sc, 0) %}
+                <td class="num">{% if v != 0 %}{{ v | money }}{% else %}<span class="muted">—</span>{% endif %}</td>
+              {% endfor %}
+              <td class="num"><strong>€{{ yr.total_eur | money }}</strong></td>
+              <td class="num muted">€{{ yr.cost_per_day_eur | money }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  {# TAB 3: CLUSTERS #}
+  <div data-tab-panel="clusters" hidden>
+    <div class="card">
+      <div class="card-head" style="margin-bottom:0.4rem;">
+        <h2>Share by {{ cluster_by | replace('_', ' ') | title }}</h2>
+      </div>
+      <div class="alloc-bar" style="height:12px; margin-top:0.4rem;">
+        {% for cl in report.clusters %}
+          {% if cl.share_pct > 0 %}
+          <div class="alloc-seg"
+               style="width:{{ cl.share_pct }}%; background:var(--c-{{ cl.color_idx }});"
+               data-tooltip="{{ cl.label }}: €{{ cl.total_eur | money }} ({{ cl.share_pct }}%)"></div>
+          {% endif %}
+        {% endfor %}
+      </div>
+      <div class="alloc-legend">
+        {% for cl in report.clusters %}
+        <span class="alloc-legend-item">
+          <span class="swatch" style="background:var(--c-{{ cl.color_idx }});"></span>
+          <span>{{ cl.label }}</span>
+          <strong style="color:var(--text);">{{ cl.share_pct }}%</strong>
+        </span>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="card card-flush">
+      <div class="table-wrap">
+        <table class="table-compact">
+          <thead>
+            <tr>
+              <th>Cluster</th>
+              <th class="num">Trips</th>
+              <th class="num">Days</th>
+              <th class="num">Total (EUR)</th>
+              <th class="num">Share</th>
+              <th class="num">Avg / Trip</th>
+              <th class="num">Avg / Day</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for cl in report.clusters %}
+            <tr>
+              <td>
+                <span class="swatch" style="background:var(--c-{{ cl.color_idx }}); margin-right:0.4rem;"></span>
+                <strong>{{ cl.label }}</strong>
+              </td>
+              <td class="num">{{ cl.trip_count }}</td>
+              <td class="num muted">{{ cl.total_days }}d</td>
+              <td class="num"><strong>€{{ cl.total_eur | money }}</strong></td>
+              <td class="num muted">{{ cl.share_pct }}%</td>
+              <td class="num">€{{ cl.avg_per_trip_eur | money }}</td>
+              <td class="num muted">€{{ cl.avg_per_day_eur | money }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+{% else %}
+<div class="card empty-state">
+  <strong>No vacations tracked yet</strong>
+  <p class="muted" style="max-width:520px; margin:0.4rem auto 1rem;">
+    Create your first trip below — or let your AI agent auto-detect past vacations from foreign-currency bursts, airline/hotel bookings, and Gmail confirmations via the first-class <code>upsert_trip</code> &amp; <code>classify_transactions(trip_id=...)</code> MCP/REST API.
+  </p>
+  <div style="display:flex; gap:0.55rem; justify-content:center; flex-wrap:wrap;">
+    <button type="button" class="btn-flat" data-open-modal="trip-modal">+ Create First Trip</button>
+    {% if not has_vacation_categories %}
+    <form method="post" action="{{ base }}/vacations/seed-categories" style="margin:0;">
+      <button type="submit" class="btn-secondary btn-flat">Seed Vacation Subcategories</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
+{# Create / Update Trip Modal #}
+<div class="modal-backdrop" id="trip-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="trip-modal-title">
+    <div class="modal-head">
+      <h2 id="trip-modal-title">New / Update Vacation</h2>
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+    </div>
+    <form method="post" action="{{ base }}/vacations/trips">
+      <label for="tr_name">Vacation Name</label>
+      <input id="tr_name" name="name" placeholder="e.g. Japan Cherry Blossom 2026" required>
+
+      <div class="grid" style="margin-bottom:0; gap:0.75rem;">
+        <div>
+          <label for="tr_start">Start Date</label>
+          <input id="tr_start" name="start_date" type="date" required>
+        </div>
+        <div>
+          <label for="tr_end">End Date</label>
+          <input id="tr_end" name="end_date" type="date" required>
+        </div>
+      </div>
+
+      <div class="grid" style="margin-bottom:0; gap:0.75rem;">
+        <div>
+          <label for="tr_dest">Destination</label>
+          <input id="tr_dest" name="destination" placeholder="e.g. Tokyo &amp; Kyoto">
+        </div>
+        <div>
+          <label for="tr_country">Country</label>
+          <input id="tr_country" name="country" placeholder="e.g. Japan">
+        </div>
+      </div>
+
+      <div class="grid" style="margin-bottom:0; gap:0.75rem;">
+        <div>
+          <label for="tr_region">Region (for clustering)</label>
+          <input id="tr_region" name="region" placeholder="e.g. Asia, Alps, Europe">
+        </div>
+        <div>
+          <label for="tr_type">Trip Type (for clustering)</label>
+          <input id="tr_type" name="trip_type" placeholder="e.g. ski, beach, city, roadtrip, long-haul">
+        </div>
+      </div>
+
+      <div class="grid" style="margin-bottom:0; gap:0.75rem;">
+        <div>
+          <label for="tr_travelers">Travelers</label>
+          <input id="tr_travelers" name="travelers_count" type="number" min="1" max="50" value="2">
+        </div>
+        <div>
+          <label for="tr_tags">Tags (comma or space separated)</label>
+          <input id="tr_tags" name="tags" placeholder="e.g. family, spring, school-holidays">
+        </div>
+      </div>
+
+      <details class="advanced">
+        <summary>Optional: Custom Slug &amp; Notes</summary>
+        <label for="tr_slug">Slug (auto-generated from name if blank; reusing an existing slug updates that trip)</label>
+        <input id="tr_slug" name="slug" placeholder="e.g. 2026-japan">
+        <label for="tr_notes">Notes</label>
+        <textarea id="tr_notes" name="notes" rows="2" placeholder="Optional trip notes"></textarea>
+      </details>
+
+      <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
+        <button type="button" class="btn-secondary btn-flat" data-close-modal>Cancel</button>
+        <button type="submit" class="btn-flat">Save Vacation</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}

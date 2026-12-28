@@ -1,0 +1,188 @@
+{% extends "base.html" %}
+{% block title %}Transactions{% endblock %}
+{% block content %}
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Transactions</h1>
+    <p class="page-subtitle">Search, filter, and inspect every bank, card, and cash movement across your accounts.</p>
+  </div>
+</div>
+
+{# Filter Bar #}
+{% set has_extra_filters = sel_acct or sel_trip or sel_dir or sel_cls or date_from or date_to %}
+<div class="card" style="padding:0.95rem 1.15rem;">
+  <form method="get" action="{{ base }}/transactions">
+    <div style="display:flex; gap:0.55rem; align-items:center;">
+      <input id="tx_q" name="q" type="search" value="{{ q }}" placeholder="Search counterparty, description, merchant..." aria-label="Search transactions" style="flex:1;">
+      <button type="submit" class="btn-flat">Search</button>
+      {% if q or has_extra_filters %}
+        <a class="btn btn-secondary btn-flat" href="{{ base }}/transactions">Reset</a>
+      {% endif %}
+    </div>
+    <details class="advanced" style="margin-top:0.65rem;" {% if has_extra_filters %}open{% endif %}>
+      <summary>Filters{% if has_extra_filters %} (active){% endif %}</summary>
+      <div class="filter-bar" style="margin-top:0.65rem;">
+        <div class="field field-full">
+          <label for="tx_acct">Account</label>
+          <select id="tx_acct" name="account_id">
+            <option value="">All accounts</option>
+            {% for a in accounts %}
+              <option value="{{ a.id }}" {% if sel_acct == (a.id|string) %}selected{% endif %}>{{ a.alias }} ({{ a.tx_count }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% if trips %}
+        <div class="field field-full">
+          <label for="tx_trip">Vacation / Trip</label>
+          <select id="tx_trip" name="trip_id">
+            <option value="">All trips</option>
+            {% for tr in trips %}
+              <option value="{{ tr.id }}" {% if sel_trip == (tr.id|string) %}selected{% endif %}>{{ tr.name }} ({{ tr.start_date }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% endif %}
+        <div class="field" style="max-width:160px;">
+          <label for="tx_dir">Direction</label>
+          <select id="tx_dir" name="direction">
+            <option value="">All</option>
+            <option value="out" {% if sel_dir == 'out' %}selected{% endif %}>Outflows</option>
+            <option value="in" {% if sel_dir == 'in' %}selected{% endif %}>Inflows</option>
+          </select>
+        </div>
+        <div class="field" style="max-width:170px;">
+          <label for="tx_cls">Status</label>
+          <select id="tx_cls" name="classified">
+            <option value="">All</option>
+            <option value="no" {% if sel_cls == 'no' %}selected{% endif %}>Unclassified</option>
+            <option value="yes" {% if sel_cls == 'yes' %}selected{% endif %}>Classified</option>
+          </select>
+        </div>
+        <div class="field" style="max-width:160px;">
+          <label for="tx_from">From</label>
+          <input id="tx_from" name="date_from" type="date" value="{{ date_from }}">
+        </div>
+        <div class="field" style="max-width:160px;">
+          <label for="tx_to">To</label>
+          <input id="tx_to" name="date_to" type="date" value="{{ date_to }}">
+        </div>
+        <div>
+          <button type="submit" class="btn-flat">Apply Filters</button>
+        </div>
+      </div>
+    </details>
+  </form>
+</div>
+
+{# Cashflow KPI Strip for Current Selection #}
+{% if currency_summary %}
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Matching Transactions</div>
+    <div class="kpi-value">{{ "{:,}".format(total_count) }}</div>
+    <div class="kpi-sub">Page {{ page_num }} of {{ total_pages }}</div>
+  </div>
+  {% for cs in currency_summary[:3] %}
+  <div class="kpi-card">
+    <div class="kpi-label">Net Cashflow ({{ cs.currency }})</div>
+    <div class="kpi-value {% if cs.net >= 0 %}pos{% else %}neg{% endif %}">{{ cs.net | signed_money }} {{ cs.currency }}</div>
+    <div class="kpi-sub">
+      <span class="pos">+{{ cs.inflows | money }}</span> ·
+      <span class="neg">{{ cs.outflows | money }}</span>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{# Transactions Table (transforms into native mobile banking rows on <= 640px) #}
+<div class="card card-flush">
+  <div class="table-wrap">
+    <table class="table-compact tx-mobile-list">
+      <thead>
+        <tr>
+          <th>Date</th>
+          <th>Counterparty &amp; Description</th>
+          <th>Account</th>
+          <th>Category</th>
+          <th>Receipts</th>
+          <th class="num">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for t in txs %}
+        <tr>
+          <td class="muted tx-col-date" style="white-space:nowrap;">{{ t.booked_at | short_dt | truncate(10, True, '') }}</td>
+          <td class="tx-col-main" style="max-width:245px;">
+            <div style="font-weight:600; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{{ t.counterparty_name or t.merchant_raw or '—' }}</div>
+            {% if t.description %}
+              <div class="muted" style="font-size:0.77rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="{{ t.description }}">
+                {{ t.description[:120] }}
+              </div>
+            {% endif %}
+          </td>
+          <td class="tx-col-meta">
+            <span class="pill pill-muted">{{ t.account_alias }}</span>
+            {% for tb in (t.trip_badges or []) %}
+              <a class="pill pill-accent only-mobile" href="{{ base }}/transactions?trip_id={{ tb.id }}">{{ tb.name }}</a>
+            {% endfor %}
+            {% if t.evidence_count > 0 %}
+              <a class="pill pill-ok only-mobile" href="{{ base }}/inspector/tx/{{ t.id }}">{{ t.evidence_count }} receipt{% if t.evidence_count != 1 %}s{% endif %}</a>
+            {% endif %}
+          </td>
+          <td class="tx-col-hide-sm">
+            {% if t.category_labels %}
+              {% for cat in t.category_labels[:3] %}
+                <span class="pill pill-accent">{{ cat }}</span>
+              {% endfor %}
+            {% else %}
+              <span class="pill pill-warn">Unclassified</span>
+            {% endif %}
+            {% for tb in (t.trip_badges or []) %}
+              <a class="pill pill-ok" href="{{ base }}/transactions?trip_id={{ tb.id }}" title="Vacation / Trip">{{ tb.name }}</a>
+            {% endfor %}
+          </td>
+          <td class="tx-col-hide-sm" style="white-space:nowrap;">
+            {% if t.evidence_count > 0 %}
+              <a class="pill pill-ok" href="{{ base }}/inspector/tx/{{ t.id }}">{{ t.evidence_count }} receipt{% if t.evidence_count != 1 %}s{% endif %}</a>
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td class="num tx-col-amount">
+            <strong class="{% if t.amount >= 0 %}pos{% else %}neg{% endif %}">
+              {{ t.amount | signed_money }} {{ t.currency }}
+            </strong>
+          </td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="6" class="empty-state">
+            <strong>No transactions match your filters</strong>
+            Try clearing your search query or adjusting the date range.
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if total_count > 0 %}
+  {% set qs_base = "q=" ~ (q|urlencode) ~ "&account_id=" ~ (sel_acct|urlencode) ~ "&trip_id=" ~ (sel_trip|urlencode) ~ "&direction=" ~ (sel_dir|urlencode) ~ "&classified=" ~ (sel_cls|urlencode) ~ "&date_from=" ~ (date_from|urlencode) ~ "&date_to=" ~ (date_to|urlencode) %}
+  <div class="pagination">
+    <span>
+      Showing {{ ((page_num - 1) * per_page) + 1 }}–{{ [page_num * per_page, total_count] | min }} of {{ "{:,}".format(total_count) }}
+    </span>
+    <div class="pagination-btns">
+      {% if page_num > 1 %}
+        <a class="btn btn-secondary btn-sm" href="{{ base }}/transactions?{{ qs_base }}&amp;page_num={{ page_num - 1 }}">&larr; Previous</a>
+      {% endif %}
+      {% if page_num < total_pages %}
+        <a class="btn btn-secondary btn-sm" href="{{ base }}/transactions?{{ qs_base }}&amp;page_num={{ page_num + 1 }}">Next &rarr;</a>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

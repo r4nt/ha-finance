@@ -7,8 +7,10 @@ self-contained package (app/connectors/<provider>/) and mount dynamically via Re
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import csv
 import io
+import json
 import re
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
@@ -44,12 +46,24 @@ from app.connectors.trade_republic.pdf_parser import (
     parse_trade_republic_pdf,
 )
 from app.db.repositories import IngestorRepository
-from app.domain.models import AccountType, AuthState, CanonicalAccount, CanonicalBrokerageEvent
+from app.domain.models import (
+    AccountType,
+    AuthState,
+    CanonicalAccount,
+    CanonicalBrokerageEvent,
+    ClassificationRuleUpsertRequest,
+    FlowType,
+    RuleDirection,
+    StaticMatchRunRequest,
+    StaticStage,
+    TripUpsertRequest,
+)
 from app.evidence.kv_store import EvidenceKVStore
 from app.fx.bundesbank import SUPPORTED_FX_CURRENCIES, BundesbankFxStore, FxRateError
 from app.ledger.fifo import FifoLedgerReport, compute_fifo_ledger
 from app.ledger.irr import IrrVsFifoReport, IrrVsFifoRow, compute_irr_vs_fifo
 from app.ledger.tax_pdf import render_anlage_kap_pdf
+from app.ledger.trips import ClusterBy, YearMode, compute_trip_analytics
 from app.scheduler.runner import SyncOrchestrator
 from app.security.auth import (
     ensure_ingress_origin,
@@ -67,6 +81,12 @@ from app.security.vault import AgentTokenManager, VaultError
 APP_DIR = Path(__file__).resolve().parents[1]
 TEMPLATES_DIR = APP_DIR / "templates"
 CONNECTORS_DIR = APP_DIR / "connectors"
+STATIC_DIR = APP_DIR / "static"
+
+_STATIC_ASSETS: dict[str, str] = {
+    "app.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+}
 
 _CARD_TEMPLATE_RE = re.compile(r"\A[a-z0-9_]+/reauth_card\.html\Z")
 _GMAIL_ID_RE = re.compile(r"\A[A-Za-z0-9]{1,64}\Z", re.ASCII)
@@ -84,9 +104,77 @@ _SAFE_DOWNLOAD_MIMES: frozenset[str] = frozenset(
 )
 _MAX_VAULT_UPLOAD_FILES = 20
 _INGRESS_CSP = (
-    "default-src 'self'; script-src 'none'; style-src 'unsafe-inline'; "
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
 )
+
+
+def _fmt_money(val: Any, decimals: int = 2) -> str:
+    if val is None or val == "":
+        return "—"
+    try:
+        num = Decimal(str(val))
+    except Exception:
+        return str(val)
+    return f"{num:,.{decimals}f}"
+
+
+def _fmt_signed_money(val: Any, decimals: int = 2) -> str:
+    if val is None or val == "":
+        return "—"
+    try:
+        num = Decimal(str(val))
+    except Exception:
+        return str(val)
+    sign = "+" if num > 0 else ""
+    return f"{sign}{num:,.{decimals}f}"
+
+
+def _fmt_qty(val: Any) -> str:
+    if val is None or val == "":
+        return "—"
+    try:
+        num = Decimal(str(val))
+    except Exception:
+        return str(val)
+    txt = f"{num:,.4f}".rstrip("0").rstrip(".")
+    return txt or "0"
+
+
+def _fmt_short_dt(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d %H:%M")
+    if isinstance(val, date):
+        return val.isoformat()
+    s = str(val)
+    return s[:16].replace("T", " ")
+
+
+def _provider_monogram(provider: str | None, institution: str | None = None) -> str:
+    label = (institution or provider or "?").strip()
+    low = label.lower()
+    if "comdirect" in low:
+        return "CD"
+    if "dkb" in low:
+        return "DKB"
+    if "trade republic" in low or "trade_republic" in low:
+        return "TR"
+    if "schwab" in low:
+        return "CS"
+    if "paypal" in low:
+        return "PP"
+    if "gmail" in low:
+        return "GM"
+    if "fints" in low:
+        return "FT"
+    if "banking4" in low:
+        return "B4"
+    parts = [p for p in re.split(r"[\s_\-]+", label) if p]
+    if len(parts) >= 2:
+        return (parts[0][0] + parts[1][0]).upper()
+    return label[:2].upper() or "?"
 
 
 def _apply_security_headers(resp: Response) -> Response:
@@ -331,14 +419,29 @@ def create_ingress_app(
         loader=ChoiceLoader([FileSystemLoader(TEMPLATES_DIR), DictLoader(card_sources)]),
         autoescape=True,
     )
+    jinja_env.filters["money"] = _fmt_money
+    jinja_env.filters["signed_money"] = _fmt_signed_money
+    jinja_env.filters["qty"] = _fmt_qty
+    jinja_env.filters["short_dt"] = _fmt_short_dt
+    jinja_env.globals["monogram"] = _provider_monogram
     templates = Jinja2Templates(env=jinja_env)
 
     app = FastAPI(
-        title="ha-finance Ingress Admin UI", version="0.3.0", docs_url=None, redoc_url=None
+        title="ha-finance Ingress Admin UI", version="0.4.0", docs_url=None, redoc_url=None
     )
     app.state.templates = templates
     app.add_middleware(_IngressSecurityMiddleware, settings=settings)
     install_reauth_error_handlers(app)
+
+    @app.get("/static/{asset_name}")
+    async def serve_static_asset(asset_name: str) -> Response:
+        media_type = _STATIC_ASSETS.get(asset_name)
+        if media_type is None:
+            raise HTTPException(status_code=404, detail="Static asset not found")
+        asset_path = (STATIC_DIR / asset_name).resolve()
+        if not asset_path.is_relative_to(STATIC_DIR.resolve()) or not asset_path.is_file():
+            raise HTTPException(status_code=404, detail="Static asset not found")
+        return Response(content=asset_path.read_bytes(), media_type=media_type)
 
     mounted_plugins = list(reauth_plugins)
     for plugin in mounted_plugins:
@@ -406,36 +509,107 @@ def create_ingress_app(
         }
         eur_summary: dict[str, Any] | None = None
         totals = dash.get("totals_by_currency") or []
-        if len(totals) > 1 or any(t["currency"] != "EUR" for t in totals):
+        if len(totals) > 0:
             try:
                 fx_today = date.today()
                 cash_eur = Decimal("0")
                 brok_eur = Decimal("0")
+                cost_eur = Decimal("0")
+                has_cost = False
                 fx_notes: list[str] = []
                 all_converted = True
                 for t in totals:
                     ccy = str(t["currency"]).upper()
                     c_val = Decimal(str(t["cash_total"]))
                     b_val = Decimal(str(t["brokerage_total"]))
+                    cb_val = Decimal(str(t.get("brokerage_cost_basis") or "0"))
+                    if cb_val > 0:
+                        has_cost = True
                     if ccy == "EUR":
                         cash_eur += c_val
                         brok_eur += b_val
+                        cost_eur += cb_val
                     elif ccy in SUPPORTED_FX_CURRENCIES and active_fx_store.get_cache_info(ccy):
                         rate, fx_d = active_fx_store.lookup_rate(ccy, fx_today)
                         cash_eur += c_val / rate
                         brok_eur += b_val / rate
+                        cost_eur += cb_val / rate
                         fx_notes.append(f"1 EUR = {rate} {ccy} ({fx_d})")
                     else:
                         all_converted = False
                 if all_converted:
+                    combined = cash_eur + brok_eur
+                    abs_tot = abs(cash_eur) + abs(brok_eur)
+                    cash_pct = (
+                        float((max(cash_eur, Decimal("0")) / abs_tot) * Decimal("100"))
+                        if abs_tot > 0
+                        else 0.0
+                    )
+                    brok_pct = max(0.0, 100.0 - cash_pct) if abs_tot > 0 else 0.0
+                    # Only include accounts that reported cost basis > 0 in unrealized P&L
+                    priced_mv_eur = Decimal("0")
+                    priced_cb_eur = Decimal("0")
+                    for acct in dash.get("accounts") or []:
+                        if not acct.get("is_tracked"):
+                            continue
+                        pv = acct.get("portfolio_value")
+                        pcb = acct.get("portfolio_cost_basis")
+                        if pv is not None and pcb is not None and Decimal(str(pcb)) > 0:
+                            pccy = str(acct.get("portfolio_currency") or acct["currency"]).upper()
+                            prate = Decimal("1")
+                            if pccy != "EUR" and pccy in SUPPORTED_FX_CURRENCIES:
+                                prate, _ = active_fx_store.lookup_rate(pccy, fx_today)
+                            priced_mv_eur += Decimal(str(pv)) / prate
+                            priced_cb_eur += Decimal(str(pcb)) / prate
+                    unreal_eur = (priced_mv_eur - priced_cb_eur) if priced_cb_eur > 0 else None
+                    unreal_pct = (
+                        float((unreal_eur / priced_cb_eur) * Decimal("100"))
+                        if unreal_eur is not None and priced_cb_eur > 0
+                        else None
+                    )
                     eur_summary = {
                         "cash_eur": cash_eur.quantize(Decimal("0.01")),
                         "brokerage_eur": brok_eur.quantize(Decimal("0.01")),
-                        "combined_eur": (cash_eur + brok_eur).quantize(Decimal("0.01")),
-                        "fx_note": ", ".join(fx_notes),
+                        "combined_eur": combined.quantize(Decimal("0.01")),
+                        "cost_basis_eur": (
+                            priced_cb_eur.quantize(Decimal("0.01")) if has_cost else None
+                        ),
+                        "unrealized_eur": (
+                            unreal_eur.quantize(Decimal("0.01")) if unreal_eur is not None else None
+                        ),
+                        "unrealized_pct": unreal_pct,
+                        "cash_pct": round(cash_pct, 1),
+                        "brokerage_pct": round(brok_pct, 1),
+                        "fx_note": ", ".join(fx_notes) if fx_notes else "Native EUR",
                     }
             except FxRateError:
                 eur_summary = None
+
+        # Group accounts for clean wealth-app display
+        cash_accounts: list[dict[str, Any]] = []
+        card_accounts: list[dict[str, Any]] = []
+        brokerage_accounts: list[dict[str, Any]] = []
+        untracked_accounts: list[dict[str, Any]] = []
+        for a in dash.get("accounts") or []:
+            if not a.get("is_tracked"):
+                untracked_accounts.append(a)
+                continue
+            atype = str(a.get("account_type") or "").lower()
+            if atype == "credit_card":
+                card_accounts.append(a)
+            elif atype == "brokerage" or (
+                a.get("portfolio_value") is not None and int(a.get("position_count") or 0) > 0
+            ):
+                brokerage_accounts.append(a)
+            else:
+                cash_accounts.append(a)
+
+        needs_attention_count = sum(
+            1 for st in auth_statuses if st.state not in {AuthState.OK, AuthState.NOT_CONFIGURED}
+        )
+        has_recent_error = any(
+            r.get("status") not in {"ok", "running"} for r in (dash.get("sync_runs") or [])[:5]
+        )
 
         return templates.TemplateResponse(
             request,
@@ -445,7 +619,13 @@ def create_ingress_app(
                 "page": "dashboard",
                 "dash": dash,
                 "eur_summary": eur_summary,
+                "cash_accounts": cash_accounts,
+                "card_accounts": card_accounts,
+                "brokerage_accounts": brokerage_accounts,
+                "untracked_accounts": untracked_accounts,
                 "auth_statuses": auth_statuses,
+                "needs_attention_count": needs_attention_count,
+                "has_recent_error": has_recent_error,
                 "plugins": plugins_ctx,
                 "sync_providers": [
                     p
@@ -464,7 +644,7 @@ def create_ingress_app(
     async def refresh_live_prices(
         request: Request, next_path: str = Form(default="/")
     ) -> RedirectResponse:
-        dest = next_path if next_path in {"/", "/inspector"} else "/"
+        dest = next_path if next_path in {"/", "/inspector", "/fifo"} else "/"
         try:
             res = await orchestrator.refresh_live_prices(force=True)
         except Exception as exc:
@@ -537,6 +717,13 @@ def create_ingress_app(
         plugin_cards = [
             (p.card_template, {p.provider_name: p.card_context()}) for p in mounted_plugins
         ]
+        auth_statuses = await orchestrator.collect_auth_statuses()
+        configured_providers = {
+            st.provider for st in auth_statuses if st.state != AuthState.NOT_CONFIGURED
+        }
+        needs_attention_count = sum(
+            1 for st in auth_statuses if st.state not in {AuthState.OK, AuthState.NOT_CONFIGURED}
+        )
         tr_pending = any(
             bool(ctx.get("trade_republic", {}).get("status", {}).get("pending_2fa"))
             for _, ctx in plugin_cards
@@ -556,6 +743,13 @@ def create_ingress_app(
                 "base": base,
                 "page": "reauth",
                 "plugin_cards": plugin_cards,
+                "auth_statuses": auth_statuses,
+                "needs_attention_count": needs_attention_count,
+                "sync_providers": [
+                    p
+                    for p in orchestrator.available_providers()
+                    if p not in {"trade_republic", "comdirect"} and p in configured_providers
+                ],
                 "accounts_by_provider": await ingestor_repo.list_accounts_by_provider(),
                 "auto_refresh": (
                     orchestrator.is_sync_running or tr_pending or cd_pending or fints_pending
@@ -569,18 +763,486 @@ def create_ingress_app(
     async def inspector_page(
         request: Request, msg: str | None = None, err: str | None = None
     ) -> HTMLResponse:
-        brokerage = await ingestor_repo.get_brokerage_inspector_data(limit=100)
+        brokerage = await ingestor_repo.get_brokerage_inspector_data(limit=150)
+        positions = brokerage.get("positions") or []
+        fx_today = date.today()
+        total_mv_eur = Decimal("0")
+        priced_mv_eur = Decimal("0")
+        total_cb_eur = Decimal("0")
+        has_all_eur = True
+        alloc_items: list[dict[str, Any]] = []
+        for p in positions:
+            ccy = str(p.get("currency") or "EUR").upper()
+            mv = (
+                Decimal(str(p["market_value"]))
+                if p.get("market_value") is not None
+                else (Decimal(str(p["cost_basis"])) if p.get("cost_basis") is not None else None)
+            )
+            cb = Decimal(str(p["cost_basis"])) if p.get("cost_basis") is not None else None
+            rate = Decimal("1")
+            if ccy != "EUR":
+                if ccy in SUPPORTED_FX_CURRENCIES and active_fx_store.get_cache_info(ccy):
+                    try:
+                        rate, _ = active_fx_store.lookup_rate(ccy, fx_today)
+                    except FxRateError:
+                        has_all_eur = False
+                else:
+                    has_all_eur = False
+            if mv is not None and has_all_eur:
+                mv_eur = mv / rate
+                total_mv_eur += mv_eur
+                if cb is not None and cb > 0:
+                    total_cb_eur += cb / rate
+                    priced_mv_eur += mv_eur
+                alloc_items.append(
+                    {
+                        "label": str(p.get("name") or p.get("security_key") or "Security"),
+                        "sub": str(p.get("account_alias") or ""),
+                        "value_eur": mv_eur,
+                    }
+                )
+
+        allocation_bar: list[dict[str, Any]] = []
+        if has_all_eur and total_mv_eur > 0 and alloc_items:
+            alloc_items.sort(key=lambda x: x["value_eur"], reverse=True)
+            top = alloc_items[:6]
+            if len(alloc_items) > 6:
+                other_val = sum((x["value_eur"] for x in alloc_items[6:]), Decimal("0"))
+                top.append({"label": "Other holdings", "sub": "", "value_eur": other_val})
+            for idx, item in enumerate(top):
+                pct = float((item["value_eur"] / total_mv_eur) * Decimal("100"))
+                allocation_bar.append(
+                    {
+                        "label": item["label"],
+                        "value_eur": item["value_eur"].quantize(Decimal("0.01")),
+                        "pct": round(pct, 1),
+                        "color_idx": (idx % 7) + 1,
+                    }
+                )
+
+        portfolio_kpis: dict[str, Any] | None = None
+        if has_all_eur and positions:
+            unreal = priced_mv_eur - total_cb_eur
+            unreal_pct = (
+                float((unreal / total_cb_eur) * Decimal("100")) if total_cb_eur > 0 else None
+            )
+            portfolio_kpis = {
+                "market_value_eur": total_mv_eur.quantize(Decimal("0.01")),
+                "cost_basis_eur": total_cb_eur.quantize(Decimal("0.01")),
+                "unrealized_eur": unreal.quantize(Decimal("0.01")),
+                "unrealized_pct": unreal_pct,
+                "positions_count": len(positions),
+            }
+
         return templates.TemplateResponse(
             request,
             "inspector.html",
             {
                 "base": _base_path(request),
                 "page": "inspector",
-                "recent_transactions": await ingestor_repo.get_recent_transactions(limit=50),
+                "portfolio_kpis": portfolio_kpis,
+                "allocation_bar": allocation_bar,
+                "recent_transactions": await ingestor_repo.get_recent_transactions(limit=25),
                 "msg": clean_banner(msg),
                 "err": clean_banner(err),
                 **brokerage,
             },
+        )
+
+    @app.get("/transactions", response_class=HTMLResponse)
+    async def transactions_page(
+        request: Request,
+        q: str | None = None,
+        account_id: str | None = None,
+        trip_id: str | None = None,
+        direction: str | None = None,
+        classified: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        page_num: int = 1,
+        msg: str | None = None,
+        err: str | None = None,
+    ) -> HTMLResponse:
+        clean_q = (q or "").strip() or None
+        parsed_acct: UUID | None = None
+        sel_acct = (account_id or "").strip()
+        if sel_acct:
+            try:
+                parsed_acct = UUID(sel_acct)
+            except ValueError:
+                sel_acct = ""
+        parsed_trip: UUID | None = None
+        sel_trip = (trip_id or "").strip()
+        if sel_trip:
+            try:
+                parsed_trip = UUID(sel_trip)
+            except ValueError:
+                sel_trip = ""
+        clean_dir = direction if direction in {"in", "out"} else None
+        clean_cls = classified if classified in {"yes", "no"} else None
+        parsed_from: date | None = None
+        parsed_to: date | None = None
+        if date_from:
+            try:
+                parsed_from = date.fromisoformat(date_from.strip())
+            except ValueError:
+                parsed_from = None
+        if date_to:
+            try:
+                parsed_to = date.fromisoformat(date_to.strip())
+            except ValueError:
+                parsed_to = None
+
+        per_page = 50
+        cur_page = max(1, page_num)
+        res = await ingestor_repo.search_transactions(
+            query=clean_q,
+            account_id=parsed_acct,
+            trip_id=parsed_trip,
+            direction=clean_dir,
+            classified=clean_cls,
+            date_from=parsed_from,
+            date_to=parsed_to,
+            limit=per_page,
+            offset=(cur_page - 1) * per_page,
+        )
+        total_pages = max(1, (res["total_count"] + per_page - 1) // per_page)
+        if cur_page > total_pages:
+            cur_page = total_pages
+        return templates.TemplateResponse(
+            request,
+            "transactions.html",
+            {
+                "base": _base_path(request),
+                "page": "transactions",
+                "txs": res["items"],
+                "total_count": res["total_count"],
+                "currency_summary": res["currency_summary"],
+                "accounts": res["accounts"],
+                "trips": res["trips"],
+                "q": clean_q or "",
+                "sel_acct": sel_acct,
+                "sel_trip": sel_trip,
+                "sel_dir": clean_dir or "",
+                "sel_cls": clean_cls or "",
+                "date_from": parsed_from.isoformat() if parsed_from else "",
+                "date_to": parsed_to.isoformat() if parsed_to else "",
+                "page_num": cur_page,
+                "total_pages": total_pages,
+                "per_page": per_page,
+                "msg": clean_banner(msg),
+                "err": clean_banner(err),
+            },
+        )
+
+    @app.get("/vacations", response_class=HTMLResponse)
+    async def vacations_page(
+        request: Request,
+        year_mode: str = "trip_year",
+        cluster_by: str = "trip_type",
+        year: str | None = None,
+        msg: str | None = None,
+        err: str | None = None,
+    ) -> HTMLResponse:
+        clean_mode: YearMode = "payment_year" if year_mode == "payment_year" else "trip_year"
+        clean_cluster: ClusterBy = (
+            cluster_by  # type: ignore[assignment]
+            if cluster_by in {"trip_type", "region", "country", "duration", "tag"}
+            else "trip_type"
+        )
+        sel_year: int | None = None
+        if year and year.strip().isdigit():
+            sel_year = int(year.strip())
+
+        trips_rows, alloc_rows, has_vac_cats = await ingestor_repo.get_trips_and_spending_for_ui()
+        # Ensure ECB FX rates are cached for any supported non-EUR trip currencies
+        needed_fx: dict[str, date] = {}
+        for al in alloc_rows:
+            ccy = str(al.get("currency") or "EUR").strip().upper()
+            if ccy != "EUR" and ccy in SUPPORTED_FX_CURRENCIES:
+                bd = al["booked_at"]
+                dt = bd.date() if isinstance(bd, datetime) else date.fromisoformat(str(bd)[:10])
+                if ccy not in needed_fx or dt > needed_fx[ccy]:
+                    needed_fx[ccy] = dt
+        for ccy, max_dt in sorted(needed_fx.items()):
+            with contextlib.suppress(FxRateError):
+                await active_fx_store.ensure_loaded(ccy, max_needed_date=max_dt)
+
+        report = compute_trip_analytics(
+            trips_rows,
+            alloc_rows,
+            fx_lookup=active_fx_store.lookup_rate,
+            year_mode=clean_mode,
+            cluster_by=clean_cluster,
+            filter_year=sel_year,
+        )
+        return templates.TemplateResponse(
+            request,
+            "vacations.html",
+            {
+                "base": _base_path(request),
+                "page": "vacations",
+                "report": report,
+                "year_mode": clean_mode,
+                "cluster_by": clean_cluster,
+                "sel_year": str(sel_year) if sel_year is not None else "",
+                "has_vacation_categories": has_vac_cats,
+                "msg": clean_banner(msg),
+                "err": clean_banner(err),
+            },
+        )
+
+    @app.post("/vacations/trips")
+    async def upsert_vacation_trip(
+        request: Request,
+        name: str = Form(...),
+        slug: str = Form(default=""),
+        start_date: str = Form(...),
+        end_date: str = Form(...),
+        destination: str = Form(default=""),
+        country: str = Form(default=""),
+        region: str = Form(default=""),
+        trip_type: str = Form(default=""),
+        travelers_count: int = Form(default=1),
+        tags: str = Form(default=""),
+        notes: str = Form(default=""),
+    ) -> RedirectResponse:
+        clean_slug = slug.strip().lower()
+        if not clean_slug:
+            clean_slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")[:80]
+            if not clean_slug:
+                clean_slug = f"trip-{start_date.strip()}"
+        parsed_tags = [t.strip() for t in re.split(r"[,;\s]+", tags) if t.strip()]
+        try:
+            req = TripUpsertRequest(
+                slug=clean_slug,
+                name=name.strip(),
+                start_date=date.fromisoformat(start_date.strip()),
+                end_date=date.fromisoformat(end_date.strip()),
+                destination=destination,
+                country=country,
+                region=region,
+                trip_type=trip_type,
+                travelers_count=travelers_count,
+                tags=parsed_tags,
+                notes=notes,
+            )
+            saved = await ingestor_repo.upsert_trip_ui(req)
+        except Exception as exc:
+            return ingress_redirect(request, "/vacations", err=f"Could not save trip: {exc}")
+        return ingress_redirect(request, "/vacations", msg=f"Saved vacation '{saved['name']}'.")
+
+    @app.post("/vacations/trips/{trip_id}/archive")
+    async def archive_vacation_trip(request: Request, trip_id: UUID) -> RedirectResponse:
+        ok = await ingestor_repo.archive_trip_ui(trip_id)
+        if not ok:
+            return ingress_redirect(request, "/vacations", err="Trip not found.")
+        return ingress_redirect(request, "/vacations", msg="Trip archived.")
+
+    @app.post("/vacations/seed-categories")
+    async def seed_vacation_categories_route(request: Request) -> RedirectResponse:
+        created = await ingestor_repo.seed_vacation_categories()
+        return ingress_redirect(
+            request,
+            "/vacations",
+            msg=(
+                f"Created {created} Vacation subcategories under 'Vacation & Travel'."
+                if created
+                else "Vacation & Travel categories are already set up."
+            ),
+        )
+
+    @app.get("/rules", response_class=HTMLResponse)
+    async def rules_page(
+        request: Request,
+        preview: str | None = None,
+        msg: str | None = None,
+        err: str | None = None,
+    ) -> HTMLResponse:
+        rules = await ingestor_repo.list_rules_ui()
+        categories = await ingestor_repo.list_categories_ui()
+        unclassified_count = await ingestor_repo.get_unclassified_count()
+        accounts = (await ingestor_repo.get_dashboard_summary()).get("accounts") or []
+        dry_run_report: dict[str, Any] | None = None
+        if preview in {"1", "true", "yes"}:
+            with contextlib.suppress(FxRateError):
+                await active_fx_store.ensure_loaded("USD", max_needed_date=date.today())
+            dry_run_report = await ingestor_repo.run_static_matcher_ui(
+                StaticMatchRunRequest(dry_run=True, sample_limit=20),
+                fx_lookup=active_fx_store.lookup_rate,
+            )
+        return templates.TemplateResponse(
+            request,
+            "rules.html",
+            {
+                "base": _base_path(request),
+                "page": "rules",
+                "rules": rules,
+                "categories": categories,
+                "accounts": accounts,
+                "unclassified_count": unclassified_count,
+                "dry_run_report": dry_run_report,
+                "flow_types": [ft.value for ft in FlowType],
+                "msg": clean_banner(msg),
+                "err": clean_banner(err),
+            },
+        )
+
+    @app.post("/rules/seed-starter")
+    async def seed_starter_rules_route(request: Request) -> RedirectResponse:
+        res = await ingestor_repo.seed_starter_categories_and_rules()
+        return ingress_redirect(
+            request,
+            "/rules",
+            msg=(
+                f"Starter catalog ready: +{res['categories_created']} categories, "
+                f"+{res['rules_created']} built-in rules."
+            ),
+        )
+
+    @app.post("/rules/run")
+    async def run_static_matcher_route(
+        request: Request,
+        mode: str = Form(default="preview"),
+        days_window: int = Form(default=5),
+        stage_transfers: str | None = Form(default=None),
+        stage_paypal: str | None = Form(default=None),
+        stage_fx_wires: str | None = Form(default=None),
+        stage_rules: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        stages: list[StaticStage] = []
+        if stage_transfers:
+            stages.append("transfers")
+        if stage_paypal:
+            stages.append("paypal_passthrough")
+        if stage_fx_wires:
+            stages.append("fx_wires")
+        if stage_rules:
+            stages.append("rules")
+        if not stages:
+            stages = ["transfers", "paypal_passthrough", "fx_wires", "rules"]
+        if mode == "preview":
+            return ingress_redirect(request, "/rules?preview=1")
+        with contextlib.suppress(FxRateError):
+            await active_fx_store.ensure_loaded("USD", max_needed_date=date.today())
+        res = await ingestor_repo.run_static_matcher_ui(
+            StaticMatchRunRequest(
+                stages=stages,
+                days_window=max(1, min(days_window, 14)),
+                dry_run=False,
+            ),
+            fx_lookup=active_fx_store.lookup_rate,
+        )
+        matched = int(res["matched_transactions"])
+        if matched == 0:
+            return ingress_redirect(
+                request, "/rules", msg="Static matcher ran: 0 new transactions matched."
+            )
+        sc = res["stage_counts"]
+        detail = ", ".join(f"{k}={v}" for k, v in sc.items() if v)
+        return ingress_redirect(
+            request,
+            "/rules",
+            msg=(
+                f"Classified {matched} transaction(s) deterministically ({detail}). "
+                f"Rollback anytime on Agent & Audit."
+            ),
+        )
+
+    @app.post("/rules/upsert")
+    async def upsert_rule_route(
+        request: Request,
+        name: str = Form(...),
+        slug: str = Form(default=""),
+        priority: int = Form(default=100),
+        direction: str = Form(default="any"),
+        flow_type: str = Form(default="expense"),
+        category_id: str = Form(default=""),
+        provider: str = Form(default=""),
+        account_type: str = Form(default=""),
+        counterparty_regex: str = Form(default=""),
+        description_regex: str = Form(default=""),
+        full_text_regex: str = Form(default=""),
+        tags: str = Form(default=""),
+        note: str = Form(default=""),
+    ) -> RedirectResponse:
+        clean_slug = slug.strip().lower()
+        if not clean_slug:
+            clean_slug = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")[:80]
+            if not clean_slug:
+                clean_slug = "custom_rule"
+        parsed_tags = [t.strip() for t in re.split(r"[,;\s]+", tags) if t.strip()]
+        clean_dir: RuleDirection = (
+            direction  # type: ignore[assignment]
+            if direction in {"any", "in", "out"}
+            else "any"
+        )
+        try:
+            req = ClassificationRuleUpsertRequest(
+                slug=clean_slug,
+                name=name.strip(),
+                priority=priority,
+                direction=clean_dir,
+                flow_type=FlowType(flow_type.strip()),
+                category_id=UUID(category_id.strip()) if category_id.strip() else None,
+                provider=provider.strip() or None,
+                account_type=AccountType(account_type.strip()) if account_type.strip() else None,
+                counterparty_regex=counterparty_regex.strip() or None,
+                description_regex=description_regex.strip() or None,
+                full_text_regex=full_text_regex.strip() or None,
+                tags=parsed_tags,
+                note=note.strip() or None,
+            )
+            saved = await ingestor_repo.upsert_rule_ui(req)
+        except Exception as exc:
+            return ingress_redirect(request, "/rules", err=f"Invalid rule: {exc}")
+        return ingress_redirect(request, "/rules", msg=f"Saved static rule '{saved['name']}'.")
+
+    @app.post("/rules/{rule_id}/toggle")
+    async def toggle_rule_route(request: Request, rule_id: UUID) -> RedirectResponse:
+        await ingestor_repo.toggle_rule_ui(rule_id)
+        return ingress_redirect(request, "/rules", msg="Rule status updated.")
+
+    @app.post("/rules/{rule_id}/delete")
+    async def delete_rule_route(request: Request, rule_id: UUID) -> RedirectResponse:
+        await ingestor_repo.delete_rule_ui(rule_id)
+        return ingress_redirect(request, "/rules", msg="Rule deleted.")
+
+    @app.get("/rules/export.json")
+    async def export_portable_config_route() -> Response:
+        cfg = await ingestor_repo.export_portable_config()
+        raw = json.dumps(cfg, indent=2, ensure_ascii=False).encode("utf-8")
+        return Response(
+            content=raw,
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="ha_finance_rules_and_trips.json"'
+            },
+        )
+
+    @app.post("/rules/import")
+    async def import_portable_config_route(
+        request: Request, config_file: Annotated[UploadFile, File()]
+    ) -> RedirectResponse:
+        raw = await config_file.read(2 * 1024 * 1024 + 1)
+        if not raw or len(raw) > 2 * 1024 * 1024:
+            return ingress_redirect(
+                request, "/rules", err="Config JSON must be between 1B and 2MiB."
+            )
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Top-level JSON must be an object")
+            res = await ingestor_repo.import_portable_config(data)
+        except Exception as exc:
+            return ingress_redirect(request, "/rules", err=f"Config import failed: {exc}")
+        return ingress_redirect(
+            request,
+            "/rules",
+            msg=(
+                f"Imported {res['categories']} categories, {res['rules']} rules, "
+                f"and {res['trips']} trips."
+            ),
         )
 
     @app.get("/inspector/tx/{tx_id}", response_class=HTMLResponse)

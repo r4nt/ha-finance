@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 CurrencyCode = Annotated[str, StringConstraints(min_length=3, max_length=3, to_upper=True)]
 ClassifiedFilter = Literal["unclassified", "classified", "all"]
@@ -201,6 +201,9 @@ class AllocationInput(BaseModel):
     amount: Decimal
     flow_type: FlowType
     category_id: UUID | None = None
+    category_slug: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_\-]{0,99}$")
+    trip_id: UUID | None = None
+    trip_slug: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_\-]{0,99}$")
     transfer_group_id: UUID | None = None
     counterparty_account_id: UUID | None = None
     tags: list[str] = Field(default_factory=list, max_length=25)
@@ -294,6 +297,167 @@ class UntrackedAccountUpsertRequest(BaseModel):
         return _validate_metadata_size(value)
 
 
+class TripUpsertRequest(BaseModel):
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9_\-]{0,99}$")
+    name: str = Field(min_length=1, max_length=160)
+    start_date: date
+    end_date: date
+    destination: str = Field(default="", max_length=120)
+    country: str = Field(default="", max_length=80)
+    region: str = Field(default="", max_length=80)
+    trip_type: str = Field(default="", max_length=64)
+    travelers_count: int = Field(default=1, ge=1, le=50)
+    tags: list[str] = Field(default_factory=list, max_length=25)
+    notes: str = Field(default="", max_length=2000)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    dry_run: bool = False
+
+    @field_validator("trip_type")
+    @classmethod
+    def _norm_trip_type(cls, value: str) -> str:
+        return value.strip().lower()
+
+    @field_validator("destination", "country", "region", "notes")
+    @classmethod
+    def _strip_text(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("tags")
+    @classmethod
+    def _normalize_trip_tags(cls, values: list[str]) -> list[str]:
+        seen: list[str] = []
+        for raw in values:
+            cleaned = raw.strip().lower()
+            if len(cleaned) > 64:
+                raise ValueError("Each tag must be at most 64 characters")
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return seen
+
+    @field_validator("metadata")
+    @classmethod
+    def _check_trip_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_metadata_size(value)
+
+    @model_validator(mode="after")
+    def _check_dates(self) -> TripUpsertRequest:
+        if self.end_date < self.start_date:
+            raise ValueError("end_date must be on or after start_date")
+        return self
+
+
+RuleDirection = Literal["any", "in", "out"]
+StaticStage = Literal["transfers", "paypal_passthrough", "fx_wires", "rules"]
+
+
+def _validate_safe_regex(pattern: str | None) -> str | None:
+    if pattern is None:
+        return None
+    cleaned = pattern.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 256:
+        raise ValueError("Regex pattern must be at most 256 characters")
+    import re
+
+    try:
+        re.compile(cleaned, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex pattern: {exc}") from exc
+    return cleaned
+
+
+class ClassificationRuleUpsertRequest(BaseModel):
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9_\-]{0,99}$")
+    name: str = Field(min_length=1, max_length=160)
+    priority: int = Field(default=100, ge=1, le=10000)
+    enabled: bool = True
+    is_builtin: bool = False
+    account_id: UUID | None = None
+    provider: str | None = Field(default=None, max_length=64)
+    account_type: AccountType | None = None
+    direction: RuleDirection = "any"
+    currency: CurrencyCode | None = None
+    min_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
+    max_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
+    counterparty_regex: str | None = Field(default=None, max_length=256)
+    description_regex: str | None = Field(default=None, max_length=256)
+    full_text_regex: str | None = Field(default=None, max_length=256)
+    flow_type: FlowType
+    category_id: UUID | None = None
+    category_slug: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_\-]{0,99}$")
+    tags: list[str] = Field(default_factory=list, max_length=25)
+    note: str | None = Field(default=None, max_length=500)
+    dry_run: bool = False
+
+    @field_validator("provider")
+    @classmethod
+    def _clean_provider(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        c = value.strip().lower()
+        return c or None
+
+    @field_validator("counterparty_regex", "description_regex", "full_text_regex")
+    @classmethod
+    def _check_regex(cls, value: str | None) -> str | None:
+        return _validate_safe_regex(value)
+
+    @field_validator("min_amount", "max_amount")
+    @classmethod
+    def _check_bounds(cls, value: Decimal | None) -> Decimal | None:
+        return quantize_money(value) if value is not None else None
+
+    @field_validator("tags")
+    @classmethod
+    def _normalize_rule_tags(cls, values: list[str]) -> list[str]:
+        seen: list[str] = []
+        for raw in values:
+            cleaned = raw.strip().lower()
+            if len(cleaned) > 64:
+                raise ValueError("Each tag must be at most 64 characters")
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return seen
+
+    @model_validator(mode="after")
+    def _check_matcher_and_bounds(self) -> ClassificationRuleUpsertRequest:
+        if (
+            self.min_amount is not None
+            and self.max_amount is not None
+            and self.max_amount < self.min_amount
+        ):
+            raise ValueError("max_amount must be >= min_amount")
+        if not any(
+            [
+                self.counterparty_regex,
+                self.description_regex,
+                self.full_text_regex,
+                self.account_id,
+                self.provider,
+            ]
+        ):
+            raise ValueError(
+                "Rule must specify at least one match condition (regex, account_id, or provider)"
+            )
+        return self
+
+
+def _default_static_stages() -> list[StaticStage]:
+    return ["transfers", "paypal_passthrough", "fx_wires", "rules"]
+
+
+class StaticMatchRunRequest(BaseModel):
+    stages: list[StaticStage] = Field(
+        default_factory=_default_static_stages,
+        min_length=1,
+    )
+    days_window: int = Field(default=5, ge=1, le=14)
+    dry_run: bool = True
+    include_starter_rules: bool = False
+    sample_limit: int = Field(default=25, ge=1, le=100)
+
+
 class ListTransactionsQuery(BaseModel):
     classified: ClassifiedFilter = "unclassified"
     since: datetime | None = None
@@ -301,11 +465,19 @@ class ListTransactionsQuery(BaseModel):
     account_id: UUID | None = None
     flow_type: FlowType | None = None
     category_id: UUID | None = None
+    trip_id: UUID | None = None
     include_descendants: bool = True
     tag: str | None = Field(default=None, max_length=64)
     search: str | None = Field(default=None, max_length=200)
     limit: int = Field(default=100, ge=1, le=500)
     offset: int = Field(default=0, ge=0, le=100_000)
+
+    @field_validator("since", "until", mode="before")
+    @classmethod
+    def _coerce_plain_date(cls, value: Any) -> Any:
+        if isinstance(value, str) and len(value.strip()) == 10 and value.strip()[4] == "-":
+            return f"{value.strip()}T00:00:00+00:00"
+        return value
 
 
 class ListBrokerageEventsQuery(BaseModel):

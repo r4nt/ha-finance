@@ -25,15 +25,20 @@ from app.db.repositories import AgentRepository
 from app.domain.models import (
     CategoryMoveRequest,
     CategoryUpsertRequest,
+    ClassificationRuleUpsertRequest,
     ClassifyBatchRequest,
     EvidenceSearchRequest,
     LinkTransferRequest,
     ListBrokerageEventsQuery,
     ListTransactionsQuery,
+    StaticMatchRunRequest,
     TransferCandidatesQuery,
+    TripUpsertRequest,
     UntrackedAccountUpsertRequest,
 )
 from app.evidence.matcher import EvidenceRateLimitError, EvidenceService
+from app.fx.bundesbank import BundesbankFxStore
+from app.ledger.trips import ClusterBy, YearMode, compute_trip_analytics
 from app.security.auth import AgentBearerAuthMiddleware
 from app.security.vault import AgentTokenManager
 
@@ -55,8 +60,9 @@ def create_agent_app(
     agent_repo: AgentRepository,
     evidence_service: EvidenceService,
     token_manager: AgentTokenManager,
+    fx_store: BundesbankFxStore | None = None,
 ) -> FastAPI:
-    mcp_server = build_agent_mcp_server(agent_repo, evidence_service)
+    mcp_server = build_agent_mcp_server(agent_repo, evidence_service, fx_store=fx_store)
     mcp_asgi = mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
@@ -71,7 +77,7 @@ def create_agent_app(
 
     app = FastAPI(
         title="ha-finance Scoped Agent API",
-        version="0.3.0",
+        version="0.4.0",
         docs_url="/api/v1/docs",
         openapi_url="/api/v1/openapi.json",
         lifespan=lifespan,
@@ -101,6 +107,36 @@ def create_agent_app(
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "surface": "agent_api"}
+
+    @app.get("/api/v1/overview")
+    async def get_ledger_overview() -> dict[str, Any]:
+        return await agent_repo.get_ledger_overview()
+
+    @app.get("/api/v1/unclassified/counterparties")
+    async def get_unclassified_counterparties(
+        limit: int = Query(default=80, ge=1, le=250),
+        min_count: int = Query(default=2, ge=1, le=500),
+        direction: str = Query(default="any"),
+        account_id: UUID | None = None,
+    ) -> list[dict[str, Any]]:
+        return await agent_repo.get_unclassified_counterparties(
+            limit=limit,
+            min_count=min_count,
+            direction=direction,
+            account_id=account_id,
+        )
+
+    @app.get("/api/v1/trips/discover")
+    async def discover_vacation_candidates(
+        min_year: int | None = Query(default=None, ge=1990, le=2100),
+        max_year: int | None = Query(default=None, ge=1990, le=2100),
+        gap_days: int = Query(default=5, ge=1, le=21),
+    ) -> dict[str, Any]:
+        return await agent_repo.discover_vacation_candidates(
+            min_year=min_year,
+            max_year=max_year,
+            gap_days=gap_days,
+        )
 
     @app.get("/api/v1/accounts")
     async def list_accounts(include_untracked: bool = True) -> list[dict[str, Any]]:
@@ -162,6 +198,68 @@ def create_agent_app(
     @app.post("/api/v1/categories/{category_id}/archive")
     async def archive_category(category_id: UUID, dry_run: bool = False) -> dict[str, Any]:
         return await agent_repo.archive_category(category_id, dry_run=dry_run)
+
+    @app.get("/api/v1/trips")
+    async def list_trips(
+        include_archived: bool = False,
+        year: int | None = Query(default=None, ge=1990, le=2100),
+        trip_type: str | None = Query(default=None, max_length=64),
+        region: str | None = Query(default=None, max_length=80),
+        tag: str | None = Query(default=None, max_length=64),
+    ) -> list[dict[str, Any]]:
+        return await agent_repo.list_trips(
+            include_archived=include_archived,
+            year=year,
+            trip_type=trip_type,
+            region=region,
+            tag=tag,
+        )
+
+    @app.post("/api/v1/trips")
+    async def upsert_trip(req: TripUpsertRequest) -> dict[str, Any]:
+        return await agent_repo.upsert_trip(req)
+
+    @app.post("/api/v1/trips/{trip_id}/archive")
+    async def archive_trip(trip_id: UUID, dry_run: bool = False) -> dict[str, Any]:
+        return await agent_repo.archive_trip(trip_id, dry_run=dry_run)
+
+    @app.get("/api/v1/rules")
+    async def list_rules(include_disabled: bool = False) -> list[dict[str, Any]]:
+        return await agent_repo.list_rules(include_disabled=include_disabled)
+
+    @app.post("/api/v1/rules")
+    async def upsert_rule(req: ClassificationRuleUpsertRequest) -> dict[str, Any]:
+        return await agent_repo.upsert_rule(req)
+
+    @app.delete("/api/v1/rules/{rule_id}")
+    async def delete_rule(rule_id: UUID, dry_run: bool = False) -> dict[str, Any]:
+        return await agent_repo.delete_rule(rule_id, dry_run=dry_run)
+
+    @app.post("/api/v1/rules/seed-starter")
+    async def seed_starter_rules(dry_run: bool = False) -> dict[str, Any]:
+        return await agent_repo.seed_starter_categories_and_rules(dry_run=dry_run)
+
+    @app.post("/api/v1/static-match/run")
+    async def run_static_matcher(req: StaticMatchRunRequest) -> dict[str, Any]:
+        fx_fn = fx_store.lookup_rate if fx_store is not None else None
+        return await agent_repo.run_static_matcher(req, fx_lookup=fx_fn)
+
+    @app.get("/api/v1/trips/analytics")
+    async def get_trip_analytics(
+        year_mode: YearMode = "trip_year",
+        cluster_by: ClusterBy = "trip_type",
+        year: int | None = Query(default=None, ge=1990, le=2100),
+    ) -> dict[str, Any]:
+        trips_rows, alloc_rows = await agent_repo.get_trip_analytics_inputs()
+        fx_fn = fx_store.lookup_rate if fx_store is not None else None
+        return compute_trip_analytics(
+            trips_rows,
+            alloc_rows,
+            fx_lookup=fx_fn,
+            year_mode=year_mode,
+            cluster_by=cluster_by,
+            filter_year=year,
+        ).to_dict()
 
     @app.post("/api/v1/classify")
     async def classify_transactions(req: ClassifyBatchRequest) -> dict[str, Any]:

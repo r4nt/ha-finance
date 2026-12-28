@@ -1,0 +1,325 @@
+{% extends "base.html" %}
+{% block title %}Static Rules{% endblock %}
+{% block content %}
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Static Matching &amp; Rules</h1>
+    <p class="page-subtitle">
+      Deterministic, zero-LLM pipeline for internal transfers, PayPal pass-through deduplication, cross-currency wires, income, brokerage cashflows, and custom merchant rules.
+    </p>
+  </div>
+  <div class="page-actions">
+    <form method="post" action="{{ base }}/rules/seed-starter" style="margin:0;">
+      <button type="submit" class="btn-secondary btn-flat">Seed Starter Rules</button>
+    </form>
+    <a class="btn btn-secondary btn-flat" href="{{ base }}/rules/export.json" download="ha_finance_rules_and_trips.json">Export Config</a>
+    <button type="button" class="btn-secondary btn-flat" data-open-modal="import-modal">Import Config</button>
+    <button type="button" class="btn-flat" data-open-modal="rule-modal">+ New Rule</button>
+  </div>
+</div>
+
+{# KPI Strip #}
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Unclassified Queue</div>
+    <div class="kpi-value">{{ "{:,}".format(unclassified_count) }}</div>
+    <div class="kpi-sub"><a href="{{ base }}/transactions?classified=no">Inspect unclassified &rarr;</a></div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Active Static Rules</div>
+    <div class="kpi-value">{{ rules | selectattr('enabled') | list | length }}</div>
+    <div class="kpi-sub">{{ rules | length }} total rule(s)</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Categories</div>
+    <div class="kpi-value">{{ categories | length }}</div>
+    <div class="kpi-sub">Hierarchical taxonomy</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Audit Safety</div>
+    <div class="kpi-value" style="font-size:1.05rem;">1-Click Rollback</div>
+    <div class="kpi-sub">Never overwrites classified rows</div>
+  </div>
+</div>
+
+{# Deterministic Pipeline Runner #}
+<div class="card">
+  <div class="card-head">
+    <div>
+      <h2>Deterministic Pipeline Runner</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
+        Runs strictly on <strong>unclassified</strong> transactions in 4 high-precision stages and logs an atomic audit batch.
+      </p>
+    </div>
+  </div>
+  <form method="post" action="{{ base }}/rules/run">
+    <div style="display:flex; flex-wrap:wrap; gap:0.85rem 1.4rem; margin-bottom:0.9rem;">
+      <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0;">
+        <input type="checkbox" name="stage_transfers" value="1" checked>
+        <strong>1. Internal Transfers &amp; Card Settlements</strong>
+      </label>
+      <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0;">
+        <input type="checkbox" name="stage_paypal" value="1" checked>
+        <strong>2. PayPal Pass-Through Dedup</strong>
+      </label>
+      <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0;">
+        <input type="checkbox" name="stage_fx_wires" value="1" checked>
+        <strong>3. Cross-Currency Brokerage Wires</strong>
+      </label>
+      <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0;">
+        <input type="checkbox" name="stage_rules" value="1" checked>
+        <strong>4. Static Rules ({{ rules | selectattr('enabled') | list | length }})</strong>
+      </label>
+    </div>
+    <div style="display:flex; gap:0.6rem; align-items:center; flex-wrap:wrap;">
+      <button type="submit" name="mode" value="preview" class="btn-secondary btn-flat">Preview Matches (Dry Run)</button>
+      <button type="submit" name="mode" value="apply" class="btn-flat">Apply Static Matches</button>
+    </div>
+  </form>
+</div>
+
+{# Dry-Run Preview Results #}
+{% if dry_run_report %}
+<div class="card" style="border-color: var(--accent);">
+  <div class="card-head">
+    <div>
+      <h2>Dry-Run Preview — {{ "{:,}".format(dry_run_report.matched_transactions) }} of {{ "{:,}".format(dry_run_report.total_unclassified_scanned) }} Unclassified Transactions Matched</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">No changes were written yet. Review the breakdown below, then click <strong>Apply Static Matches</strong> above.</p>
+    </div>
+    <span class="pill pill-accent">Dry Run</span>
+  </div>
+
+  <div class="kpi-grid" style="margin-bottom:1rem;">
+    <div class="kpi-card">
+      <div class="kpi-label">1. Internal Transfers</div>
+      <div class="kpi-value">{{ "{:,}".format(dry_run_report.stage_counts.get('transfers', 0)) }}</div>
+      <div class="kpi-sub">Opposite-sign pairs &amp; Visa settlements</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">2. PayPal Pass-Throughs</div>
+      <div class="kpi-value">{{ "{:,}".format(dry_run_report.stage_counts.get('paypal_passthrough', 0)) }}</div>
+      <div class="kpi-sub">Bank funding legs deduplicated</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">3. Cross-CCY Wires</div>
+      <div class="kpi-value">{{ "{:,}".format(dry_run_report.stage_counts.get('fx_wires', 0)) }}</div>
+      <div class="kpi-sub">Brokerage USD &rarr; Bank EUR</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">4. Static Rules</div>
+      <div class="kpi-value">{{ "{:,}".format(dry_run_report.stage_counts.get('rules', 0)) }}</div>
+      <div class="kpi-sub">Income, brokerage &amp; custom rules</div>
+    </div>
+  </div>
+
+  {% if dry_run_report.rule_hit_counts %}
+  <div style="margin-bottom:1rem;">
+    <h3>Rule Hit Breakdown</h3>
+    <div style="display:flex; flex-wrap:wrap; gap:0.4rem;">
+      {% for rk, cnt in dry_run_report.rule_hit_counts.items() | sort(attribute='1', reverse=true) %}
+        <span class="pill pill-ok">{{ rk }}: {{ cnt }}</span>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
+  {% for st_name, samples in dry_run_report.samples_by_stage.items() %}
+    {% if samples %}
+    <details class="advanced" {% if loop.first %}open{% endif %}>
+      <summary>Sample matches — {{ st_name }} ({{ dry_run_report.stage_counts.get(st_name, 0) }} total, showing {{ samples | length }})</summary>
+      <div class="table-wrap" style="margin-top:0.5rem;">
+        <table class="table-compact">
+          <thead>
+            <tr><th>Date</th><th>Account</th><th>Counterparty / Description</th><th>Match Reason</th><th class="num">Amount</th></tr>
+          </thead>
+          <tbody>
+            {% for s in samples %}
+            <tr>
+              <td class="muted" style="white-space:nowrap;">{{ s.booked_at }}</td>
+              <td><span class="pill pill-muted">{{ s.account_alias }}</span></td>
+              <td style="max-width:280px;">
+                <strong>{{ s.counterparty }}</strong>
+                {% if s.description %}<div class="muted" style="font-size:0.74rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{{ s.description }}</div>{% endif %}
+              </td>
+              <td class="muted" style="font-size:0.78rem;">{{ s.reason }}</td>
+              <td class="num"><strong>{{ s.amount }} {{ s.currency }}</strong></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+    {% endif %}
+  {% endfor %}
+</div>
+{% endif %}
+
+{# Rules Table #}
+<div class="card card-flush">
+  <div class="card-head">
+    <h2>Priority-Ordered Static Rules ({{ rules | length }})</h2>
+  </div>
+  <div class="table-wrap">
+    <table class="table-compact">
+      <thead>
+        <tr>
+          <th>Prio</th>
+          <th>Rule</th>
+          <th>Conditions</th>
+          <th>Action</th>
+          <th>Status</th>
+          <th>Controls</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in rules %}
+        <tr>
+          <td class="muted"><strong>{{ r.priority }}</strong></td>
+          <td>
+            <strong>{{ r.name }}</strong>
+            <div><code>{{ r.slug }}</code>{% if r.is_builtin %} <span class="pill pill-muted">built-in</span>{% endif %}</div>
+          </td>
+          <td style="font-size:0.78rem; max-width:340px;">
+            {% if r.provider %}<span class="pill pill-muted">prov={{ r.provider }}</span> {% endif %}
+            {% if r.account_type %}<span class="pill pill-muted">type={{ r.account_type }}</span> {% endif %}
+            {% if r.direction != 'any' %}<span class="pill pill-muted">dir={{ r.direction }}</span> {% endif %}
+            {% if r.counterparty_regex %}<div>cp: <code>{{ r.counterparty_regex }}</code></div>{% endif %}
+            {% if r.description_regex %}<div>desc: <code>{{ r.description_regex }}</code></div>{% endif %}
+            {% if r.full_text_regex %}<div>text: <code>{{ r.full_text_regex }}</code></div>{% endif %}
+          </td>
+          <td>
+            <span class="pill pill-accent">{{ r.flow_type }}</span>
+            {% if r.category_name %}<div class="muted" style="font-size:0.76rem; margin-top:0.15rem;">{{ r.category_name }}</div>{% endif %}
+          </td>
+          <td>
+            {% if r.enabled %}<span class="pill pill-ok">Enabled</span>{% else %}<span class="pill pill-muted">Paused</span>{% endif %}
+          </td>
+          <td style="white-space:nowrap;">
+            <form method="post" action="{{ base }}/rules/{{ r.id }}/toggle" style="display:inline; margin:0;">
+              <button type="submit" class="btn-secondary btn-sm">{% if r.enabled %}Pause{% else %}Enable{% endif %}</button>
+            </form>
+            <form method="post" action="{{ base }}/rules/{{ r.id }}/delete" style="display:inline; margin:0;">
+              <button type="submit" class="btn-ghost btn-sm">Delete</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="6" class="empty-state">
+            <strong>No static rules configured yet</strong>
+            Click <strong>Seed Starter Rules</strong> above to load the built-in German/EU income, brokerage, and fee rules, or add your own custom rule.
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{# New Rule Modal #}
+<div class="modal-backdrop" id="rule-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="rule-modal-title">
+    <div class="modal-head">
+      <h2 id="rule-modal-title">New Static Rule</h2>
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+    </div>
+    <form method="post" action="{{ base }}/rules/upsert">
+      <div class="grid" style="margin-bottom:0; gap:0.75rem;">
+        <div>
+          <label for="r_name">Rule Name</label>
+          <input id="r_name" name="name" placeholder="e.g. Supermarkets (REWE / EDEKA)" required>
+        </div>
+        <div>
+          <label for="r_prio">Priority (lower runs first)</label>
+          <input id="r_prio" name="priority" type="number" min="1" max="10000" value="100">
+        </div>
+      </div>
+
+      <div class="grid" style="margin-bottom:0; gap:0.75rem;">
+        <div>
+          <label for="r_dir">Direction</label>
+          <select id="r_dir" name="direction">
+            <option value="any">Any</option>
+            <option value="out">Outflow (-)</option>
+            <option value="in">Inflow (+)</option>
+          </select>
+        </div>
+        <div>
+          <label for="r_flow">Flow Type</label>
+          <select id="r_flow" name="flow_type">
+            {% for ft in flow_types %}
+              <option value="{{ ft }}" {% if ft == 'expense' %}selected{% endif %}>{{ ft }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+
+      <label for="r_cat">Category (optional)</label>
+      <select id="r_cat" name="category_id">
+        <option value="">— None —</option>
+        {% for c in categories %}
+          <option value="{{ c.id }}">{{ c.full_path }}</option>
+        {% endfor %}
+      </select>
+
+      <label for="r_full">Full Text Regex (case-insensitive, matches counterparty + description)</label>
+      <input id="r_full" name="full_text_regex" placeholder="e.g. \b(rewe|edeka|aldi|lidl)\b">
+
+      <details class="advanced">
+        <summary>Optional: Narrower Scopes (Counterparty / Description / Provider / Tags)</summary>
+        <label for="r_cp">Counterparty Regex</label>
+        <input id="r_cp" name="counterparty_regex" placeholder="Optional regex on counterparty">
+        <label for="r_desc">Description Regex</label>
+        <input id="r_desc" name="description_regex" placeholder="Optional regex on description">
+        <div class="grid" style="margin-bottom:0; gap:0.75rem;">
+          <div>
+            <label for="r_prov">Provider</label>
+            <input id="r_prov" name="provider" placeholder="e.g. schwab, enable_banking">
+          </div>
+          <div>
+            <label for="r_atype">Account Type</label>
+            <select id="r_atype" name="account_type">
+              <option value="">Any</option>
+              <option value="checking">checking</option>
+              <option value="credit_card">credit_card</option>
+              <option value="brokerage">brokerage</option>
+              <option value="savings">savings</option>
+            </select>
+          </div>
+        </div>
+        <label for="r_tags">Tags (comma/space separated)</label>
+        <input id="r_tags" name="tags" placeholder="e.g. groceries, recurring">
+        <label for="r_slug">Custom Slug (optional)</label>
+        <input id="r_slug" name="slug" placeholder="auto-generated if blank">
+      </details>
+
+      <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
+        <button type="button" class="btn-secondary btn-flat" data-close-modal>Cancel</button>
+        <button type="submit" class="btn-flat">Save Rule</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+{# Import Portable Config Modal #}
+<div class="modal-backdrop" id="import-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+    <div class="modal-head">
+      <h2 id="import-modal-title">Import Portable Config (JSON)</h2>
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+    </div>
+    <p class="muted" style="margin-top:0;">
+      Idempotently imports your categories, static rules, and trip definitions exported from another ha-finance instance (zero PII / bank secrets).
+    </p>
+    <form method="post" action="{{ base }}/rules/import" enctype="multipart/form-data">
+      <label for="cfg_file">Config JSON file</label>
+      <input id="cfg_file" name="config_file" type="file" accept=".json,application/json" required>
+      <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
+        <button type="button" class="btn-secondary btn-flat" data-close-modal>Cancel</button>
+        <button type="submit" class="btn-flat">Import Config</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}

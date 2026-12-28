@@ -124,6 +124,7 @@ async def run_services() -> None:
         agent_repo=agent_repo,
         evidence_service=evidence_service,
         token_manager=token_manager,
+        fx_store=fx_store,
     )
 
     # proxy_headers=False ensures request.client.host reflects the kernel TCP peer IP (172.30.32.2)

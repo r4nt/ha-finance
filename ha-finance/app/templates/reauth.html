@@ -1,5 +1,23 @@
 {% extends "base.html" %}
+{% block title %}Connections{% endblock %}
 {% block content %}
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Connections &amp; Imports</h1>
+    <p class="page-subtitle">Manage read-only bank APIs, brokerages, email receipts, and one-shot historical backfills.</p>
+  </div>
+  {% if sync_providers %}
+  <div class="page-actions">
+    <form method="post" action="{{ base }}/sync/now" style="margin:0; display:flex; gap:0.45rem; align-items:center;">
+      <input type="hidden" name="lookback_days" value="30">
+      <button type="submit" class="btn-flat">Sync All Automatic</button>
+      <button type="submit" name="lookback_days" value="3650" class="btn-secondary btn-flat">Backfill Max</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+
 {% for tpl, plugins in plugin_cards %}
   {% include tpl %}
 {% endfor %}

@@ -383,7 +383,12 @@ def test_migration_autocreate_delayed_agent_role_and_custom_role_names(tmp_path:
             db_agent_password="auto_agt_pw",
         )
         applied = run_migrations(settings)
-        assert applied == ["0001_initial_schema", "0002_brokerage_schema"]
+        assert applied == [
+            "0001_initial_schema",
+            "0002_brokerage_schema",
+            "0003_trips_schema",
+            "0004_static_rules_schema",
+        ]
 
         # Now create the custom agent role AFTER initial migrations ran and re-run run_migrations()
         with psycopg.connect(server.get_uri(database="postgres"), autocommit=True) as conn:

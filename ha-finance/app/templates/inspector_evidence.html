@@ -1,36 +1,46 @@
 {% extends "base.html" %}
+{% block title %}Linked Receipt Evidence{% endblock %}
 {% block content %}
-<div class="card">
-  <p style="margin-top:0;"><a href="{{ base }}/inspector">&larr; Back to Inspector</a></p>
-  <h2>Linked Gmail Evidence</h2>
-  <p>
-    <strong>{{ tx.counterparty_name or '—' }}</strong> &middot;
-    <strong>{{ tx.amount }} {{ tx.currency }}</strong> &middot;
-    <span class="muted">{{ tx.account_alias }} &middot; {{ tx.booked_at }}</span>
-  </p>
-  {% if tx.description %}
-    <p class="muted" style="margin-bottom:0;">{{ tx.description }}</p>
-  {% endif %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Linked Receipt Evidence</h1>
+    <p class="page-subtitle">
+      <strong>{{ tx.counterparty_name or '—' }}</strong> ·
+      <strong class="{% if tx.amount >= 0 %}pos{% else %}neg{% endif %}">{{ tx.amount | signed_money }} {{ tx.currency }}</strong> ·
+      {{ tx.account_alias }} · {{ tx.booked_at | short_dt }}
+    </p>
+  </div>
+  <div class="page-actions">
+    <a class="btn btn-secondary btn-flat" href="{{ base }}/transactions">&larr; Back to Transactions</a>
+  </div>
 </div>
+
+{% if tx.description %}
+<div class="card">
+  <h3>Bank Description</h3>
+  <p style="margin:0;">{{ tx.description }}</p>
+</div>
+{% endif %}
 
 {% for item in evidence_items %}
 <div class="card">
-  <div style="display:flex; justify-content:space-between; align-items:baseline; gap:1rem; flex-wrap:wrap;">
-    <h3 style="margin:0;">{{ item.subject or '(No subject)' }}</h3>
+  <div class="card-head" style="margin-bottom:0.5rem;">
+    <h2 style="margin:0;">{{ item.subject or '(No subject)' }}</h2>
     {% if item.gmail_url %}
-      <a href="{{ item.gmail_url }}" target="_blank" rel="noopener noreferrer">Open in Gmail &nearr;</a>
+      <a class="btn btn-secondary btn-sm" href="{{ item.gmail_url }}" target="_blank" rel="noopener noreferrer">Open in Gmail &#8599;</a>
     {% endif %}
   </div>
-  <p class="muted" style="margin:0.4rem 0 0.75rem 0;">
+  <p class="muted" style="margin:0 0 0.85rem;">
     Inbox: <code>{{ item.account_alias }}</code>
-    {% if item.from %} &middot; From: {{ item.from }}{% endif %}
-    {% if item.date %} &middot; {{ item.date }}{% endif %}
+    {% if item.from %} · From: {{ item.from }}{% endif %}
+    {% if item.date %} · {{ item.date }}{% endif %}
   </p>
-  <pre style="white-space:pre-wrap; word-break:break-word; max-height:28rem; overflow:auto; margin:0; padding:0.75rem; background:rgba(127,127,127,0.08); border-radius:6px; font-size:0.85rem;">{{ item.text_body or item.snippet or '(Empty body)' }}</pre>
+  <pre style="white-space:pre-wrap; word-break:break-word; max-height:28rem; overflow:auto; margin:0; padding:0.9rem; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; font-size:0.82rem; font-family:var(--font-mono);">{{ item.text_body or item.snippet or '(Empty body)' }}</pre>
 </div>
 {% else %}
-<div class="card">
-  <p class="muted" style="margin:0;">No Gmail receipt text linked to this transaction.</p>
+<div class="card empty-state">
+  <strong>No Gmail receipt linked</strong>
+  No email evidence has been matched to this transaction yet.
 </div>
 {% endfor %}
 {% endblock %}

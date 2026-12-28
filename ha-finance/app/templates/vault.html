@@ -1,149 +1,170 @@
 {% extends "base.html" %}
+{% block title %}Document Vault{% endblock %}
 {% block content %}
-<div class="card">
-  <h2>Encrypted Document Vault</h2>
-  <p class="muted">
-    Raw statement PDFs and exports downloaded by Trade Republic, Gmail, and Schwab — plus any PDFs you
-    upload manually — are encrypted at rest with the local vault key (<code>/data/doc_vault</code>,
-    <code>0600</code>) and never exposed to the Agent API. Re-analyze anytime after parser improvements
-    without re-downloading or re-authenticating.
-  </p>
 
-  <div class="grid" style="margin-top:0.85rem;">
-    <div class="card" style="margin-bottom:0;">
-      <h3>Total Archived Documents</h3>
-      <div class="metric">{{ total_docs }}</div>
-    </div>
-    {% for prov, cnt in counts_by_provider.items() %}
-    <div class="card" style="margin-bottom:0;">
-      <h3>{{ prov }}</h3>
-      <div class="metric">{{ cnt }}</div>
-    </div>
-    {% endfor %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Encrypted Document Vault</h1>
+    <p class="page-subtitle">
+      Brokerage statements, PostBox PDFs, and exports encrypted locally at rest — never exposed to the Agent API.
+    </p>
+  </div>
+  <div class="page-actions">
+    {% if counts_by_provider.get('comdirect', 0) > 0 %}
+    <form method="post" action="{{ base }}/reauth/comdirect/finanzreport/preview" style="margin:0;">
+      <input type="hidden" name="next_path" value="/vault">
+      <button type="submit" class="btn-secondary btn-flat">Finanzreport Cash Backfill</button>
+    </form>
+    {% endif %}
+    <button type="button" class="btn-secondary btn-flat" data-open-modal="reanalyze-modal">Re-Analyze</button>
+    <button type="button" class="btn-flat" data-open-modal="upload-modal">Upload Files</button>
   </div>
 </div>
 
-<div class="card">
-  <h2>Manual PDF / Export Upload</h2>
-  <p class="muted">
-    Upload statement PDFs (Trade Republic, comdirect, DKB, or manual) or Schwab JSON/XLSX exports directly
-    into the encrypted vault. Multiple files can be selected at once (up to 20 files, 15 MiB each).
-  </p>
-  <form method="post" action="{{ base }}/vault/upload" enctype="multipart/form-data">
-    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:0.75rem;">
-      <div>
-        <label for="vault_provider">Provider</label>
-        <select id="vault_provider" name="provider">
-          <option value="trade_republic">Trade Republic (PDF statement — auto-parsed)</option>
-          <option value="schwab">Charles Schwab (JSON / XLSX export — auto-parsed)</option>
-          <option value="comdirect">comdirect (PDF statement — auto-parsed)</option>
-          <option value="dkb">DKB (archive PDF for future parser)</option>
-          <option value="manual" selected>Manual / Other (archive PDF/document)</option>
-        </select>
-      </div>
-      {% if schwab_accounts %}
-      <div>
-        <label for="vault_schwab_acct">Schwab Account (only when Provider = Schwab)</label>
-        <select id="vault_schwab_acct" name="account_external_id">
-          <option value="">Auto-detect from file</option>
-          {% for acct in schwab_accounts %}
-          <option value="{{ acct.external_id }}">{{ acct.alias }} ({{ acct.external_id }})</option>
-          {% endfor %}
-        </select>
-      </div>
-      {% endif %}
-      <div>
-        <label for="vault_files">Files (.pdf, .json, .xlsx)</label>
-        <input id="vault_files" name="files" type="file" accept=".pdf,.json,.xlsx,.csv,application/pdf,application/json" multiple required>
-      </div>
-    </div>
-    <div style="margin-top:0.6rem; display:flex; gap:1rem; align-items:center; flex-wrap:wrap;">
-      <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0; color:var(--text);">
-        <input type="checkbox" name="parse_now" value="true" checked style="width:auto;">
-        Parse immediately if a deterministic parser exists
-      </label>
-      <button type="submit" style="margin-top:0;">Upload to Vault</button>
-    </div>
-  </form>
+{# Provider Summary KPIs #}
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Total Archived</div>
+    <div class="kpi-value">{{ "{:,}".format(total_docs) }}</div>
+    <div class="kpi-sub">Encrypted in <code>/data/doc_vault</code></div>
+  </div>
+  {% for prov, cnt in counts_by_provider.items() %}
+  <div class="kpi-card">
+    <div class="kpi-label">{{ prov }}</div>
+    <div class="kpi-value">{{ "{:,}".format(cnt) }}</div>
+    <div class="kpi-sub"><a href="{{ base }}/vault?provider={{ prov }}">Filter {{ prov }} &rarr;</a></div>
+  </div>
+  {% endfor %}
 </div>
 
-<div class="card">
-  <h2>Re-Analyze Archived Documents</h2>
-  <p class="muted">
-    Re-runs deterministic parsers on archived files and updates brokerage events &amp; tax lines in place
-    (deduplicated cleanly with no duplicate rows).
-  </p>
-  <form method="post" action="{{ base }}/vault/reanalyze" style="display:flex; gap:0.75rem; flex-wrap:wrap;">
-    <button type="submit" name="provider" value="trade_republic">Re-Analyze Trade Republic PDFs</button>
-    <button type="submit" name="provider" value="comdirect" class="btn-secondary">Re-Analyze comdirect PDFs</button>
-    <button type="submit" name="provider" value="schwab" class="btn-secondary">Re-Analyze Schwab Exports</button>
-    <button type="submit" name="provider" value="all" class="btn-secondary">Re-Analyze All</button>
-  </form>
-  {% if counts_by_provider.get('comdirect', 0) > 0 %}
-  <hr style="border:0; border-top:1px solid var(--border); margin:0.9rem 0;">
-  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
-    <div class="muted" style="font-size:0.86rem;">
-      <strong>comdirect Finanzreport Cash &amp; Visa Backfill:</strong> parses all vaulted monthly Finanzreport PDFs,
-      verifies every month's <code>Alter Saldo + Σtx == Neuer Saldo</code>, and checks overlap against existing transactions before importing.
+{# Searchable & Paginated Documents Table #}
+<div class="card card-flush">
+  <div class="card-head">
+    <div style="display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;">
+      <a class="btn btn-sm {% if active_provider %}btn-secondary{% endif %}" href="{{ base }}/vault">All ({{ total_docs }})</a>
+      {% for prov, cnt in counts_by_provider.items() %}
+      <a class="btn btn-sm {% if active_provider != prov %}btn-secondary{% endif %}" href="{{ base }}/vault?provider={{ prov }}">{{ prov }} ({{ cnt }})</a>
+      {% endfor %}
     </div>
-    <form method="post" action="{{ base }}/reauth/comdirect/finanzreport/preview" style="margin:0;">
-      <input type="hidden" name="next_path" value="/vault">
-      <button type="submit" style="margin:0;">Preview Finanzreport Cash Backfill</button>
-    </form>
+    <div style="display:flex; gap:0.75rem; align-items:center; flex:1; justify-content:flex-end; min-width:220px; max-width:360px;">
+      <input type="search" placeholder="Search filename, title, date..." data-filter-table="vault-table" aria-label="Search documents">
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table id="vault-table" data-page-size="50">
+      <thead>
+        <tr>
+          <th>Captured</th>
+          <th>Provider</th>
+          <th>Document</th>
+          <th class="num">Size</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for d in docs %}
+        <tr data-search="{{ ((d.captured_at or '') ~ ' ' ~ (d.provider or '') ~ ' ' ~ (d.filename or '') ~ ' ' ~ ((d.metadata.title if d.metadata and d.metadata.title else '') or '') ~ ' ' ~ ((d.metadata.subject if d.metadata and d.metadata.subject else '') or '')) | lower }}">
+          <td class="muted" style="white-space:nowrap;">{{ (d.captured_at or '')[:16].replace('T', ' ') }}</td>
+          <td><span class="pill pill-muted">{{ d.provider }}</span></td>
+          <td>
+            <strong>{{ d.filename }}</strong>
+            {% if d.metadata and d.metadata.title %}<br><span class="muted" style="font-size:0.79rem;">{{ d.metadata.title }}</span>{% endif %}
+            {% if d.metadata and d.metadata.subject %}<br><span class="muted" style="font-size:0.79rem;">{{ d.metadata.subject }}</span>{% endif %}
+          </td>
+          <td class="num muted">{{ "%.1f"|format((d.size_bytes or 0) / 1024) }} KiB</td>
+          <td style="white-space:nowrap;">
+            <a class="btn btn-secondary btn-sm" href="{{ base }}/vault/download/{{ d.doc_key }}">Download</a>
+            {% if d.provider in ('trade_republic', 'schwab', 'comdirect') %}
+            <form method="post" action="{{ base }}/vault/reanalyze" style="display:inline; margin:0;">
+              <input type="hidden" name="doc_key" value="{{ d.doc_key }}">
+              <button type="submit" class="btn-ghost btn-sm">Re-Analyze</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="5" class="empty-state">
+            <strong>No documents archived yet</strong>
+            Trade Republic PDFs, comdirect PostBox statements, Schwab exports, and manual uploads appear here automatically.
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if docs %}
+  <div class="pagination">
+    <span data-filter-count="vault-table">{{ docs | length }} items</span>
+    <button type="button" class="btn-secondary btn-sm" data-filter-more="vault-table" hidden>Show more</button>
   </div>
   {% endif %}
 </div>
 
-<div class="card">
-  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
-    <h2 style="margin:0;">Archived Documents ({{ docs | length }})</h2>
-    <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
-      <a class="btn {% if active_provider %}btn-secondary{% endif %}" style="margin-top:0; padding:0.3rem 0.65rem; font-size:0.82rem;" href="{{ base }}/vault">All ({{ total_docs }})</a>
-      {% for prov, cnt in counts_by_provider.items() %}
-      <a class="btn {% if active_provider != prov %}btn-secondary{% endif %}" style="margin-top:0; padding:0.3rem 0.65rem; font-size:0.82rem;" href="{{ base }}/vault?provider={{ prov }}">{{ prov }} ({{ cnt }})</a>
-      {% endfor %}
+{# Upload Modal #}
+<div class="modal-backdrop" id="upload-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title">
+    <div class="modal-head">
+      <h2 id="upload-modal-title">Upload Documents to Vault</h2>
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
     </div>
+    <p class="muted" style="margin-top:0;">
+      Select up to 20 files (15 MiB each). Supported formats: <code>.pdf</code>, <code>.json</code>, <code>.xlsx</code>, <code>.csv</code>.
+    </p>
+    <form method="post" action="{{ base }}/vault/upload" enctype="multipart/form-data">
+      <label for="vault_provider">Provider</label>
+      <select id="vault_provider" name="provider">
+        <option value="trade_republic">Trade Republic (PDF statement — auto-parsed)</option>
+        <option value="comdirect">comdirect (PDF statement — auto-parsed)</option>
+        <option value="schwab">Charles Schwab (JSON / XLSX export — auto-parsed)</option>
+        <option value="dkb">DKB (archive PDF)</option>
+        <option value="manual" selected>Manual / Other</option>
+      </select>
+
+      {% if schwab_accounts %}
+      <label for="vault_schwab_acct">Schwab Account (only when Provider = Schwab)</label>
+      <select id="vault_schwab_acct" name="account_external_id">
+        <option value="">Auto-detect from file</option>
+        {% for acct in schwab_accounts %}
+        <option value="{{ acct.external_id }}">{{ acct.alias }} ({{ acct.external_id }})</option>
+        {% endfor %}
+      </select>
+      {% endif %}
+
+      <label for="vault_files">Files</label>
+      <input id="vault_files" name="files" type="file" accept=".pdf,.json,.xlsx,.csv,application/pdf,application/json" multiple required>
+
+      <label style="display:inline-flex; align-items:center; gap:0.45rem; margin-top:0.85rem;">
+        <input type="checkbox" name="parse_now" value="true" checked>
+        Parse immediately if a deterministic parser exists
+      </label>
+
+      <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
+        <button type="button" class="btn-secondary btn-flat" data-close-modal>Cancel</button>
+        <button type="submit" class="btn-flat">Upload to Vault</button>
+      </div>
+    </form>
   </div>
-  <table>
-    <thead>
-      <tr>
-        <th>Captured</th>
-        <th>Provider</th>
-        <th>Filename</th>
-        <th class="num">Size</th>
-        <th>Actions</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for d in docs %}
-      <tr>
-        <td class="muted">{{ (d.captured_at or '')[:19].replace('T', ' ') }}</td>
-        <td><span class="pill pill-muted">{{ d.provider }}</span></td>
-        <td>
-          <strong>{{ d.filename }}</strong>
-          {% if d.metadata and d.metadata.title %}<br><span class="muted" style="font-size:0.8rem;">{{ d.metadata.title }}</span>{% endif %}
-          {% if d.metadata and d.metadata.subject %}<br><span class="muted" style="font-size:0.8rem;">{{ d.metadata.subject }}</span>{% endif %}
-        </td>
-        <td class="num">{{ "%.1f"|format((d.size_bytes or 0) / 1024) }} KiB</td>
-        <td style="white-space:nowrap;">
-          <a class="btn btn-secondary" style="margin-top:0; padding:0.25rem 0.6rem; font-size:0.8rem;" href="{{ base }}/vault/download/{{ d.doc_key }}">Download</a>
-          {% if d.provider in ('trade_republic', 'schwab', 'comdirect') %}
-          <form method="post" action="{{ base }}/vault/reanalyze" style="display:inline; margin:0;">
-            <input type="hidden" name="doc_key" value="{{ d.doc_key }}">
-            <button type="submit" class="btn-secondary" style="margin-top:0; padding:0.25rem 0.6rem; font-size:0.8rem;">Re-Analyze</button>
-          </form>
-          {% endif %}
-        </td>
-      </tr>
-      {% else %}
-      <tr>
-        <td colspan="5" class="muted">
-          No documents archived yet. Future Trade Republic PDFs, Gmail PDF receipts, and Schwab exports
-          will appear here automatically, or upload PDFs above.
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+</div>
+
+{# Re-Analyze Modal #}
+<div class="modal-backdrop" id="reanalyze-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="reanalyze-modal-title">
+    <div class="modal-head">
+      <h2 id="reanalyze-modal-title">Re-Analyze Archived Documents</h2>
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+    </div>
+    <p class="muted" style="margin-top:0;">
+      Re-runs deterministic parsers on archived files and updates brokerage events &amp; tax lines in place with clean deduplication (no re-download or 2FA needed).
+    </p>
+    <form method="post" action="{{ base }}/vault/reanalyze" style="display:grid; gap:0.55rem;">
+      <button type="submit" name="provider" value="all" class="btn-flat">Re-Analyze All Supported Documents</button>
+      <button type="submit" name="provider" value="trade_republic" class="btn-secondary btn-flat">Re-Analyze Trade Republic PDFs</button>
+      <button type="submit" name="provider" value="comdirect" class="btn-secondary btn-flat">Re-Analyze comdirect PDFs</button>
+      <button type="submit" name="provider" value="schwab" class="btn-secondary btn-flat">Re-Analyze Schwab Exports</button>
+    </form>
+  </div>
 </div>
 {% endblock %}
