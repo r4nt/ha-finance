@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import secrets
 import time
@@ -69,7 +70,9 @@ _MAX_SESSIONS = 25
 
 _UID_RE = re.compile(r"\A(?!.*\.\.)[A-Za-z0-9._-]{4,128}\Z", re.ASCII)
 _COUNTRY_RE = re.compile(r"\A[A-Z]{2}\Z", re.ASCII)
+_SAFE_ERROR_CODE_RE = re.compile(r"\A[A-Z0-9_]{2,64}\Z", re.ASCII)
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+logger = logging.getLogger(__name__)
 _PEM_MARKERS = (
     ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
     ("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"),
@@ -84,12 +87,28 @@ _BALANCE_PREFERENCE = ("CLBD", "ITBD", "XPCD", "CLAV", "ITAV")
 _TX_RAW_PAYLOAD_KEYS = (
     "entry_reference",
     "transaction_id",
+    "merchant_category_code",
     "status",
     "booking_date",
     "transaction_date",
     "value_date",
     "credit_debit_indicator",
     "transaction_amount",
+    "balance_after_transaction",
+    "creditor",
+    "creditor_account",
+    "creditor_agent",
+    "debtor",
+    "debtor_account",
+    "debtor_agent",
+    "bank_transaction_code",
+    "reference_number",
+    "remittance_information",
+    "exchange_rate",
+    "note",
+    "creditor_id",
+    "mandate_id",
+    "end_to_end_id",
 )
 
 
@@ -188,6 +207,11 @@ def _parse_transaction(account_external_id: str, item: Any) -> CanonicalTransact
 
     cp_obj = _as_dict(item.get("creditor") if quantized < 0 else item.get("debtor"))
     counterparty = _CONTROL_RE.sub("", str(cp_obj.get("name") or "")).strip()[:200] or None
+    cp_acct_obj = _as_dict(
+        item.get("creditor_account") if quantized < 0 else item.get("debtor_account")
+    )
+    raw_iban = _CONTROL_RE.sub("", str(cp_acct_obj.get("iban") or "")).strip()
+    counterparty_iban = "".join(raw_iban.split()).upper()[:64] or None
     remit = item.get("remittance_information")
     desc = (
         " ".join(str(x).strip() for x in remit if str(x).strip())
@@ -216,6 +240,7 @@ def _parse_transaction(account_external_id: str, item: Any) -> CanonicalTransact
         currency=ccy,
         status=TransactionStatus.BOOKED,
         counterparty_name=counterparty,
+        counterparty_iban=counterparty_iban,
         description=_CONTROL_RE.sub(" ", desc)[:1000],
         merchant_raw=counterparty,
         dedup_key=dedup_key,
@@ -369,7 +394,16 @@ class EnableBankingConnector:
                 )
             raise EnableBankingError(f"Enable Banking authentication failed ({resp.status_code})")
         if not (200 <= resp.status_code < 300):
-            raise EnableBankingError(f"Enable Banking API error ({resp.status_code})")
+            err_code = ""
+            try:
+                err_body = resp.json()
+                if isinstance(err_body, dict):
+                    raw_code = str(err_body.get("error") or "").strip().upper()
+                    if _SAFE_ERROR_CODE_RE.fullmatch(raw_code):
+                        err_code = f": {raw_code}"
+            except ValueError:
+                pass
+            raise EnableBankingError(f"Enable Banking API error ({resp.status_code}{err_code})")
         if len(resp.content) > _MAX_RESP_BYTES:
             raise EnableBankingError("Enable Banking response exceeded 5 MiB limit")
         try:
@@ -746,13 +780,14 @@ class EnableBankingConnector:
         txs: list[CanonicalTransaction] = []
         seen_dedup: set[str] = set()
         cur_end = date_to
+        window_days = _TX_WINDOW_DAYS
         consecutive_empty = 0
 
         async with self._http() as client:
             for _ in range(_MAX_TX_WINDOWS):
                 if cur_end < date_from:
                     break
-                w_start = max(date_from, cur_end - timedelta(days=_TX_WINDOW_DAYS - 1))
+                w_start = max(date_from, cur_end - timedelta(days=window_days - 1))
                 try:
                     batch, raw_count, used_continuation = await self._fetch_tx_window(
                         client,
@@ -766,11 +801,24 @@ class EnableBankingConnector:
                 except EnableBankingAuthRequiredError:
                     raise
                 except EnableBankingError as exc:
-                    # Stop gracefully at a bank's historical/rate boundary once recent windows work
-                    if cur_end < date_to and any(
-                        code in str(exc)
-                        for code in ("API error (400)", "API error (404)", "API error (429)")
-                    ):
+                    msg = str(exc)
+                    # If a bank rejects the requested date span (400/422, e.g. straddling its
+                    # historical cutoff), shrink the window to capture right up to the boundary.
+                    span_days = (cur_end - w_start).days
+                    if ("API error (400" in msg or "API error (422" in msg) and span_days >= 14:
+                        window_days = max(7, span_days // 2)
+                        continue
+                    # Preserve all already-fetched recent windows when an older window hits a
+                    # bank historical limit, rate limit, timeout, or transient server error.
+                    if txs or cur_end < date_to:
+                        logger.warning(
+                            "Stopping Enable Banking history walk at %s..%s (%s); "
+                            "preserving %d fetched transactions",
+                            w_start,
+                            cur_end,
+                            msg,
+                            len(txs),
+                        )
                         break
                     raise
 

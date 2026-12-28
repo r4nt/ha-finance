@@ -84,6 +84,15 @@ class SecretVault:
         token = self._fernet.encrypt(raw)
         self._atomic_write(self._ns_path(namespace), token)
 
+    def encrypt_bytes(self, plaintext: bytes) -> bytes:
+        return self._fernet.encrypt(plaintext)
+
+    def decrypt_bytes(self, ciphertext: bytes) -> bytes:
+        try:
+            return self._fernet.decrypt(ciphertext)
+        except InvalidToken as exc:
+            raise VaultError("Failed to decrypt vault blob") from exc
+
     def get_json(self, namespace: str) -> dict[str, Any] | None:
         path = self._ns_path(namespace)
         if not path.is_file():

@@ -15,6 +15,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 import math
 import os
 import platform
@@ -45,6 +46,7 @@ from app.connectors.trade_republic.pdf_parser import (
     COMMON_TAX_RULES,
     ISIN_RE,
     TR_DEPOT_ACCOUNT_ID,
+    combine_trade_republic_pdf_events,
     detect_withholding_jurisdiction,
     parse_german_decimal,
     parse_trade_republic_pdf,
@@ -65,22 +67,30 @@ from app.domain.models import (
     compute_tx_dedup_key,
     quantize_money,
 )
+from app.security.doc_vault import DocumentVault, sanitize_doc_filename
 from app.security.vault import SecretVault
 
+logger = logging.getLogger(__name__)
+
 TR_API_BASE_URL = "https://api.traderepublic.com"
+TR_API_HOST = "api.traderepublic.com"
 TR_WS_URL = "wss://api.traderepublic.com"
 TR_DOCUMENT_HOSTS: frozenset[str] = frozenset(
     {
         "traderepublic-data-production.s3.eu-central-1.amazonaws.com",
         "traderepublic-postbox-platform-production.s3.eu-central-1.amazonaws.com",
+        "taxes-sftp-production.s3.eu-central-1.amazonaws.com",
+        "securities-services-sftp-production.s3.eu-central-1.amazonaws.com",
+        "assets.traderepublic.com",
     }
 )
+TR_ALL_DOCUMENT_HOSTS: frozenset[str] = TR_DOCUMENT_HOSTS | {TR_API_HOST}
 TR_CONFIG_NAMESPACE = "trade_republic_config"
 TR_PENDING_2FA_NAMESPACE = "trade_republic_pending_2fa"
 TR_PENDING_2FA_TTL = timedelta(minutes=10)
 TR_CASH_ACCOUNT_ID = "trade_republic:cash"
 _MAX_PDF_BYTES = 10 * 1024 * 1024
-_MAX_PDFS_PER_SYNC = 250
+_MAX_PDFS_PER_SYNC = 500
 _MAX_PDF_DOWNLOAD_SECONDS = 30.0
 _TR_DEFAULT_APP_VERSION = "2.2631.13"
 _TR_WEB_PLATFORM = "web-pro"
@@ -107,6 +117,7 @@ _ALLOWED_TR_TOPIC_KEYS: dict[str, frozenset[str]] = {
     "compactPortfolioByType": frozenset({"type", "secAccNo"}),
     "compactPortfolio": _TYPE_ONLY,
     "timelineTransactions": frozenset({"type", "after"}),
+    "timelineActivityLog": frozenset({"type", "after"}),
     "timelineDetailV2": frozenset({"type", "id"}),
 }
 ALLOWED_READONLY_TR_TOPICS: frozenset[str] = frozenset(_ALLOWED_TR_TOPIC_KEYS)
@@ -532,12 +543,17 @@ def _parse_detail_v2_fields(detail: dict[str, Any] | None) -> dict[str, Any]:
     return res
 
 
-def _extract_detail_document_urls(detail: dict[str, Any] | None) -> list[str]:
-    """Extract allowlisted HTTPS statement PDF URLs from timelineDetailV2 sections."""
+def _extract_detail_documents(
+    detail: dict[str, Any] | None,
+    *,
+    skipped_hosts: set[str] | None = None,
+    skipped_actions: set[str] | None = None,
+) -> list[tuple[str, str, bool]]:
+    """Extract allowlisted HTTPS statement PDF (url, doc_title, needs_auth) tuples."""
     if not isinstance(detail, dict):
         return []
-    preferred: list[str] = []
-    other: list[str] = []
+    preferred: list[tuple[str, str, bool]] = []
+    other: list[tuple[str, str, bool]] = []
     seen: set[str] = set()
     for sec in detail.get("sections") or ():
         if not isinstance(sec, dict):
@@ -550,9 +566,16 @@ def _extract_detail_document_urls(detail: dict[str, Any] | None) -> list[str]:
             if not isinstance(row, dict):
                 continue
             action = row.get("action")
-            if not isinstance(action, dict) or action.get("type") != "browserModal":
+            if not isinstance(action, dict):
+                continue
+            act_type = str(action.get("type") or "")
+            if act_type not in {"browserModal", "authenticatedBrowserModal", "pdf", "document"}:
+                if skipped_actions is not None and act_type and act_type != "deeplink":
+                    skipped_actions.add(act_type[:40])
                 continue
             raw_payload = action.get("payload")
+            if isinstance(raw_payload, dict):
+                raw_payload = raw_payload.get("url") or raw_payload.get("uri")
             if not isinstance(raw_payload, str):
                 continue
             try:
@@ -560,20 +583,47 @@ def _extract_detail_document_urls(detail: dict[str, Any] | None) -> list[str]:
             except ValueError:
                 continue
             parsed = urlparse(url)
+            host = (parsed.hostname or "").lower()
             low_path = parsed.path.lower()
-            if (
-                (parsed.hostname or "").lower() not in TR_DOCUMENT_HOSTS
-                or ".." in low_path
-                or "%2e" in low_path
-                or url in seen
-            ):
+            needs_auth = act_type == "authenticatedBrowserModal" and host == TR_API_HOST
+            if host not in TR_DOCUMENT_HOSTS and not needs_auth:
+                if skipped_hosts is not None and host:
+                    skipped_hosts.add(host[:80])
                 continue
-            t_low = str(row.get("title") or "").strip().lower()
+            if ".." in low_path or "%2e" in low_path or url in seen:
+                continue
+            doc_title = str(row.get("title") or "").strip()[:120]
+            t_low = doc_title.lower()
             if any(skip in t_low for skip in _SKIP_DOC_TITLES):
                 continue
             seen.add(url)
-            (preferred if any(p in t_low for p in _PREFER_DOC_TITLES) else other).append(url)
-    return (preferred + other)[:2]
+            triple = (url, doc_title, needs_auth)
+            (preferred if any(p in t_low for p in _PREFER_DOC_TITLES) else other).append(triple)
+    return preferred + other
+
+
+def _extract_detail_document_urls(detail: dict[str, Any] | None) -> list[str]:
+    return [url for url, _, _ in _extract_detail_documents(detail)]
+
+
+def _build_vault_pdf_filename(
+    *,
+    event_date: date | None,
+    doc_title: str,
+    item_title: str | None,
+    timeline_item_id: str,
+) -> str:
+    parts: list[str] = []
+    if event_date is not None:
+        parts.append(event_date.isoformat())
+    if doc_title:
+        parts.append(doc_title[:40])
+    if item_title and item_title.lower() != doc_title.lower():
+        parts.append(item_title[:36])
+    if timeline_item_id:
+        parts.append(timeline_item_id[:12])
+    stem = "_".join(parts) or "statement"
+    return sanitize_doc_filename(f"{stem}.pdf", fallback="statement.pdf")
 
 
 class TradeRepublicConnector:
@@ -586,54 +636,148 @@ class TradeRepublicConnector:
         self,
         vault: SecretVault,
         *,
+        doc_vault: DocumentVault | None = None,
         http_client_factory: Callable[..., httpx.AsyncClient] | None = None,
         doc_http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         ws_connect: Callable[..., Any] | None = None,
     ) -> None:
         self._vault = vault
+        self._doc_vault = doc_vault
         self._http_client_factory = http_client_factory or _build_tr_http_client
         self._doc_http_client_factory = doc_http_client_factory or (
-            lambda: readonly_http_client(allowed_hosts=TR_DOCUMENT_HOSTS, timeout=30.0)
+            lambda: readonly_http_client(allowed_hosts=TR_ALL_DOCUMENT_HOSTS, timeout=30.0)
         )
         self._ws_connect = ws_connect
 
-    async def _download_pdf_bytes(self, client: httpx.AsyncClient, url: str) -> bytes | None:
+    async def _download_pdf_bytes(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        auth_cookie: str | None = None,
+    ) -> bytes | None:
         client.cookies.clear()
-        async with client.stream("GET", url) as resp:
-            if not (200 <= resp.status_code < 300):
+        parsed_req = urlparse(url)
+        req_headers: dict[str, str] = {}
+        # Never send tr_session cookie anywhere except exact api.traderepublic.com
+        if auth_cookie and (parsed_req.hostname or "").lower() == TR_API_HOST:
+            req_headers["Cookie"] = f"tr_session={auth_cookie}"
+
+        async def _stream_once(
+            target_url: str, hdrs: dict[str, str]
+        ) -> tuple[bytes | None, str | None]:
+            async with client.stream("GET", target_url, headers=hdrs) as resp:
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    loc = resp.headers.get("location") or ""
+                    return None, loc
+                if not (200 <= resp.status_code < 300):
+                    return None, None
+                if (
+                    (cl := resp.headers.get("content-length"))
+                    and cl.isdigit()
+                    and int(cl) > _MAX_PDF_BYTES
+                ):
+                    return None, None
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if len(buf) + len(chunk) > _MAX_PDF_BYTES:
+                        return None, None
+                    buf.extend(chunk)
+                    if len(buf) >= 5 and not buf.startswith(b"%PDF-"):
+                        return None, None
+                return (bytes(buf) if buf.startswith(b"%PDF-") else None), None
+
+        data, redirect_loc = await _stream_once(url, req_headers)
+        if data is not None:
+            return data
+        if redirect_loc:
+            try:
+                redir_url = validate_https_url(redirect_loc, allow_query=True)
+            except ValueError:
                 return None
-            if (
-                (cl := resp.headers.get("content-length"))
-                and cl.isdigit()
-                and int(cl) > _MAX_PDF_BYTES
-            ):
-                return None
-            buf = bytearray()
-            async for chunk in resp.aiter_bytes():
-                if len(buf) + len(chunk) > _MAX_PDF_BYTES:
-                    return None
-                buf.extend(chunk)
-                if len(buf) >= 5 and not buf.startswith(b"%PDF-"):
-                    return None
-            return bytes(buf) if buf.startswith(b"%PDF-") else None
+            redir_host = (urlparse(redir_url).hostname or "").lower()
+            if redir_host in TR_DOCUMENT_HOSTS:
+                client.cookies.clear()
+                data2, _ = await _stream_once(redir_url, {})
+                return data2
+        return None
 
     async def _download_and_parse_detail_pdf(
-        self, client: httpx.AsyncClient, detail: dict[str, Any] | None
-    ) -> tuple[CanonicalBrokerageEvent | None, int]:
+        self,
+        client: httpx.AsyncClient,
+        detail: dict[str, Any] | None,
+        *,
+        timeline_item_id: str = "",
+        title: str | None = None,
+        event_date: date | None = None,
+        parse_event: bool = True,
+        timeline_source: str = "transactions",
+        skipped_hosts: set[str] | None = None,
+        skipped_actions: set[str] | None = None,
+        max_docs: int | None = None,
+    ) -> tuple[CanonicalBrokerageEvent | None, int, str | None]:
         """Download statement PDFs from allowlisted TR S3 hosts (GET-only, stateless)."""
         attempted = 0
-        for url in _extract_detail_document_urls(detail):
+        parsed_events: list[CanonicalBrokerageEvent] = []
+        last_doc_key: str | None = None
+        docs = _extract_detail_documents(
+            detail, skipped_hosts=skipped_hosts, skipped_actions=skipped_actions
+        )
+        if max_docs is not None:
+            docs = docs[: max(0, max_docs)]
+        tr_session = str(self._load_config().get("tr_session") or "").strip() or None
+        for url, doc_title, needs_auth in docs:
             attempted += 1
             try:
                 raw = await asyncio.wait_for(
-                    self._download_pdf_bytes(client, url), timeout=_MAX_PDF_DOWNLOAD_SECONDS
+                    self._download_pdf_bytes(
+                        client, url, auth_cookie=tr_session if needs_auth else None
+                    ),
+                    timeout=_MAX_PDF_DOWNLOAD_SECONDS,
                 )
                 if raw is None:
                     continue
-                return await asyncio.to_thread(parse_trade_republic_pdf, raw), attempted
-            except (httpx.HTTPError, ValueError, TimeoutError):
+                doc_key: str | None = None
+                if self._doc_vault is not None:
+                    fname = _build_vault_pdf_filename(
+                        event_date=event_date,
+                        doc_title=doc_title,
+                        item_title=title,
+                        timeline_item_id=timeline_item_id,
+                    )
+                    doc_key = self._doc_vault.put(
+                        "trade_republic",
+                        raw,
+                        filename=fname,
+                        content_type="application/pdf",
+                        account_external_id=TR_DEPOT_ACCOUNT_ID,
+                        metadata={
+                            **({"timeline_item_id": timeline_item_id} if timeline_item_id else {}),
+                            **({"title": title} if title else {}),
+                            **({"doc_title": doc_title} if doc_title else {}),
+                            **(
+                                {"event_date": event_date.isoformat()}
+                                if event_date is not None
+                                else {}
+                            ),
+                            "timeline_source": timeline_source,
+                        },
+                    )
+                    last_doc_key = doc_key
+                if parse_event:
+                    try:
+                        parsed = await asyncio.to_thread(parse_trade_republic_pdf, raw)
+                        if doc_key:
+                            parsed = parsed.model_copy(update={"source_doc_key": doc_key})
+                        parsed_events.append(parsed)
+                    except ValueError:
+                        pass
+            except (httpx.HTTPError, TimeoutError):
                 continue
-        return None, attempted
+        if parsed_events:
+            combined = combine_trade_republic_pdf_events(parsed_events)
+            return combined, attempted, combined.source_doc_key or last_doc_key
+        return None, attempted, last_doc_key
 
     def _active_pending_2fa(self) -> dict[str, Any] | None:
         return load_fresh_vault_map(self._vault, TR_PENDING_2FA_NAMESPACE, TR_PENDING_2FA_TTL).get(
@@ -1112,14 +1256,19 @@ class TradeRepublicConnector:
         return snapshots
 
     async def _fetch_timeline_items(
-        self, ws: _ReadOnlyTRWebSocketSession, *, date_from: date, date_to: date
+        self,
+        ws: _ReadOnlyTRWebSocketSession,
+        *,
+        date_from: date,
+        date_to: date,
+        topic: str = "timelineTransactions",
     ) -> list[tuple[datetime, dict[str, Any]]]:
         collected: list[tuple[datetime, dict[str, Any]]] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
 
         for _ in range(_MAX_TIMELINE_PAGES):
-            payload = {"type": "timelineTransactions", **({"after": cursor} if cursor else {})}
+            payload = {"type": topic, **({"after": cursor} if cursor else {})}
             page = await ws.subscribe_once(payload)
             if (
                 not isinstance(page, dict)
@@ -1206,6 +1355,12 @@ class TradeRepublicConnector:
 
         events: list[CanonicalBrokerageEvent] = []
         pdf_budget = _MAX_PDFS_PER_SYNC
+        seen_detail_ids: set[str] = set()
+        skipped_hosts: set[str] = set()
+        skipped_actions: set[str] = set()
+        tx_pdfs_attempted = 0
+        tx_pdfs_parsed = 0
+        activity_pdfs_attempted = 0
         async with self._ws_session() as ws, self._doc_http_client_factory() as doc_client:
             for ts, item in await self._fetch_timeline_items(
                 ws, date_from=date_from, date_to=date_to
@@ -1213,6 +1368,8 @@ class TradeRepublicConnector:
                 if (ev_type := _classify_timeline_brokerage_event(item)) is None:
                     continue
                 item_id = _clean_item_id(item.get("id"))
+                if item_id:
+                    seen_detail_ids.add(item_id)
                 title = str(item.get("title") or "").strip()[:200] or None
 
                 detail: dict[str, Any] | None = None
@@ -1230,11 +1387,25 @@ class TradeRepublicConnector:
 
                 ev: CanonicalBrokerageEvent | None = None
                 payload_source: str | None = None
+                archived_doc_key: str | None = None
                 if pdf_budget > 0:
-                    ev, used = await self._download_and_parse_detail_pdf(doc_client, detail)
+                    ev, used, archived_doc_key = await self._download_and_parse_detail_pdf(
+                        doc_client,
+                        detail,
+                        timeline_item_id=item_id,
+                        title=title,
+                        event_date=ts.date(),
+                        parse_event=True,
+                        timeline_source="transactions",
+                        skipped_hosts=skipped_hosts,
+                        skipped_actions=skipped_actions,
+                        max_docs=pdf_budget,
+                    )
                     pdf_budget -= used
+                    tx_pdfs_attempted += used
                     if ev is not None:
                         payload_source = "trade_republic_api_pdf"
+                        tx_pdfs_parsed += 1
 
                 if ev is None:
                     amt, ccy = _extract_item_amount(item)
@@ -1288,6 +1459,7 @@ class TradeRepublicConnector:
                             "name": title or ev.name,
                             "dedup_key": dedup_key,
                             "raw_external_id": item_id or ev.raw_external_id,
+                            "source_doc_key": ev.source_doc_key or archived_doc_key,
                             "raw_payload": _minimal_timeline_payload(
                                 item,
                                 source=payload_source,
@@ -1300,4 +1472,83 @@ class TradeRepublicConnector:
                         }
                     )
                 )
+
+            # Archive Postbox / activity log PDFs (tax reports, quarterly depot/account statements)
+            if self._doc_vault is not None and pdf_budget > 0:
+                try:
+                    activity_items = await self._fetch_timeline_items(
+                        ws,
+                        date_from=date_from,
+                        date_to=date_to,
+                        topic="timelineActivityLog",
+                    )
+                except TradeRepublicAuthRequiredError:
+                    raise
+                except TradeRepublicError as exc:
+                    logger.warning("TR timelineActivityLog fetch skipped (%s)", type(exc).__name__)
+                    activity_items = []
+
+                for ts, item in activity_items:
+                    if pdf_budget <= 0:
+                        break
+                    item_id = _clean_item_id(item.get("id"))
+                    if not item_id or item_id in seen_detail_ids:
+                        continue
+                    seen_detail_ids.add(item_id)
+                    title = str(item.get("title") or "").strip()[:200] or None
+                    try:
+                        raw_detail = await ws.subscribe_once(
+                            {"type": "timelineDetailV2", "id": item_id}
+                        )
+                    except TradeRepublicAuthRequiredError:
+                        raise
+                    except TradeRepublicError:
+                        continue
+                    if not isinstance(raw_detail, dict):
+                        continue
+                    ev_act, used, act_doc_key = await self._download_and_parse_detail_pdf(
+                        doc_client,
+                        raw_detail,
+                        timeline_item_id=item_id,
+                        title=title,
+                        event_date=ts.date(),
+                        parse_event=True,
+                        timeline_source="activity_log",
+                        skipped_hosts=skipped_hosts,
+                        skipped_actions=skipped_actions,
+                        max_docs=pdf_budget,
+                    )
+                    pdf_budget -= used
+                    activity_pdfs_attempted += used
+                    if (
+                        ev_act is not None
+                        and ev_act.event_type == BrokerageEventType.VORABPAUSCHALE
+                    ):
+                        events.append(
+                            ev_act.model_copy(
+                                update={
+                                    "name": ev_act.name or title,
+                                    "dedup_key": f"tr:ws:{item_id}",
+                                    "raw_external_id": item_id,
+                                    "source_doc_key": ev_act.source_doc_key or act_doc_key,
+                                    "raw_payload": _minimal_timeline_payload(
+                                        item,
+                                        source="trade_republic_api_pdf",
+                                        isin=ev_act.isin,
+                                        gross_amount=ev_act.gross_amount,
+                                    ),
+                                }
+                            )
+                        )
+
+        logger.info(
+            "TR brokerage sync finished: events=%d, tx_pdfs=%d (parsed=%d), "
+            "activity_pdfs=%d, skipped_hosts=%s, skipped_actions=%s",
+            len(events),
+            tx_pdfs_attempted,
+            tx_pdfs_parsed,
+            activity_pdfs_attempted,
+            sorted(skipped_hosts),
+            sorted(skipped_actions),
+        )
         return events

@@ -349,11 +349,69 @@ class IngestorRepository:
         return inserted
 
     async def insert_brokerage_events(
-        self, account_id: UUID, events: list[CanonicalBrokerageEvent]
+        self,
+        account_id: UUID,
+        events: list[CanonicalBrokerageEvent],
+        *,
+        replace_on_conflict: bool = False,
     ) -> int:
         if not events:
             return 0
         inserted = 0
+        insert_base = """
+            INSERT INTO finance.brokerage_events (
+                account_id, event_type, isin, wkn, ticker, name,
+                quantity, unit_price, gross_amount, net_amount, fees,
+                trade_currency, settlement_currency, fx_rate,
+                trade_date, settlement_date, tax_year, realized_gain_loss,
+                dedup_key, raw_payload_id, source_doc_key
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+        """
+        sql_upsert = (
+            insert_base
+            + """
+            ON CONFLICT (account_id, dedup_key) DO UPDATE SET
+                event_type = EXCLUDED.event_type,
+                isin = COALESCE(EXCLUDED.isin, finance.brokerage_events.isin),
+                wkn = COALESCE(EXCLUDED.wkn, finance.brokerage_events.wkn),
+                ticker = COALESCE(EXCLUDED.ticker, finance.brokerage_events.ticker),
+                name = COALESCE(EXCLUDED.name, finance.brokerage_events.name),
+                quantity = COALESCE(EXCLUDED.quantity, finance.brokerage_events.quantity),
+                unit_price = COALESCE(EXCLUDED.unit_price, finance.brokerage_events.unit_price),
+                gross_amount = COALESCE(
+                    EXCLUDED.gross_amount, finance.brokerage_events.gross_amount
+                ),
+                net_amount = COALESCE(EXCLUDED.net_amount, finance.brokerage_events.net_amount),
+                fees = COALESCE(EXCLUDED.fees, finance.brokerage_events.fees),
+                trade_currency = COALESCE(
+                    EXCLUDED.trade_currency, finance.brokerage_events.trade_currency
+                ),
+                settlement_currency = EXCLUDED.settlement_currency,
+                fx_rate = COALESCE(EXCLUDED.fx_rate, finance.brokerage_events.fx_rate),
+                trade_date = EXCLUDED.trade_date,
+                settlement_date = COALESCE(
+                    EXCLUDED.settlement_date, finance.brokerage_events.settlement_date
+                ),
+                tax_year = EXCLUDED.tax_year,
+                realized_gain_loss = COALESCE(
+                    EXCLUDED.realized_gain_loss, finance.brokerage_events.realized_gain_loss
+                ),
+                raw_payload_id = COALESCE(
+                    EXCLUDED.raw_payload_id, finance.brokerage_events.raw_payload_id
+                ),
+                source_doc_key = COALESCE(
+                    EXCLUDED.source_doc_key, finance.brokerage_events.source_doc_key
+                )
+            RETURNING id
+            """
+        )
+        sql_insert_only = (
+            insert_base + " ON CONFLICT (account_id, dedup_key) DO NOTHING RETURNING id"
+        )
+        query = sql_upsert if replace_on_conflict else sql_insert_only
         async with self._pools.ingestor_conn() as conn, conn.transaction():
             for ev in events:
                 raw_id = await self._upsert_raw_payload(
@@ -365,20 +423,7 @@ class IngestorRepository:
                 )
                 ev_row = await _fetchone(
                     conn,
-                    """
-                    INSERT INTO finance.brokerage_events (
-                        account_id, event_type, isin, wkn, ticker, name,
-                        quantity, unit_price, gross_amount, net_amount, fees,
-                        trade_currency, settlement_currency, fx_rate,
-                        trade_date, settlement_date, tax_year, realized_gain_loss,
-                        dedup_key, raw_payload_id, source_doc_key
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                    )
-                    ON CONFLICT (account_id, dedup_key) DO NOTHING
-                    RETURNING id
-                    """,
+                    query,
                     (
                         account_id,
                         ev.event_type.value,
@@ -406,6 +451,11 @@ class IngestorRepository:
                 if ev_row is None:
                     continue
                 inserted += 1
+                if replace_on_conflict:
+                    await conn.execute(
+                        "DELETE FROM finance.brokerage_tax_lines WHERE brokerage_event_id = %s",
+                        (ev_row["id"],),
+                    )
                 for tl in ev.tax_lines:
                     await conn.execute(
                         """
@@ -537,6 +587,66 @@ class IngestorRepository:
             )
             return int(row["cnt"]) if row else 0
 
+    async def list_accounts_by_provider(
+        self, provider: str | None = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        async with self._pools.ingestor_conn() as conn:
+            if provider is not None:
+                rows = await _fetchall(
+                    conn,
+                    "SELECT id, provider, alias, external_id, account_type, currency "
+                    "FROM finance.accounts WHERE provider = %s ORDER BY alias ASC",
+                    (provider,),
+                )
+            else:
+                rows = await _fetchall(
+                    conn,
+                    "SELECT id, provider, alias, external_id, account_type, currency "
+                    "FROM finance.accounts ORDER BY provider ASC, alias ASC",
+                )
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            grouped.setdefault(str(r["provider"]), []).append(dict(r))
+        return grouped
+
+    async def list_accounts_with_tx_bounds(self) -> list[dict[str, Any]]:
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT a.id, a.provider, a.institution_name, a.external_id, a.alias,
+                       a.account_type, a.currency, a.is_tracked,
+                       COUNT(t.id) AS tx_count,
+                       MIN(t.booked_at)::date AS min_date,
+                       MAX(t.booked_at)::date AS max_date
+                FROM finance.accounts a
+                LEFT JOIN finance.transactions t ON t.account_id = a.id
+                GROUP BY a.id
+                ORDER BY a.is_tracked DESC, a.provider ASC, a.alias ASC
+                """,
+            )
+        return [dict(r) for r in rows]
+
+    async def list_account_transactions_for_overlap(self, account_id: UUID) -> list[dict[str, Any]]:
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT booked_at::date AS booked_date,
+                       value_date,
+                       amount,
+                       currency,
+                       counterparty_name,
+                       description,
+                       dedup_key
+                FROM finance.transactions
+                WHERE account_id = %s
+                ORDER BY booked_at ASC, id ASC
+                """,
+                (account_id,),
+            )
+        return [dict(r) for r in rows]
+
     async def get_dashboard_summary(self) -> dict[str, Any]:
         async with self._pools.ingestor_conn() as conn:
             accounts = await _fetchall(
@@ -663,6 +773,7 @@ class IngestorRepository:
                        be.isin, be.ticker, be.name, be.quantity, be.unit_price,
                        be.gross_amount, be.net_amount, be.fees,
                        be.trade_currency, be.settlement_currency, be.realized_gain_loss,
+                       be.source_doc_key,
                        a.alias AS account_alias,
                        rp.payload->>'source' AS payload_source,
                        COALESCE(
@@ -698,6 +809,94 @@ class IngestorRepository:
             "brokerage_events": [dict(r) for r in events],
             "tax_summary": [dict(r) for r in tax_summary],
         }
+
+    async def get_fifo_brokerage_events(self) -> list[dict[str, Any]]:
+        """Fetch all stock/share-moving brokerage events chronologically for FIFO tax ledger."""
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT be.id, be.account_id, a.alias AS account_alias, a.provider,
+                       a.institution_country,
+                       be.trade_date, be.settlement_date, be.tax_year, be.event_type,
+                       be.isin, be.ticker, be.name, be.quantity, be.unit_price,
+                       be.gross_amount, be.net_amount, be.fees,
+                       be.trade_currency, be.settlement_currency, be.source_doc_key,
+                       rp.payload AS raw_payload
+                FROM finance.brokerage_events be
+                JOIN finance.accounts a ON a.id = be.account_id
+                LEFT JOIN finance.raw_payloads rp ON rp.id = be.raw_payload_id
+                WHERE be.event_type IN ('buy', 'sell', 'transfer_in', 'transfer_out', 'split')
+                ORDER BY be.trade_date ASC, be.ingested_at ASC, be.id ASC
+                """,
+            )
+        return [dict(r) for r in rows]
+
+    async def get_income_tax_events_for_fifo(self) -> list[dict[str, Any]]:
+        """Fetch dividends, distributions, interest, Vorabpauschale & tax lines for Anlage KAP."""
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT be.id, be.account_id, a.alias AS account_alias, a.provider,
+                       a.institution_country,
+                       be.trade_date, be.tax_year, be.event_type,
+                       be.isin, be.ticker, be.name,
+                       be.gross_amount, be.net_amount, be.fees,
+                       be.trade_currency, be.settlement_currency, be.source_doc_key,
+                       COALESCE(
+                           (SELECT jsonb_agg(jsonb_build_object(
+                               'tax_type', tl.tax_type,
+                               'jurisdiction', tl.jurisdiction,
+                               'amount', tl.amount,
+                               'currency', tl.currency
+                           ) ORDER BY tl.tax_type)
+                           FROM finance.brokerage_tax_lines tl
+                           WHERE tl.brokerage_event_id = be.id),
+                           '[]'::jsonb
+                       ) AS tax_lines
+                FROM finance.brokerage_events be
+                JOIN finance.accounts a ON a.id = be.account_id
+                WHERE be.event_type IN (
+                    'dividend', 'distribution', 'interest', 'vorabpauschale', 'tax_adjustment'
+                )
+                ORDER BY be.trade_date ASC, be.ingested_at ASC, be.id ASC
+                """,
+            )
+        return [dict(r) for r in rows]
+
+    async def get_latest_positions_for_fifo(self) -> list[dict[str, Any]]:
+        """Fetch latest broker-reported position snapshots for FIFO share cross-checking."""
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT p.account_id, p.account_alias, a.provider, p.security_key,
+                       p.isin, p.ticker, p.name, p.quantity, p.market_value,
+                       p.cost_basis, p.currency, p.captured_at
+                FROM finance.v_latest_positions p
+                JOIN finance.accounts a ON a.id = p.account_id
+                ORDER BY p.account_alias ASC, p.security_key ASC
+                """,
+            )
+        return [dict(r) for r in rows]
+
+    async def get_latest_positions_with_accounts(self) -> list[dict[str, Any]]:
+        """Return latest open positions with account external_id for live price refresh."""
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT p.account_id, a.external_id AS account_external_id,
+                       p.security_key, p.isin, p.wkn, p.ticker, p.name,
+                       p.quantity, p.unit_price, p.market_value, p.cost_basis,
+                       p.currency, p.source, p.captured_at
+                FROM finance.v_latest_positions p
+                JOIN finance.accounts a ON a.id = p.account_id
+                ORDER BY p.account_id, p.security_key
+                """,
+            )
+        return [dict(r) for r in rows]
 
     async def get_recent_transactions(self, *, limit: int = 50) -> list[dict[str, Any]]:
         async with self._pools.ingestor_conn() as conn:

@@ -1,6 +1,6 @@
 [project]
 name = "ha-finance"
-version = "0.1.0"
+version = "0.2.0"
 description = "Strictly read-only Home Assistant App for financial ingestion into PostgreSQL with a scoped Agent REST/MCP API."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -16,6 +16,7 @@ dependencies = [
     "mcp>=2.0.0,<3.0.0",
     "fints>=5.0.0,<6.0.0",
     "pypdf>=5.0.0,<6.0.0",
+    "fpdf2>=2.8.0,<3.0.0",
     "websockets>=13.0",
 ]
 

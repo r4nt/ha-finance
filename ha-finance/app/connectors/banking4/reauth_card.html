@@ -1,0 +1,32 @@
+<div class="card">
+  <h2>Banking4 Vault (.sub) — Historical Backfill &amp; Overlap Verification</h2>
+  <p class="muted" style="margin-top:-0.25rem;">
+    Directly decrypt a Subsembly Banking4 (<code>.sub</code>) vault in memory to backfill all
+    historical accounts in one shot (e.g. pre-2024 DKB, pre-90-day Comdirect).
+  </p>
+
+  <div class="steps">
+    <strong>Security &amp; Merge Guarantees:</strong>
+    <ol>
+      <li><strong>Password never saved:</strong> used once in memory to unlock the vault, then discarded. The <code>.sub</code> file is not stored on disk.</li>
+      <li><strong>Bank credentials untouched:</strong> only account metadata and statements (<code>AcctsNew</code> + <code>Stmt</code>) are read — online banking contacts/credentials/outbox are never decrypted.</li>
+      <li><strong>2-step overlap verification:</strong> Step 1 previews every account, cross-checks the overlap window against your live DB to detect any missing gap, and lets you confirm mappings before inserting a single row.</li>
+    </ol>
+  </div>
+
+  <form method="post" action="{{ base }}/reauth/banking4/preview" enctype="multipart/form-data">
+    <label for="b4_vault_file">1. Banking4 Vault File (<code>.sub</code>)</label>
+    <input id="b4_vault_file" name="vault_file" type="file" accept=".sub" required>
+
+    <label for="b4_password">2. Vault Password (used once in memory)</label>
+    <input id="b4_password" name="password" type="password" autocomplete="off" placeholder="Vault password">
+
+    <details class="advanced">
+      <summary>Advanced: Device-Bound Vault GUID (only if required by your vault)</summary>
+      <label for="b4_device_guid">Device GUID (optional)</label>
+      <input id="b4_device_guid" name="device_guid" placeholder="01234567-89ab-cdef-0123-456789abcdef">
+    </details>
+
+    <button type="submit">Preview &amp; Verify Overlap</button>
+  </form>
+</div>

@@ -787,3 +787,313 @@ async def test_schwab_reauth_plugin_routes_and_template(tmp_path: Path) -> None:
         r_disc = await client.post("/reauth/schwab/disconnect")
         assert r_disc.status_code == 303
         assert "Disconnected" in r_disc.headers["location"]
+
+
+def test_parse_schwab_json_transactions_and_positions() -> None:
+    import json
+
+    from app.connectors.schwab.json_import import parse_schwab_json_export
+
+    tx_export = json.dumps(
+        {
+            "FromDate": "01/01/2026",
+            "ToDate": "12/26/2026",
+            "BrokerageTransactions": [
+                {
+                    "Date": "10/30/2026 as of 10/29/2026",
+                    "Action": "Buy",
+                    "Symbol": "AAPL",
+                    "Description": "APPLE INC",
+                    "Quantity": "10.5",
+                    "Price": "$200.00",
+                    "Fees & Comm": "$1.25",
+                    "Amount": "-$2,101.25",
+                },
+                {
+                    "Date": "11/15/2026",
+                    "Action": "Qualified Dividend",
+                    "Symbol": "AAPL",
+                    "Description": "APPLE INC",
+                    "Quantity": "",
+                    "Price": "",
+                    "Fees & Comm": "",
+                    "Amount": "$100.00",
+                },
+                {
+                    "Date": "11/15/2026",
+                    "Action": "NRA Tax Adj",
+                    "Symbol": "AAPL",
+                    "Description": "NON-RESIDENT ALIEN TAX WITHHELD",
+                    "Quantity": "",
+                    "Price": "",
+                    "Fees & Comm": "",
+                    "Amount": "($15.00)",
+                },
+                {
+                    "Date": "12/01/2026",
+                    "Action": "MoneyLink Transfer",
+                    "Symbol": "",
+                    "Description": "BANK TRANSFER",
+                    "Quantity": "",
+                    "Price": "",
+                    "Fees & Comm": "",
+                    "Amount": "$500.00",
+                },
+            ],
+        }
+    ).encode("utf-8")
+
+    b1 = parse_schwab_json_export(tx_export, filename="Individual_XXX1234_Transactions_2026.json")
+    assert b1.account.external_id == "schwab:json:1234"
+    assert b1.account.alias == "Schwab Brokerage (1234)"
+    assert len(b1.transactions) == 4
+    assert len(b1.brokerage_events) == 3  # MoneyLink Transfer is cash-only
+
+    buy_ev, div_ev, tax_ev = b1.brokerage_events
+    assert buy_ev.event_type == BrokerageEventType.BUY
+    assert buy_ev.trade_date == date(2026, 10, 29)
+    assert buy_ev.settlement_date == date(2026, 10, 30)
+    assert buy_ev.quantity == Decimal("10.50000000")
+    assert buy_ev.gross_amount == Decimal("2100.0000")
+    assert buy_ev.fees == Decimal("1.2500")
+    assert div_ev.event_type == BrokerageEventType.DIVIDEND
+    assert tax_ev.event_type == BrokerageEventType.TAX_ADJUSTMENT
+    assert len(tax_ev.tax_lines) == 1
+    assert tax_ev.tax_lines[0].tax_type == BrokerageTaxType.WITHHOLDING_TAX
+    assert tax_ev.tax_lines[0].jurisdiction == "US"
+    assert tax_ev.tax_lines[0].amount == Decimal("15.0000")
+
+    # Deterministic dedup keys across re-imports
+    b1_again = parse_schwab_json_export(
+        tx_export, filename="Individual_XXX1234_Transactions_2026.json"
+    )
+    assert [t.dedup_key for t in b1.transactions] == [t.dedup_key for t in b1_again.transactions]
+    assert [e.dedup_key for e in b1.brokerage_events] == [
+        e.dedup_key for e in b1_again.brokerage_events
+    ]
+
+    # Positions JSON with Cash & Cash Investments row
+    pos_export = json.dumps(
+        {
+            "Positions": [
+                {
+                    "Symbol": "VTI",
+                    "Description": "VANGUARD TOTAL STOCK MKT ETF",
+                    "Quantity": "25.1234",
+                    "Price": "$280.50",
+                    "Market Value": "$7,047.11",
+                    "Cost Basis": "$6,200.00",
+                },
+                {
+                    "Symbol": "Cash & Cash Investments",
+                    "Market Value": "$1,234.56",
+                },
+            ]
+        }
+    ).encode("utf-8")
+    b2 = parse_schwab_json_export(pos_export, account_label="My Schwab")
+    assert len(b2.positions) == 1
+    assert b2.positions[0].ticker == "VTI"
+    assert b2.positions[0].market_value == Decimal("7047.1100")
+    assert b2.positions[0].cost_basis == Decimal("6200.0000")
+    assert len(b2.balances) == 1
+    assert b2.balances[0].balance == Decimal("1234.5600")
+
+    # Fail closed on invalid or empty JSON
+    with pytest.raises(ValueError, match="Invalid file"):
+        parse_schwab_json_export(b"<html>not json</html>")
+    with pytest.raises(ValueError, match="No Schwab transactions or positions"):
+        parse_schwab_json_export(b'{"unrelated": []}')
+
+    # Minimal .xlsx workbook (Equity Award Center vested + unvested rows)
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<si><t>Symbol</t></si><si><t>Status</t></si><si><t>Vested Shares</t></si>"
+            "<si><t>Market Value</t></si><si><t>GOOG</t></si><si><t>Vested</t></si>"
+            "<si><t>Unvested</t></si></sst>",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<sheetData>"
+            '<row r="1">'
+            '<c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c>'
+            '<c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c>'
+            "</row>"
+            '<row r="2">'
+            '<c r="A2" t="s"><v>4</v></c><c r="B2" t="s"><v>5</v></c>'
+            '<c r="C2"><v>15</v></c><c r="D2"><v>2700.00</v></c>'
+            "</row>"
+            '<row r="3">'
+            '<c r="A3" t="s"><v>4</v></c><c r="B3" t="s"><v>6</v></c>'
+            '<c r="C3"><v>50</v></c><c r="D3"><v>9000.00</v></c>'
+            "</row>"
+            "</sheetData></worksheet>",
+        )
+    b_xlsx = parse_schwab_json_export(
+        buf.getvalue(), filename="EquityAwards_2026.xlsx", account_label="Schwab EAC"
+    )
+    assert len(b_xlsx.positions) == 1
+    assert b_xlsx.positions[0].ticker == "GOOG"
+    assert b_xlsx.positions[0].quantity == Decimal("15.00000000")
+    assert b_xlsx.positions[0].market_value == Decimal("2700.0000")
+    assert b_xlsx.positions[0].unit_price == Decimal("180.000000")
+
+    # Multi-sheet Schwab EAC .xlsx (Sheet 1 Grants schedule ignored; Sheet 2 Available to Sell used)
+    buf2 = io.BytesIO()
+    with zipfile.ZipFile(buf2, "w") as zf:
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>Symbol</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>Granted</t></is></c>'
+            '<c r="C1" t="inlineStr"><is><t>Vested</t></is></c>'
+            '<c r="D1" t="inlineStr"><is><t>Unvested</t></is></c>'
+            "</row>"
+            '<row r="2">'
+            '<c r="A2" t="inlineStr"><is><t>ACME</t></is></c>'
+            '<c r="B2"><v>500</v></c><c r="C2"><v>400</v></c><c r="D2"><v>100</v></c>'
+            "</row>"
+            "</sheetData></worksheet>",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet2.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>Symbol</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>Shares</t></is></c>'
+            '<c r="C1" t="inlineStr"><is><t>Available to Sell</t></is></c>'
+            '<c r="D1" t="inlineStr"><is><t>Market Value</t></is></c>'
+            '<c r="E1" t="inlineStr"><is><t>Acquisition Price</t></is></c>'
+            "</row>"
+            '<row r="2">'
+            '<c r="A2" t="inlineStr"><is><t>ACME</t></is></c>'
+            '<c r="B2"><v>100</v></c><c r="C2"><v>0</v></c>'
+            '<c r="D2"><v>0</v></c><c r="E2"><v>50</v></c>'
+            "</row>"
+            '<row r="3">'
+            '<c r="A3" t="inlineStr"><is><t>ACME</t></is></c>'
+            '<c r="B3"><v>25</v></c><c r="C3"><v>25</v></c>'
+            '<c r="D3"><v>5000</v></c><c r="E3"><v>120</v></c>'
+            "</row>"
+            "</sheetData></worksheet>",
+        )
+    b_xlsx2 = parse_schwab_json_export(
+        buf2.getvalue(), filename="EAC_EquityDetails.xlsx", account_label="Schwab Equity Awards"
+    )
+    assert len(b_xlsx2.positions) == 1
+    assert b_xlsx2.positions[0].ticker == "ACME"
+    assert b_xlsx2.positions[0].quantity == Decimal("25.00000000")
+    assert b_xlsx2.positions[0].market_value == Decimal("5000.0000")
+    assert b_xlsx2.positions[0].cost_basis == Decimal("3000.0000")
+
+    # Schwab Equity Award Center JSON (Deposit with nested TransactionDetails + Sale)
+    eac_export = json.dumps(
+        {
+            "Transactions": [
+                {
+                    "Date": "03/28/2025",
+                    "Action": "Deposit",
+                    "Symbol": "GOOG",
+                    "Description": "RS",
+                    "Quantity": "20",
+                    "Amount": "",
+                    "TransactionDetails": [
+                        {
+                            "Details": {
+                                "VestDate": "03/25/2025",
+                                "AwardId": "C0001234",
+                                "FairMarketValuePrice": "$170.50",
+                                "NetSharesDeposited": "20",
+                                "Taxes": "$1,200.00",
+                            }
+                        }
+                    ],
+                },
+                {
+                    "Date": "04/10/2025",
+                    "Action": "Sale",
+                    "Symbol": "GOOG",
+                    "Description": "RS",
+                    "Quantity": "5",
+                    "FeesAndCommissions": "$0.15",
+                    "Amount": "$874.85",
+                    "TransactionDetails": [
+                        {
+                            "Details": {
+                                "Shares": "2",
+                                "VestFairMarketValue": "$110.00",
+                                "SalePrice": "$170.00",
+                                "TotalCostBasis": "$220.00",
+                                "RealizedGainLoss": "$120.00",
+                                "HoldingPeriod": "Long Term",
+                            }
+                        },
+                        {
+                            "Details": {
+                                "Shares": "3",
+                                "VestFairMarketValue": "$120.00",
+                                "SalePrice": "$180.00",
+                                "TotalCostBasis": "$360.00",
+                                "RealizedGainLoss": "$180.00",
+                                "HoldingPeriod": "Short Term",
+                            }
+                        },
+                    ],
+                },
+                {
+                    "Date": "05/01/2025",
+                    "Action": "Exercise and Sell",
+                    "Symbol": "GOOG",
+                    "Description": "NQSO",
+                    "Quantity": "10",
+                    "FeesAndCommissions": "$1.00",
+                    "Amount": "$699.00",
+                    "OptionExerciseSummary": {
+                        "Details": {
+                            "ExerciseCost": "$1,000.00",
+                            "Taxes": "$300.00",
+                            "GrossProceeds": "$2,000.00",
+                            "NetProceeds": "$699.00",
+                        }
+                    },
+                    "TransactionDetails": [
+                        {"Details": {"SharesExercised": "10", "SalePrice": "$200.00"}}
+                    ],
+                },
+            ]
+        }
+    ).encode("utf-8")
+    b_eac = parse_schwab_json_export(eac_export, account_label="Schwab Equity Awards")
+    assert b_eac.raw_row_count == 3
+    assert b_eac.multi_lot_rows == 1
+    assert b_eac.multi_lot_price_diffs == 1
+    assert b_eac.multi_lot_qty_mismatches == 0
+    assert len(b_eac.brokerage_events) == 3
+    assert b_eac.brokerage_events[0].event_type == BrokerageEventType.TRANSFER_IN
+    assert b_eac.brokerage_events[0].trade_date == date(2025, 3, 25)
+    assert b_eac.brokerage_events[0].settlement_date == date(2025, 3, 28)
+    assert b_eac.brokerage_events[0].raw_payload["award_id"] == "C0001234"
+    assert b_eac.brokerage_events[0].quantity == Decimal("20.00000000")
+    assert b_eac.brokerage_events[0].unit_price == Decimal("170.500000")
+    assert b_eac.brokerage_events[0].tax_lines[0].amount == Decimal("1200.0000")
+    assert b_eac.brokerage_events[1].event_type == BrokerageEventType.SELL
+    assert b_eac.brokerage_events[1].unit_price == Decimal("176.000000")
+    assert b_eac.brokerage_events[1].realized_gain_loss == Decimal("300.0000")
+    assert b_eac.brokerage_events[1].raw_payload["total_cost_basis"] == "580.0000"
+    assert b_eac.brokerage_events[2].event_type == BrokerageEventType.SELL
+    assert b_eac.brokerage_events[2].unit_price == Decimal("200.000000")
+    assert b_eac.brokerage_events[2].gross_amount == Decimal("2000.0000")
+    assert b_eac.brokerage_events[2].realized_gain_loss == Decimal("999.0000")
+    assert b_eac.brokerage_events[2].tax_lines[0].amount == Decimal("300.0000")

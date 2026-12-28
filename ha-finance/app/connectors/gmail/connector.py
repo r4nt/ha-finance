@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import io
 import re
 import secrets
@@ -25,7 +26,8 @@ from app.connectors.base import (
     readonly_http_client,
 )
 from app.domain.models import AuthState, AuthStatus
-from app.security.vault import SecretVault
+from app.security.doc_vault import DocumentVault
+from app.security.vault import SecretVault, VaultError
 
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -128,8 +130,9 @@ class GmailReadOnlyConnector:
         GMAIL_PENDING_NAMESPACE,
     )
 
-    def __init__(self, vault: SecretVault) -> None:
+    def __init__(self, vault: SecretVault, *, doc_vault: DocumentVault | None = None) -> None:
         self._vault = vault
+        self._doc_vault = doc_vault
         self._token_lock = asyncio.Lock()
 
     def _http(self) -> httpx.AsyncClient:
@@ -452,7 +455,12 @@ class GmailReadOnlyConnector:
                     continue
                 raw_msg = msg_resp.json()
                 pdf_texts = await self._fetch_pdf_attachments(
-                    client, headers=headers, safe_msg_id=safe_id, payload=raw_msg.get("payload")
+                    client,
+                    headers=headers,
+                    safe_msg_id=safe_id,
+                    raw_msg_id=msg_id,
+                    account_alias=account_alias,
+                    payload=raw_msg.get("payload"),
                 )
                 fetched.append(self._parse_message(account_alias, raw_msg, pdf_texts=pdf_texts))
         return fetched
@@ -463,6 +471,8 @@ class GmailReadOnlyConnector:
         *,
         headers: dict[str, str],
         safe_msg_id: str,
+        raw_msg_id: str,
+        account_alias: str,
         payload: Any,
     ) -> list[tuple[str, str]]:
         if not isinstance(payload, dict):
@@ -496,6 +506,15 @@ class GmailReadOnlyConnector:
                 pdf_bytes = base64.urlsafe_b64decode(raw_b64 + "===")
             except ValueError:
                 continue
+            if self._doc_vault is not None and pdf_bytes.startswith(b"%PDF-"):
+                with contextlib.suppress(VaultError, OSError):
+                    self._doc_vault.put(
+                        "gmail",
+                        pdf_bytes,
+                        filename=name,
+                        content_type="application/pdf",
+                        metadata={"account_alias": account_alias, "gmail_message_id": raw_msg_id},
+                    )
             if text := await asyncio.to_thread(_extract_pdf_attachment_text, pdf_bytes):
                 extracted.append((name, text))
         return extracted

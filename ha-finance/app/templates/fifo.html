@@ -1,0 +1,490 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>German FIFO Stock &amp; Anlage KAP Tax Ledger (§ 20 Abs. 4 EStG)</h2>
+  <p class="muted" style="margin:0.25rem 0 0;">
+    Strict per-(account, security) chronological FIFO using official <strong>Deutsche Bundesbank / ECB</strong>
+    daily reference rates (<code>BBEX3</code>, separate-date conversion — auto-fetched as needed).
+  </p>
+  {% if fx_infos %}
+  <div class="hint" style="margin-top:0.5rem;">
+    {% for info in fx_infos %}
+      <code>{{ info.series }}</code>: {{ info.min_date }} → {{ info.max_date }} ({{ info.count }} rates, latest 1 EUR = {{ info.latest_rate }} {{ info.currency }})
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if report and report.warnings %}
+  <details class="advanced" style="margin-top:0.85rem;">
+    <summary>Ledger Notes &amp; Warnings ({{ report.warnings | length }})</summary>
+    <ul class="muted" style="margin:0.45rem 0 0 1.2rem; padding:0; font-size:0.82rem;">
+      {% for w in report.warnings[:20] %}
+        <li>{{ w }}</li>
+      {% endfor %}
+      {% if report.warnings | length > 20 %}
+        <li>… and {{ (report.warnings | length) - 20 }} more.</li>
+      {% endif %}
+    </ul>
+  </details>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Annual Anlage KAP Tax Summary (EUR — Bundesbank Daily FX)</h2>
+  <p class="muted" style="margin:-0.25rem 0 0.75rem;">
+    Combines FIFO stock gains/losses (Method a), gross dividends/distributions, interest, Vorabpauschale, and
+    creditable foreign tax paid (15% US dividend withholding; § 19 option-exercise payroll withholding excluded).
+  </p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Year</th>
+          <th>Account</th>
+          <th>Filing</th>
+          <th class="num">Total Income<br><span class="muted" style="font-size:0.7rem;">Z.19 / Z.7</span></th>
+          <th class="num">Stock Gains<br><span class="muted" style="font-size:0.7rem;">Z.20</span></th>
+          <th class="num">Stock Losses<br><span class="muted" style="font-size:0.7rem;">Z.23</span></th>
+          <th class="num">Dividends</th>
+          <th class="num">Interest / Vorab.</th>
+          <th class="num">Foreign Tax Paid<br><span class="muted" style="font-size:0.7rem;">Quellensteuer · Z.41</span></th>
+          <th class="num">German Tax Paid</th>
+          <th>Export</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for k in kap_summary %}
+        <tr>
+          <td><strong>{{ k.tax_year }}</strong></td>
+          <td>{{ k.account_alias }}</td>
+          <td>
+            {% if k.is_foreign %}
+              <span class="pill pill-warn">{{ k.institution_country }} · Self-File</span>
+            {% else %}
+              <span class="pill pill-muted">DE · Bank Cert</span>
+            {% endif %}
+          </td>
+          <td class="num">
+            <strong>{{ "%.2f"|format(k.total_capital_income_eur) }}</strong>
+            {% if k.unmatched_qty > 0 %}<br><span class="pill pill-warn">missing {{ "%.2f"|format(k.unmatched_qty) }} sh</span>{% endif %}
+          </td>
+          <td class="num">{{ "%.2f"|format(k.stock_gains_eur) }}</td>
+          <td class="num">{% if k.stock_losses_eur > 0 %}-{{ "%.2f"|format(k.stock_losses_eur) }}{% else %}<span class="muted">0.00</span>{% endif %}</td>
+          <td class="num">{{ "%.2f"|format(k.dividends_eur) }}</td>
+          <td class="num">{{ "%.2f"|format(k.interest_eur + k.vorabpauschale_eur) }}</td>
+          <td class="num"><strong>{{ "%.2f"|format(k.foreign_withholding_tax_eur) }}</strong></td>
+          <td class="num muted">{{ "%.2f"|format(k.german_tax_withheld_eur) }}</td>
+          <td style="white-space:nowrap;">
+            <form method="get" action="{{ base }}/fifo/tax-report" style="display:inline-flex; gap:0.3rem; margin:0;">
+              <input type="hidden" name="tax_year" value="{{ k.tax_year }}">
+              <input type="hidden" name="account_id" value="{{ k.account_id }}">
+              <button type="submit" name="fmt" value="pdf" style="margin:0; padding:0.28rem 0.55rem; font-size:0.78rem;">PDF</button>
+              <button type="submit" name="fmt" value="html" class="btn-secondary" style="margin:0; padding:0.28rem 0.55rem; font-size:0.78rem;">HTML</button>
+              <button type="submit" name="fmt" value="csv" class="btn-secondary" style="margin:0; padding:0.28rem 0.55rem; font-size:0.78rem;">CSV</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="11" class="muted">No taxable brokerage income in selection.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <form method="get" action="{{ base }}/fifo" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap:0.75rem; align-items:end;">
+    <div>
+      <label for="f_acct">Filter Account</label>
+      <select id="f_acct" name="account_id">
+        <option value="">All accounts</option>
+        {% for aid, alias in accounts_opts %}
+          <option value="{{ aid }}" {% if sel_acct == aid %}selected{% endif %}>{{ alias }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label for="f_sec">Filter Security</label>
+      <select id="f_sec" name="security">
+        <option value="">All securities</option>
+        {% for sec in sec_opts %}
+          <option value="{{ sec }}" {% if sel_sec == sec %}selected{% endif %}>{{ sec }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label for="f_year">Filter Tax Year</label>
+      <select id="f_year" name="tax_year">
+        <option value="">All years</option>
+        {% for y in years_opts %}
+          <option value="{{ y }}" {% if sel_year == (y|string) %}selected{% endif %}>{{ y }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0 0 0.45rem; color:var(--text);">
+        <input type="checkbox" name="only_sales" value="1" {% if only_sales %}checked{% endif %} style="width:auto;">
+        Sales &amp; exercises only
+      </label>
+      <div>
+        <button type="submit" style="margin-top:0;">Apply Filter</button>
+        <a class="btn btn-secondary" style="margin-top:0; margin-left:0.35rem;" href="{{ base }}/fifo">Reset</a>
+      </div>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Annual Realized FIFO Gains by Security (EUR — § 20 Abs. 4 EStG, Method a)</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Year</th>
+          <th>Account</th>
+          <th>Security</th>
+          <th class="num">Sales</th>
+          <th class="num">Qty Sold</th>
+          <th class="num">Proceeds (EUR)</th>
+          <th class="num">Fees (EUR)</th>
+          <th class="num">FIFO Cost (EUR)</th>
+          <th class="num">Gain/Loss (EUR, a)</th>
+          <th class="num">FX Effect (a − b)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in annual_summary %}
+        <tr>
+          <td><strong>{{ r.tax_year }}</strong></td>
+          <td>{{ r.account_alias }}</td>
+          <td><code>{{ r.security_key }}</code></td>
+          <td class="num">{{ r.sale_count }}</td>
+          <td class="num">{{ "%.4f"|format(r.qty_sold) }}</td>
+          <td class="num">{{ "%.2f"|format(r.proceeds_eur) }}</td>
+          <td class="num">{{ "%.2f"|format(r.fees_eur) }}</td>
+          <td class="num">{{ "%.2f"|format(r.cost_basis_eur) }}</td>
+          <td class="num">
+            <strong>{{ "%.2f"|format(r.gain_loss_eur) }}</strong>
+            {% if r.unmatched_qty > 0 %}<br><span class="pill pill-warn">missing {{ "%.2f"|format(r.unmatched_qty) }} sh</span>{% endif %}
+          </td>
+          <td class="num muted">{{ "%+.2f"|format(r.fx_effect_eur) }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="10" class="muted">No FIFO sales in selection.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Current Open FIFO Positions vs. Broker Snapshot</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Account</th>
+          <th>Security</th>
+          <th class="num">FIFO Open Qty</th>
+          <th class="num">Broker Snapshot</th>
+          <th>Cross-Check</th>
+          <th class="num">Open Lots</th>
+          <th>Oldest → Newest Lot</th>
+          <th class="num">Cost Basis (EUR)</th>
+          <th class="num">Avg Cost (EUR)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in open_positions %}
+        <tr>
+          <td>{{ p.account_alias }}</td>
+          <td><strong>{{ p.security_name }}</strong><br><span class="muted"><code>{{ p.security_key }}</code></span></td>
+          <td class="num"><strong>{{ "%.4f"|format(p.open_qty) }}</strong></td>
+          <td class="num">
+            {% if p.broker_qty is not none %}
+              {{ "%.4f"|format(p.broker_qty) }}
+              {% if p.broker_captured_at %}<br><span class="muted" style="font-size:0.75rem;">{{ p.broker_captured_at }}</span>{% endif %}
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if p.reconciled is true %}
+              <span class="pill pill-ok">Exact match</span>
+            {% elif p.reconciled is false %}
+              <span class="pill pill-warn">Diff {{ "%+.4f"|format(p.qty_diff) }}</span>
+            {% else %}
+              <span class="pill pill-muted">No snapshot</span>
+            {% endif %}
+          </td>
+          <td class="num">{{ p.open_lot_count }}</td>
+          <td class="muted">{% if p.oldest_lot_date %}{{ p.oldest_lot_date }} → {{ p.newest_lot_date }}{% else %}—{% endif %}</td>
+          <td class="num">
+            <strong>{{ "%.2f"|format(p.cost_basis_eur) }} EUR</strong>
+            {% if p.currency != 'EUR' %}<br><span class="muted" style="font-size:0.76rem;">{{ "%.2f"|format(p.cost_basis_native) }} {{ p.currency }}</span>{% endif %}
+          </td>
+          <td class="num">{% if p.avg_cost_eur is not none %}{{ "%.4f"|format(p.avg_cost_eur) }} EUR{% else %}—{% endif %}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="9" class="muted">No open FIFO lots in selection.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if irr_rows %}
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.5rem;">
+    <h2 style="margin:0;">Performance: XIRR &amp; TWR vs. FIFO Gains (EUR)</h2>
+    {% if irr_report %}<span class="muted" style="font-size:0.8rem;">Valued as of {{ irr_report.as_of_date }} (ECB FX + live market quotes)</span>{% endif %}
+  </div>
+  <p class="muted" style="margin:0 0 0.75rem;">
+    Compares <strong>German FIFO P&amp;L</strong> (realized + unrealized + dividends) against
+    <strong>XIRR</strong> (money-weighted return reflecting deposit/vest timing) and
+    <strong>TWR</strong> (True Time-Weighted Return / TTWROR, independent of cashflow timing, split-adjusted using observed trade &amp; live EUR prices).
+  </p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Scope / Security</th>
+          <th>Period</th>
+          <th class="num">Invested (EUR)</th>
+          <th class="num">Sales + Divs</th>
+          <th class="num">Live Value</th>
+          <th class="num">FIFO Realized</th>
+          <th class="num">FIFO Unrealized</th>
+          <th class="num">Total Return</th>
+          <th class="num">XIRR (p.a.)</th>
+          <th class="num">TWR (p.a. / cum.)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in irr_rows %}
+        <tr {% if row.scope == 'portfolio' %}style="border-top:2px solid var(--accent); background:rgba(56,189,248,0.06);"{% elif row.scope == 'account' %}style="border-top:2px solid var(--border); background:rgba(148,163,184,0.06);"{% endif %}>
+          <td>
+            {% if row.scope == 'portfolio' %}
+              <strong>{{ row.account_alias }}</strong>
+              <span class="pill pill-ok" style="margin-left:0.35rem;">Portfolio</span>
+            {% elif row.scope == 'account' %}
+              <strong>{{ row.account_alias }}</strong>
+              <span class="pill pill-muted" style="margin-left:0.35rem;">Account Total</span>
+            {% else %}
+              <strong>{{ row.security_name }}</strong><br>
+              <span class="muted">{{ row.account_alias }} · <code>{{ row.security_key }}</code></span>
+            {% endif %}
+            {% if row.partial_history %}<br><span class="pill pill-warn">partial history</span>{% endif %}
+            {% if row.note and not row.partial_history %}<div class="hint">{{ row.note }}</div>{% endif %}
+          </td>
+          <td class="muted" style="white-space:nowrap; font-size:0.82rem;">
+            {% if row.first_date %}{{ row.first_date }}<br>→ {{ row.last_date }}{% else %}—{% endif %}
+          </td>
+          <td class="num">{{ "%.2f"|format(row.total_invested_eur) }}</td>
+          <td class="num">
+            {{ "%.2f"|format(row.realized_proceeds_eur + row.dividends_eur) }}
+            {% if row.dividends_eur > 0 %}<br><span class="muted" style="font-size:0.75rem;">div {{ "%.2f"|format(row.dividends_eur) }}</span>{% endif %}
+          </td>
+          <td class="num">{{ "%.2f"|format(row.current_value_eur) }}</td>
+          <td class="num">{{ "%+.2f"|format(row.fifo_realized_gain_eur) }}</td>
+          <td class="num">{{ "%+.2f"|format(row.fifo_unrealized_gain_eur) }}</td>
+          <td class="num">
+            <strong>{{ "%+.2f"|format(row.total_return_eur) }}</strong>
+            {% if row.simple_return_pct is not none %}<br><span class="muted" style="font-size:0.76rem;">{{ "%+.1f"|format(row.simple_return_pct) }}%</span>{% endif %}
+          </td>
+          <td class="num">
+            {% if row.xirr_pre_tax_pct is not none %}
+              <strong>{{ "%+.2f"|format(row.xirr_pre_tax_pct) }}%</strong>
+              {% if row.xirr_post_tax_pct is not none and row.xirr_post_tax_pct != row.xirr_pre_tax_pct %}
+                <br><span class="muted" style="font-size:0.74rem;">net {{ "%+.2f"|format(row.xirr_post_tax_pct) }}%</span>
+              {% else %}
+                <br><span class="muted" style="font-size:0.74rem;">p.a.</span>
+              {% endif %}
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td class="num">
+            {% if row.twr_annualized_pct is not none %}
+              <strong>{{ "%+.2f"|format(row.twr_annualized_pct) }}%</strong><br>
+              <span class="muted" style="font-size:0.74rem;">cum {{ "%+.1f"|format(row.twr_cumulative_pct) }}%</span>
+            {% elif row.twr_cumulative_pct is not none %}
+              <strong>{{ "%+.2f"|format(row.twr_cumulative_pct) }}%</strong><br>
+              <span class="muted" style="font-size:0.74rem;">cum (&lt;30d)</span>
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
+    <h2 style="margin:0;">Dividends, Interest &amp; Foreign Tax Paid (EUR — {{ income_entries | length }} events)</h2>
+    <a class="btn btn-secondary" style="margin-top:0; padding:0.28rem 0.65rem; font-size:0.8rem;" href="{{ base }}/fifo/export.csv?mode=income" download="ha_finance_dividends_interest_taxes.csv">Download Dividends &amp; Tax CSV</a>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Date</th>
+          <th>Account</th>
+          <th>Type</th>
+          <th>Security / Description</th>
+          <th class="num">Gross (Native)</th>
+          <th class="num">ECB FX (Date)</th>
+          <th class="num">Gross (EUR)</th>
+          <th class="num">Foreign Tax Paid (EUR)</th>
+          <th class="num">German Tax Paid (EUR)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for inc in income_entries %}
+        <tr>
+          <td class="muted">{{ inc.trade_date }}</td>
+          <td>
+            {{ inc.account_alias }}
+            {% if inc.source_doc_key %} · <a href="{{ base }}/vault/download/{{ inc.source_doc_key }}" style="font-size:0.78rem;">Doc</a>{% endif %}
+          </td>
+          <td>
+            {% if inc.event_type == 'tax_adjustment' %}
+              <span class="pill pill-warn">Foreign Tax</span>
+            {% else %}
+              <span class="pill pill-ok">{{ inc.event_type | upper }}</span>
+            {% endif %}
+          </td>
+          <td><code>{{ inc.security_key }}</code></td>
+          <td class="num">
+            {% if inc.gross_native > 0 %}{{ "%.2f"|format(inc.gross_native) }} {{ inc.currency }}
+            {% elif inc.foreign_wht_native > 0 %}-{{ "%.2f"|format(inc.foreign_wht_native) }} {{ inc.currency }}
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td class="num muted">
+            {% if inc.currency == 'EUR' %}1.0000{% else %}{{ inc.fx_rate }}<br><span style="font-size:0.75rem;">{{ inc.fx_date }}</span>{% endif %}
+          </td>
+          <td class="num">{% if inc.gross_eur > 0 %}<strong>{{ "%.2f"|format(inc.gross_eur) }} EUR</strong>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td class="num">{% if inc.foreign_wht_eur > 0 %}<strong>{{ "%.2f"|format(inc.foreign_wht_eur) }} EUR</strong>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td class="num muted">{% if inc.german_tax_eur != 0 %}{{ "%.2f"|format(inc.german_tax_eur) }} EUR{% else %}—{% endif %}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="9" class="muted">No dividend, interest, or withholding events in selection.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
+    <h2 style="margin:0;">
+      Running Stock &amp; FIFO Sales Ledger
+      ({% if entries_truncated %}latest {{ entries | length }} of {{ total_matching_entries }}{% else %}{{ entries | length }}{% endif %} events)
+    </h2>
+    <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+      {% if entries_truncated %}
+        <a class="btn btn-secondary" style="margin-top:0; padding:0.28rem 0.65rem; font-size:0.8rem;" href="{{ base }}/fifo?account_id={{ sel_acct }}&amp;security={{ sel_sec }}&amp;only_sales={{ '1' if only_sales else '' }}&amp;show_all=1">Show All {{ total_matching_entries }}</a>
+      {% endif %}
+      <a class="btn btn-secondary" style="margin-top:0; padding:0.28rem 0.65rem; font-size:0.8rem;" href="{{ base }}/fifo/export.csv?mode=ledger" download="ha_finance_fifo_running_ledger.csv">Ledger CSV</a>
+      <a class="btn btn-secondary" style="margin-top:0; padding:0.28rem 0.65rem; font-size:0.8rem;" href="{{ base }}/fifo/export.csv?mode=lots" download="ha_finance_fifo_sales_lots.csv">Sales Lots CSV</a>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Date</th>
+          <th>Account / Security</th>
+          <th>Action</th>
+          <th class="num">Qty / Running</th>
+          <th class="num">Price (Native)</th>
+          <th class="num">ECB FX (Date)</th>
+          <th class="num">Proceeds / Cost (EUR)</th>
+          <th class="num">Gain/Loss (EUR, a)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for e in entries %}
+        <tr>
+          <td class="muted">{{ e.trade_date }}</td>
+          <td>
+            <strong>{{ e.account_alias }}</strong><br>
+            <code>{{ e.security_key }}</code>
+            {% if e.source_doc_key %} · <a href="{{ base }}/vault/download/{{ e.source_doc_key }}" style="font-size:0.78rem;">Doc</a>{% endif %}
+          </td>
+          <td>
+            {% if e.kind == 'sell' %}
+              <span class="pill pill-warn">SELL</span>
+            {% elif e.kind == 'exercise_and_sell' %}
+              <span class="pill pill-muted">OPT EX&amp;SELL</span>
+            {% elif e.kind == 'split' %}
+              <span class="pill pill-muted">SPLIT</span>
+            {% else %}
+              <span class="pill pill-ok">{{ e.event_type | upper }}</span>
+            {% endif %}
+            {% if e.note %}<div class="hint">{{ e.note }}</div>{% endif %}
+          </td>
+          <td class="num">
+            {% if e.kind == 'sell' %}-{% elif e.kind == 'acquire' %}+{% endif %}{{ "%.4f"|format(e.quantity) }}<br>
+            <span class="muted" style="font-size:0.78rem;">bal {{ "%.4f"|format(e.running_qty) }}</span>
+          </td>
+          <td class="num">
+            {% if e.unit_price_native is not none %}{{ "%.4f"|format(e.unit_price_native) }} {{ e.currency }}{% else %}—{% endif %}
+            {% if e.fees_native > 0 %}<br><span class="muted" style="font-size:0.78rem;">fee {{ "%.2f"|format(e.fees_native) }} {{ e.currency }}</span>{% endif %}
+          </td>
+          <td class="num muted">
+            {% if e.currency == 'EUR' %}1.0000{% else %}{{ e.fx_rate }}<br><span style="font-size:0.75rem;">{{ e.fx_date }}</span>{% endif %}
+          </td>
+          <td class="num">
+            {% if e.kind == 'acquire' %}
+              {{ "%.2f"|format(e.cost_basis_eur) }} EUR
+            {% else %}
+              {% if e.gross_eur is not none %}{{ "%.2f"|format(e.gross_eur) }} EUR{% else %}—{% endif %}
+              {% if e.cost_basis_eur is not none %}<br><span class="muted" style="font-size:0.78rem;">cost {{ "%.2f"|format(e.cost_basis_eur) }} EUR</span>{% endif %}
+            {% endif %}
+          </td>
+          <td class="num">
+            {% if e.gain_loss_eur is not none %}
+              <strong>{{ "%+.2f"|format(e.gain_loss_eur) }} EUR</strong>
+              {% if e.fx_effect_eur is not none and e.currency != 'EUR' %}
+                <br><span class="muted" style="font-size:0.78rem;">FX {{ "%+.2f"|format(e.fx_effect_eur) }}</span>
+              {% endif %}
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+            {% if e.consumed_lots %}
+              <details class="advanced" style="margin-top:0.35rem; text-align:left; padding:0.3rem 0.5rem;">
+                <summary>{{ e.consumed_lots | length }} FIFO lot(s)</summary>
+                <table style="font-size:0.76rem; margin-top:0.35rem;">
+                  <thead>
+                    <tr><th>Grant</th><th>Acq Date</th><th class="num">Qty</th><th class="num">Acq FX</th><th class="num">Cost EUR</th><th class="num">Gain EUR</th></tr>
+                  </thead>
+                  <tbody>
+                    {% for sl in e.consumed_lots %}
+                    <tr>
+                      <td><code>{{ sl.award_id or '—' }}</code></td>
+                      <td>{{ sl.lot_date }}</td>
+                      <td class="num">{{ "%.4f"|format(sl.qty) }}</td>
+                      <td class="num">{{ sl.acq_fx_rate }}</td>
+                      <td class="num">{{ "%.2f"|format(sl.cost_eur) }}</td>
+                      <td class="num">{{ "%+.2f"|format(sl.gain_loss_eur) }}</td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </details>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="muted">No stock events match the selected filters.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

@@ -76,6 +76,14 @@ class Settings(BaseModel):
         return self.data_dir / "vault"
 
     @property
+    def doc_vault_dir(self) -> Path:
+        return self.data_dir / "doc_vault"
+
+    @property
+    def fx_cache_dir(self) -> Path:
+        return self.data_dir / "fx_cache"
+
+    @property
     def evidence_kv_path(self) -> Path:
         return self.data_dir / "evidence_kv.sqlite"
 

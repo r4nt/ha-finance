@@ -26,6 +26,12 @@ from app.domain.models import (
 )
 from app.runner import _ManagedUvicornServer
 from app.security.auth import ensure_same_origin_post, sanitize_ingress_base_path
+from app.security.doc_vault import (
+    MAX_DOC_BYTES,
+    DocumentVault,
+    parse_doc_key,
+    sanitize_doc_filename,
+)
 from app.security.vault import AgentTokenManager, SecretVault, VaultError
 
 
@@ -290,3 +296,65 @@ def test_requirements_txt_matches_pyproject_dependencies() -> None:
     )
     assert req_deps == py_deps
     assert not any(d.startswith(("sqlalchemy", "alembic", "pydantic-settings")) for d in py_deps)
+
+
+def test_document_vault_encrypts_dedups_and_rejects_traversal(tmp_path: Path) -> None:
+    vault = SecretVault(tmp_path / "vault")
+    doc_dir = tmp_path / "doc_vault"
+    doc_vault = DocumentVault(doc_dir, vault)
+
+    pdf_bytes = b"%PDF-1.4\nConfidential Trade Republic Dividend Statement 12345\n%%EOF\n"
+    doc_key = doc_vault.put(
+        "trade_republic",
+        pdf_bytes,
+        filename="../../evil/statement;name.pdf",
+        content_type="application/pdf; charset=utf-8",
+        account_external_id="trade_republic:depot",
+        metadata={"timeline_item_id": "item-42"},
+    )
+    assert doc_key.startswith("doc:trade_republic:")
+    assert doc_vault.count() == 1
+    assert doc_vault.count("trade_republic") == 1
+
+    # Duplicate bytes reuse the same doc_key and merge metadata without duplicating blobs
+    doc_key2 = doc_vault.put(
+        "trade_republic",
+        pdf_bytes,
+        filename="ignored.pdf",
+        metadata={"title": "Apple Inc."},
+    )
+    assert doc_key2 == doc_key
+    assert doc_vault.count() == 1
+
+    # Verify strict permissions and ciphertext-only storage on disk
+    provider, digest = parse_doc_key(doc_key)
+    blob_path = doc_dir / provider / f"{digest}.blob.enc"
+    meta_path = doc_dir / provider / f"{digest}.meta.enc"
+    assert stat.S_IMODE(doc_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(blob_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(meta_path.stat().st_mode) == 0o600
+    assert b"Confidential" not in blob_path.read_bytes()
+    assert b"Apple Inc." not in meta_path.read_bytes()
+
+    found = doc_vault.get(doc_key)
+    assert found is not None
+    raw_out, meta_out = found
+    assert raw_out == pdf_bytes
+    assert meta_out["filename"] == "statement_name.pdf"
+    assert meta_out["content_type"] == "application/pdf"
+    assert meta_out["metadata"] == {"timeline_item_id": "item-42", "title": "Apple Inc."}
+    assert len(doc_vault.list_docs()) == 1
+    assert len(doc_vault.list_docs("schwab")) == 0
+
+    # Fail closed on traversal, malformed keys, empty/oversized blobs
+    for bad_prov in ("../etc", "a/b", "UPPER", ""):
+        with pytest.raises(VaultError):
+            doc_vault.put(bad_prov, b"%PDF-1.4\n")
+    for bad_key in ("doc:../etc:" + "a" * 64, "doc:tr:short", "bad", ""):
+        with pytest.raises(VaultError):
+            parse_doc_key(bad_key)
+    with pytest.raises(VaultError):
+        doc_vault.put("manual", b"")
+    with pytest.raises(VaultError):
+        doc_vault.put("manual", b"x" * (MAX_DOC_BYTES + 1))
+    assert sanitize_doc_filename('a/b\\c"d;e.pdf') == "c_d_e.pdf"

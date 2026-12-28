@@ -7,36 +7,63 @@
 </div>
 
 <div class="card" id="positions">
-  <h2>Depot Positions (Latest Snapshot)</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Account</th>
-        <th>Security</th>
-        <th class="num">Quantity</th>
-        <th class="num">Unit Price</th>
-        <th class="num">Market Value</th>
-        <th class="num">Cost Basis</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for p in positions %}
-      <tr>
-        <td>{{ p.account_alias }}</td>
-        <td>
-          <strong>{{ p.name }}</strong><br>
-          <span class="muted"><code>{{ p.isin or p.ticker or p.security_key }}</code></span>
-        </td>
-        <td class="num">{{ p.quantity }}</td>
-        <td class="num">{% if p.unit_price is not none %}{{ "%.4f"|format(p.unit_price) }} {{ p.currency }}{% else %}<span class="muted">—</span>{% endif %}</td>
-        <td class="num">{% if p.market_value is not none %}{{ "%.2f"|format(p.market_value) }} {{ p.currency }}{% else %}<span class="muted">—</span>{% endif %}</td>
-        <td class="num">{% if p.cost_basis is not none %}{{ "%.2f"|format(p.cost_basis) }} {{ p.currency }}{% else %}<span class="muted">—</span>{% endif %}</td>
-      </tr>
-      {% else %}
-      <tr><td colspan="6" class="muted">No brokerage positions synced yet.</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
+    <h2 style="margin:0;">Depot Positions (Latest Snapshot)</h2>
+    {% if positions %}
+    <form method="post" action="{{ base }}/prices/refresh" style="margin:0;">
+      <input type="hidden" name="next_path" value="/inspector">
+      <button type="submit" class="btn-secondary" style="margin:0; padding:0.32rem 0.7rem; font-size:0.82rem;">Refresh Live Prices</button>
+    </form>
+    {% endif %}
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Account</th>
+          <th>Security</th>
+          <th class="num">Quantity</th>
+          <th class="num">Unit Price</th>
+          <th class="num">Market Value</th>
+          <th class="num">Cost Basis</th>
+          <th class="num">Unrealized P&amp;L</th>
+          <th>Quote Source</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in positions %}
+        <tr>
+          <td>{{ p.account_alias }}</td>
+          <td>
+            <strong>{{ p.name }}</strong><br>
+            <span class="muted"><code>{{ p.isin or p.ticker or p.security_key }}</code></span>
+          </td>
+          <td class="num">{{ "%.4f"|format(p.quantity) }}</td>
+          <td class="num">{% if p.unit_price is not none %}{{ "%.4f"|format(p.unit_price) }} {{ p.currency }}{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td class="num">{% if p.market_value is not none %}<strong>{{ "%.2f"|format(p.market_value) }} {{ p.currency }}</strong>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td class="num">{% if p.cost_basis is not none %}{{ "%.2f"|format(p.cost_basis) }} {{ p.currency }}{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td class="num">
+            {% if p.market_value is not none and p.cost_basis is not none %}
+              {% set pnl = p.market_value - p.cost_basis %}
+              <strong>{{ "%+.2f"|format(pnl) }} {{ p.currency }}</strong>
+              {% if p.cost_basis > 0 %}
+                <br><span class="muted" style="font-size:0.76rem;">{{ "%+.1f"|format((pnl / p.cost_basis) * 100) }}%</span>
+              {% endif %}
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td class="muted" style="font-size:0.78rem;">
+            <code>{{ p.source }}</code><br>
+            {{ p.captured_at.strftime('%Y-%m-%d %H:%M') if p.captured_at else '' }}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="muted">No brokerage positions synced yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
 
 {% if tax_summary %}
@@ -111,8 +138,13 @@
         <td>
           {% if ev.payload_source == 'trade_republic_api_pdf' %}
             <span class="pill pill-ok">API PDF</span>
+          {% elif ev.payload_source == 'trade_republic_vault_pdf' %}
+            <span class="pill pill-ok">Vault PDF</span>
           {% else %}
             <span class="pill pill-muted">API</span>
+          {% endif %}
+          {% if ev.source_doc_key %}
+            <br><a href="{{ base }}/vault/download/{{ ev.source_doc_key }}" style="font-size:0.8rem;">Download</a>
           {% endif %}
         </td>
       </tr>

@@ -1,0 +1,1040 @@
+"""Deterministic German FIFO stock & capital-gains ledger (§ 20 Abs. 4 Satz 1 & 7 EStG).
+
+Implements strict per-(account, security) FIFO lot matching with official central-bank FX
+separate-date conversion (Method a — getrennte Umrechnung):
+- Cost basis converted to EUR at acquisition/vest date official ECB/Bundesbank FX rate.
+- Sale proceeds and selling fees converted to EUR at sale date official ECB/Bundesbank FX rate.
+- Also reports the Method (b) difference (`fx_effect_eur`) for transparency and tax-audit clarity.
+- Handles same-day option `Exercise and Sell` events without disturbing RSU FIFO lots.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
+
+FxLookup = Callable[[str, date], tuple[Decimal, date]]
+
+_GENERIC_SECURITY_NAMES: frozenset[str] = frozenset(
+    {
+        "rs",
+        "rsu",
+        "restricted stock",
+        "share sale",
+        "sale",
+        "option exercise",
+        "exercise and sell",
+        "credit",
+        "debit",
+        "dividend",
+        "deposit",
+        "transfer",
+        "inhaber-anteile",
+        "registered shares",
+        "registered shares o.n.",
+        "reg. shares usd (acc) o.n.",
+        "namens-aktien o.n.",
+        "inhaber-aktien o.n.",
+        "unknown",
+    }
+)
+_ACTION_PREFIX_RE = re.compile(
+    r"^\s*(?:\d+\s+)?(?:ausbuchung|einbuchung|wertpapierkauf|wertpapierverkauf)\s+",
+    re.IGNORECASE,
+)
+_GENERIC_SHARE_CLASS_RE = re.compile(
+    r"^(?:reg(?:istered)?\.?\s+shares|inhaber-?(?:anteile|aktien)|namens-?aktien)\b",
+    re.IGNORECASE,
+)
+
+
+def pick_best_security_name(security_key: str, candidates: list[str]) -> str:
+    """Choose the cleanest human-readable instrument name, rejecting action/share-class noise."""
+    cleaned: list[str] = []
+    for raw in candidates:
+        txt = _ACTION_PREFIX_RE.sub("", (raw or "").strip()).strip()
+        if not txt:
+            continue
+        low = txt.lower()
+        if low in _GENERIC_SECURITY_NAMES or _GENERIC_SHARE_CLASS_RE.match(txt):
+            continue
+        if low == security_key.strip().lower():
+            continue
+        cleaned.append(txt)
+    if not cleaned:
+        return security_key
+    return max(cleaned, key=len)
+
+
+_Q2 = Decimal("0.01")
+_Q4 = Decimal("0.0001")
+_Q6 = Decimal("0.000001")
+_Q8 = Decimal("0.00000001")
+
+
+def _r2(val: Decimal) -> Decimal:
+    return val.quantize(_Q2, rounding=ROUND_HALF_UP)
+
+
+def _r4(val: Decimal) -> Decimal:
+    return val.quantize(_Q4, rounding=ROUND_HALF_UP)
+
+
+def _r6(val: Decimal) -> Decimal:
+    return val.quantize(_Q6, rounding=ROUND_HALF_UP)
+
+
+def _r8(val: Decimal) -> Decimal:
+    return val.quantize(_Q8, rounding=ROUND_HALF_UP)
+
+
+def _to_dec(val: Any) -> Decimal | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, Decimal):
+        return val
+    return Decimal(str(val))
+
+
+@dataclass
+class FifoLot:
+    event_id: str
+    acquired_date: date
+    original_qty: Decimal
+    remaining_qty: Decimal
+    unit_cost_native: Decimal  # includes pro-rata buy fees in native currency
+    currency: str
+    acq_fx_rate: Decimal  # 1 EUR = X native
+    acq_fx_date: date
+    award_id: str | None = None
+
+    @property
+    def unit_cost_eur(self) -> Decimal:
+        return self.unit_cost_native / self.acq_fx_rate
+
+
+@dataclass
+class ConsumedLotSlice:
+    lot_date: date
+    qty: Decimal
+    unit_cost_native: Decimal
+    cost_native: Decimal
+    acq_fx_rate: Decimal
+    acq_fx_date: date
+    cost_eur: Decimal
+    proceeds_native: Decimal
+    fees_native: Decimal
+    proceeds_eur: Decimal
+    fees_eur: Decimal
+    gain_loss_eur: Decimal
+    gain_loss_method_b_eur: Decimal
+    fx_effect_eur: Decimal
+    award_id: str | None = None
+
+
+@dataclass
+class LedgerEntry:
+    event_id: str
+    account_id: str
+    account_alias: str
+    provider: str
+    security_key: str
+    security_name: str
+    trade_date: date
+    tax_year: int
+    kind: str  # "acquire" | "sell" | "exercise_and_sell" | "split"
+    event_type: str
+    currency: str
+    quantity: Decimal
+    unit_price_native: Decimal | None
+    gross_native: Decimal | None
+    fees_native: Decimal
+    net_native: Decimal | None
+    fx_rate: Decimal
+    fx_date: date
+    gross_eur: Decimal | None
+    fees_eur: Decimal
+    cost_basis_eur: Decimal | None
+    gain_loss_eur: Decimal | None
+    gain_loss_method_b_eur: Decimal | None
+    fx_effect_eur: Decimal | None
+    running_qty: Decimal
+    unmatched_qty: Decimal = Decimal("0")
+    consumed_lots: list[ConsumedLotSlice] = field(default_factory=list)
+    source_doc_key: str | None = None
+    note: str = ""
+
+
+@dataclass
+class OpenPositionSummary:
+    account_id: str
+    account_alias: str
+    provider: str
+    security_key: str
+    security_name: str
+    currency: str
+    open_qty: Decimal
+    open_lot_count: int
+    oldest_lot_date: date | None
+    newest_lot_date: date | None
+    cost_basis_native: Decimal
+    cost_basis_eur: Decimal
+    avg_cost_native: Decimal | None
+    avg_cost_eur: Decimal | None
+    broker_qty: Decimal | None = None
+    qty_diff: Decimal | None = None
+    reconciled: bool | None = None
+    broker_market_value: Decimal | None = None
+    broker_captured_at: str | None = None
+
+
+@dataclass
+class AnnualFifoSummary:
+    tax_year: int
+    account_id: str
+    account_alias: str
+    provider: str
+    security_key: str
+    security_name: str
+    currency: str
+    sale_count: int
+    qty_sold: Decimal
+    proceeds_eur: Decimal
+    fees_eur: Decimal
+    cost_basis_eur: Decimal
+    gain_loss_eur: Decimal
+    gain_loss_method_b_eur: Decimal
+    fx_effect_eur: Decimal
+    unmatched_qty: Decimal
+
+
+@dataclass
+class IncomeTaxEntry:
+    event_id: str
+    account_id: str
+    account_alias: str
+    provider: str
+    institution_country: str
+    trade_date: date
+    tax_year: int
+    event_type: str  # dividend | distribution | interest | vorabpauschale | tax_adjustment
+    security_key: str
+    security_name: str
+    currency: str
+    gross_native: Decimal
+    fx_rate: Decimal
+    fx_date: date
+    gross_eur: Decimal
+    foreign_wht_native: Decimal
+    foreign_wht_eur: Decimal
+    german_tax_eur: Decimal
+    source_doc_key: str | None = None
+
+
+@dataclass
+class AnnualKapSummary:
+    tax_year: int
+    account_id: str
+    account_alias: str
+    provider: str
+    institution_country: str
+    is_foreign: bool
+    sale_count: int
+    stock_gains_eur: Decimal  # Anlage KAP Zeile 20 (positive stock gains)
+    stock_losses_eur: Decimal  # Anlage KAP Zeile 23 (magnitude of stock losses)
+    net_stock_gain_eur: Decimal
+    dividends_eur: Decimal
+    interest_eur: Decimal
+    vorabpauschale_eur: Decimal
+    total_capital_income_eur: Decimal  # Anlage KAP Zeile 19 (foreign) / Zeile 7 (DE)
+    foreign_withholding_tax_eur: Decimal  # Anlage KAP Zeile 41
+    german_tax_withheld_eur: Decimal
+    fx_effect_eur: Decimal
+    unmatched_qty: Decimal
+
+
+@dataclass
+class FifoLedgerReport:
+    entries: list[LedgerEntry]
+    open_positions: list[OpenPositionSummary]
+    annual_summary: list[AnnualFifoSummary]
+    annual_totals_eur: list[dict[str, Any]]
+    warnings: list[str]
+    income_entries: list[IncomeTaxEntry] = field(default_factory=list)
+    kap_summary: list[AnnualKapSummary] = field(default_factory=list)
+
+
+def _event_sort_rank(event_type: str, raw_action: str) -> int:
+    if event_type == "split":
+        return 0
+    if event_type in {"buy", "transfer_in"}:
+        return 1
+    if raw_action.lower() == "exercise and sell":
+        return 2
+    return 3
+
+
+def compute_fifo_ledger(
+    events: list[dict[str, Any]],
+    *,
+    fx_lookup: FxLookup,
+    latest_positions: list[dict[str, Any]] | None = None,
+    income_events: list[dict[str, Any]] | None = None,
+) -> FifoLedgerReport:
+    """Compute a complete per-(account, security) German FIFO running ledger and tax summary."""
+    # Group by (account_id, security_key)
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for ev in events:
+        ev_type = str(ev.get("event_type") or "")
+        if ev_type not in {"buy", "sell", "transfer_in", "transfer_out", "split"}:
+            continue
+        acct_id = str(ev["account_id"])
+        sec_key = (
+            str(ev.get("isin") or ev.get("ticker") or ev.get("name") or "UNKNOWN").strip().upper()
+        )
+        grouped.setdefault((acct_id, sec_key), []).append(ev)
+
+    all_entries: list[LedgerEntry] = []
+    open_positions: list[OpenPositionSummary] = []
+    annual_buckets: dict[tuple[int, str, str], dict[str, Any]] = {}
+    acct_country: dict[str, str] = {}
+    acct_meta: dict[str, tuple[str, str, str]] = {}  # acct_id -> (alias, provider, country)
+    warnings: list[str] = []
+
+    for ev in events:
+        aid = str(ev["account_id"])
+        ctry = str(ev.get("institution_country") or "").strip().upper()
+        if not ctry:
+            ctry = "US" if str(ev.get("provider") or "") == "schwab" else "DE"
+        acct_country[aid] = ctry
+        acct_meta[aid] = (str(ev.get("account_alias") or aid), str(ev.get("provider") or ""), ctry)
+
+    for (acct_id, sec_key), ev_list in sorted(grouped.items()):
+        ev_list.sort(
+            key=lambda e: (
+                e["trade_date"],
+                _event_sort_rank(
+                    str(e.get("event_type") or ""),
+                    str((e.get("raw_payload") or {}).get("Action") or ""),
+                ),
+                str(e.get("id") or ""),
+            )
+        )
+        lots: deque[FifoLot] = deque()
+        running_qty = Decimal("0")
+        acct_alias = str(ev_list[-1].get("account_alias") or acct_id)
+        provider = str(ev_list[-1].get("provider") or "")
+        sec_name = pick_best_security_name(sec_key, [str(e.get("name") or "") for e in ev_list])
+        last_currency = str(ev_list[-1].get("settlement_currency") or "EUR").upper()
+
+        for ev in ev_list:
+            ev_id = str(ev.get("id") or "")
+            ev_type = str(ev.get("event_type") or "")
+            trade_dt: date = ev["trade_date"]
+            ccy = str(ev.get("settlement_currency") or ev.get("trade_currency") or "EUR").upper()
+            last_currency = ccy
+            raw_p = ev.get("raw_payload")
+            raw_payload: dict[str, Any] = raw_p if isinstance(raw_p, dict) else {}
+            raw_action = str(raw_payload.get("Action") or "")
+            qty = _to_dec(ev.get("quantity"))
+            unit_px = _to_dec(ev.get("unit_price"))
+            gross_amt = _to_dec(ev.get("gross_amount"))
+            net_amt = _to_dec(ev.get("net_amount"))
+            fees_amt = abs(_to_dec(ev.get("fees")) or Decimal("0"))
+            doc_key = str(ev.get("source_doc_key")) if ev.get("source_doc_key") else None
+
+            if qty is None or qty <= 0:
+                warnings.append(
+                    f"{acct_alias} / {sec_key} ({trade_dt.isoformat()} {ev_type}): "
+                    "skipped in FIFO share ledger because quantity is missing"
+                )
+                continue
+
+            fx_rate, fx_date = fx_lookup(ccy, trade_dt)
+
+            # 1. Self-contained Option Exercise and Sell (does not touch RSU FIFO lots)
+            if raw_action.lower() == "exercise and sell":
+                ex_cost = _to_dec(raw_payload.get("exercise_cost"))
+                sale_gross = (
+                    abs(gross_amt)
+                    if gross_amt is not None
+                    else (
+                        qty * unit_px
+                        if unit_px is not None
+                        else (abs(net_amt) + fees_amt if net_amt is not None else Decimal("0"))
+                    )
+                )
+                sale_unit_px = unit_px if unit_px is not None else (sale_gross / qty)
+                cost_native = abs(ex_cost) if ex_cost is not None else Decimal("0")
+                proceeds_eur = _r2(sale_gross / fx_rate)
+                fees_eur = _r2(fees_amt / fx_rate)
+                cost_eur = _r2(cost_native / fx_rate) if ex_cost is not None else None
+                gain_eur = _r2(proceeds_eur - fees_eur - cost_eur) if cost_eur is not None else None
+                entry = LedgerEntry(
+                    event_id=ev_id,
+                    account_id=acct_id,
+                    account_alias=acct_alias,
+                    provider=provider,
+                    security_key=sec_key,
+                    security_name=sec_name,
+                    trade_date=trade_dt,
+                    tax_year=trade_dt.year,
+                    kind="exercise_and_sell",
+                    event_type=ev_type,
+                    currency=ccy,
+                    quantity=_r8(qty),
+                    unit_price_native=_r6(sale_unit_px),
+                    gross_native=_r4(sale_gross),
+                    fees_native=_r4(fees_amt),
+                    net_native=_r4(net_amt) if net_amt is not None else None,
+                    fx_rate=fx_rate,
+                    fx_date=fx_date,
+                    gross_eur=proceeds_eur,
+                    fees_eur=fees_eur,
+                    cost_basis_eur=cost_eur,
+                    gain_loss_eur=gain_eur,
+                    gain_loss_method_b_eur=gain_eur,
+                    fx_effect_eur=Decimal("0.00") if gain_eur is not None else None,
+                    running_qty=_r8(running_qty),
+                    source_doc_key=doc_key,
+                    note="Same-day option exercise & sell (spread typically § 19 payroll-taxed)",
+                )
+                all_entries.append(entry)
+                continue
+
+            # 2. Acquisition (BUY or RSU TRANSFER_IN)
+            if ev_type in {"buy", "transfer_in"}:
+                if gross_amt is not None and abs(gross_amt) > 0:
+                    total_cost_native = abs(gross_amt) + fees_amt
+                    eff_unit_px = unit_px if unit_px is not None else (abs(gross_amt) / qty)
+                elif unit_px is not None and unit_px > 0:
+                    total_cost_native = (qty * unit_px) + fees_amt
+                    eff_unit_px = unit_px
+                elif net_amt is not None and abs(net_amt) > 0:
+                    total_cost_native = abs(net_amt)
+                    eff_unit_px = (abs(net_amt) - fees_amt) / qty
+                else:
+                    total_cost_native = Decimal("0")
+                    eff_unit_px = Decimal("0")
+                    warnings.append(
+                        f"{acct_alias} / {sec_key} ({trade_dt.isoformat()} {ev_type}): "
+                        "missing unit price/FMV; cost basis recorded as 0"
+                    )
+
+                unit_cost_native = total_cost_native / qty
+                raw_award = str(raw_payload.get("award_id") or "").strip()[:48] or None
+                lots.append(
+                    FifoLot(
+                        event_id=ev_id,
+                        acquired_date=trade_dt,
+                        original_qty=qty,
+                        remaining_qty=qty,
+                        unit_cost_native=unit_cost_native,
+                        currency=ccy,
+                        acq_fx_rate=fx_rate,
+                        acq_fx_date=fx_date,
+                        award_id=raw_award,
+                    )
+                )
+                running_qty += qty
+                cost_eur = _r2(total_cost_native / fx_rate)
+                fees_eur = _r2(fees_amt / fx_rate)
+                all_entries.append(
+                    LedgerEntry(
+                        event_id=ev_id,
+                        account_id=acct_id,
+                        account_alias=acct_alias,
+                        provider=provider,
+                        security_key=sec_key,
+                        security_name=sec_name,
+                        trade_date=trade_dt,
+                        tax_year=trade_dt.year,
+                        kind="acquire",
+                        event_type=ev_type,
+                        currency=ccy,
+                        quantity=_r8(qty),
+                        unit_price_native=_r6(eff_unit_px),
+                        gross_native=_r4(total_cost_native - fees_amt),
+                        fees_native=_r4(fees_amt),
+                        net_native=_r4(net_amt) if net_amt is not None else None,
+                        fx_rate=fx_rate,
+                        fx_date=fx_date,
+                        gross_eur=_r2((total_cost_native - fees_amt) / fx_rate),
+                        fees_eur=fees_eur,
+                        cost_basis_eur=cost_eur,
+                        gain_loss_eur=None,
+                        gain_loss_method_b_eur=None,
+                        fx_effect_eur=None,
+                        running_qty=_r8(running_qty),
+                        source_doc_key=doc_key,
+                    )
+                )
+                continue
+
+            # 3. Stock Split (adjusts all open lots proportionally without altering cost basis)
+            if ev_type == "split":
+                ratio = _to_dec(raw_payload.get("split_ratio")) or unit_px
+                if ratio is not None and ratio > 0 and running_qty > 0:
+                    for lot in lots:
+                        lot.original_qty = lot.original_qty * ratio
+                        lot.remaining_qty = lot.remaining_qty * ratio
+                        lot.unit_cost_native = lot.unit_cost_native / ratio
+                    running_qty = sum((lot.remaining_qty for lot in lots), Decimal("0"))
+                all_entries.append(
+                    LedgerEntry(
+                        event_id=ev_id,
+                        account_id=acct_id,
+                        account_alias=acct_alias,
+                        provider=provider,
+                        security_key=sec_key,
+                        security_name=sec_name,
+                        trade_date=trade_dt,
+                        tax_year=trade_dt.year,
+                        kind="split",
+                        event_type=ev_type,
+                        currency=ccy,
+                        quantity=_r8(qty),
+                        unit_price_native=ratio,
+                        gross_native=None,
+                        fees_native=Decimal("0"),
+                        net_native=None,
+                        fx_rate=fx_rate,
+                        fx_date=fx_date,
+                        gross_eur=None,
+                        fees_eur=Decimal("0.00"),
+                        cost_basis_eur=None,
+                        gain_loss_eur=None,
+                        gain_loss_method_b_eur=None,
+                        fx_effect_eur=None,
+                        running_qty=_r8(running_qty),
+                        source_doc_key=doc_key,
+                        note="Stock split adjustment applied to open FIFO lots",
+                    )
+                )
+                continue
+
+            # 4. Disposition (SELL or TRANSFER_OUT) — strict FIFO lot consumption
+            if gross_amt is not None and abs(gross_amt) > 0:
+                sale_gross = abs(gross_amt)
+            elif unit_px is not None and unit_px > 0:
+                sale_gross = qty * unit_px
+            elif net_amt is not None:
+                sale_gross = abs(net_amt) + fees_amt
+            else:
+                sale_gross = Decimal("0")
+            sale_unit_px = unit_px if unit_px is not None else (sale_gross / qty)
+
+            remaining_to_sell = qty
+            consumed: list[ConsumedLotSlice] = []
+            matched_qty = Decimal("0")
+            total_cost_eur = Decimal("0")
+            total_proceeds_eur_matched = Decimal("0")
+            total_fees_eur_matched = Decimal("0")
+            total_gain_a_eur = Decimal("0")
+            total_gain_b_eur = Decimal("0")
+
+            while remaining_to_sell > Decimal("0") and lots:
+                lot = lots[0]
+                take = min(lot.remaining_qty, remaining_to_sell)
+                share_frac = take / qty
+
+                slice_cost_native = take * lot.unit_cost_native
+                slice_cost_eur = slice_cost_native / lot.acq_fx_rate
+                slice_proceeds_native = sale_gross * share_frac
+                slice_fees_native = fees_amt * share_frac
+                slice_proceeds_eur = slice_proceeds_native / fx_rate
+                slice_fees_eur = slice_fees_native / fx_rate
+
+                # Method (a): German § 20 Abs. 4 EStG (separate-date FX conversion)
+                slice_gain_a = slice_proceeds_eur - slice_fees_eur - slice_cost_eur
+                # Method (b): Native gain converted at sale-date FX (shown only for FX comparison)
+                slice_gain_b = (
+                    slice_proceeds_native - slice_fees_native - slice_cost_native
+                ) / fx_rate
+                slice_fx_effect = slice_gain_a - slice_gain_b
+
+                consumed.append(
+                    ConsumedLotSlice(
+                        lot_date=lot.acquired_date,
+                        qty=_r8(take),
+                        unit_cost_native=_r6(lot.unit_cost_native),
+                        cost_native=_r4(slice_cost_native),
+                        acq_fx_rate=lot.acq_fx_rate,
+                        acq_fx_date=lot.acq_fx_date,
+                        cost_eur=_r2(slice_cost_eur),
+                        proceeds_native=_r4(slice_proceeds_native),
+                        fees_native=_r4(slice_fees_native),
+                        proceeds_eur=_r2(slice_proceeds_eur),
+                        fees_eur=_r2(slice_fees_eur),
+                        gain_loss_eur=_r2(slice_gain_a),
+                        gain_loss_method_b_eur=_r2(slice_gain_b),
+                        fx_effect_eur=_r2(slice_fx_effect),
+                        award_id=lot.award_id,
+                    )
+                )
+                matched_qty += take
+                total_cost_eur += slice_cost_eur
+                total_proceeds_eur_matched += slice_proceeds_eur
+                total_fees_eur_matched += slice_fees_eur
+                total_gain_a_eur += slice_gain_a
+                total_gain_b_eur += slice_gain_b
+
+                lot.remaining_qty -= take
+                remaining_to_sell -= take
+                if lot.remaining_qty <= Decimal("0.000000005"):
+                    lots.popleft()
+
+            unmatched = (
+                remaining_to_sell if remaining_to_sell > Decimal("0.000000005") else Decimal("0")
+            )
+            running_qty -= qty
+            if unmatched > 0:
+                warnings.append(
+                    f"{acct_alias} / {sec_key} ({trade_dt.isoformat()} sell): "
+                    f"{_r4(unmatched)} share(s) sold without matching acquisition lot "
+                    "(pre-history buy or depot transfer missing)"
+                )
+
+            full_proceeds_eur = _r2(sale_gross / fx_rate)
+            full_fees_eur = _r2(fees_amt / fx_rate)
+            has_full_basis = unmatched == 0 and matched_qty > 0
+            cost_eur_out = _r2(total_cost_eur) if matched_qty > 0 else None
+            gain_a_out = _r2(total_gain_a_eur) if has_full_basis else None
+            gain_b_out = _r2(total_gain_b_eur) if has_full_basis else None
+            fx_eff_out = _r2(total_gain_a_eur - total_gain_b_eur) if has_full_basis else None
+
+            all_entries.append(
+                LedgerEntry(
+                    event_id=ev_id,
+                    account_id=acct_id,
+                    account_alias=acct_alias,
+                    provider=provider,
+                    security_key=sec_key,
+                    security_name=sec_name,
+                    trade_date=trade_dt,
+                    tax_year=trade_dt.year,
+                    kind="sell",
+                    event_type=ev_type,
+                    currency=ccy,
+                    quantity=_r8(qty),
+                    unit_price_native=_r6(sale_unit_px),
+                    gross_native=_r4(sale_gross),
+                    fees_native=_r4(fees_amt),
+                    net_native=_r4(net_amt) if net_amt is not None else None,
+                    fx_rate=fx_rate,
+                    fx_date=fx_date,
+                    gross_eur=full_proceeds_eur,
+                    fees_eur=full_fees_eur,
+                    cost_basis_eur=cost_eur_out,
+                    gain_loss_eur=gain_a_out,
+                    gain_loss_method_b_eur=gain_b_out,
+                    fx_effect_eur=fx_eff_out,
+                    running_qty=_r8(running_qty),
+                    unmatched_qty=_r8(unmatched),
+                    consumed_lots=consumed,
+                    source_doc_key=doc_key,
+                    note="Missing acquisition lot(s)" if unmatched > 0 else "",
+                )
+            )
+
+            if ev_type == "sell":
+                bkey = (trade_dt.year, acct_id, sec_key)
+                b = annual_buckets.setdefault(
+                    bkey,
+                    {
+                        "tax_year": trade_dt.year,
+                        "account_id": acct_id,
+                        "account_alias": acct_alias,
+                        "provider": provider,
+                        "security_key": sec_key,
+                        "security_name": sec_name,
+                        "currency": ccy,
+                        "sale_count": 0,
+                        "qty_sold": Decimal("0"),
+                        "proceeds_eur": Decimal("0"),
+                        "fees_eur": Decimal("0"),
+                        "cost_basis_eur": Decimal("0"),
+                        "gain_loss_eur": Decimal("0"),
+                        "gain_loss_method_b_eur": Decimal("0"),
+                        "fx_effect_eur": Decimal("0"),
+                        "unmatched_qty": Decimal("0"),
+                    },
+                )
+                b["sale_count"] += 1
+                b["qty_sold"] += qty
+                b["proceeds_eur"] += total_proceeds_eur_matched if matched_qty > 0 else Decimal("0")
+                b["fees_eur"] += total_fees_eur_matched if matched_qty > 0 else Decimal("0")
+                b["cost_basis_eur"] += total_cost_eur
+                b["gain_loss_eur"] += total_gain_a_eur
+                b["gain_loss_method_b_eur"] += total_gain_b_eur
+                b["fx_effect_eur"] += total_gain_a_eur - total_gain_b_eur
+                b["unmatched_qty"] += unmatched
+
+        # Record open position summary if any lots remain
+        open_qty = sum((lot.remaining_qty for lot in lots), Decimal("0"))
+        if open_qty > Decimal("0.000000005"):
+            cb_native = sum(
+                (lot.remaining_qty * lot.unit_cost_native for lot in lots), Decimal("0")
+            )
+            cb_eur = sum((lot.remaining_qty * lot.unit_cost_eur for lot in lots), Decimal("0"))
+            open_positions.append(
+                OpenPositionSummary(
+                    account_id=acct_id,
+                    account_alias=acct_alias,
+                    provider=provider,
+                    security_key=sec_key,
+                    security_name=sec_name,
+                    currency=last_currency,
+                    open_qty=_r8(open_qty),
+                    open_lot_count=len(lots),
+                    oldest_lot_date=lots[0].acquired_date,
+                    newest_lot_date=lots[-1].acquired_date,
+                    cost_basis_native=_r2(cb_native),
+                    cost_basis_eur=_r2(cb_eur),
+                    avg_cost_native=_r4(cb_native / open_qty),
+                    avg_cost_eur=_r4(cb_eur / open_qty),
+                )
+            )
+
+    # Cross-check FIFO open share counts against latest broker-reported position snapshots
+    if latest_positions:
+        snap_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        matched_snap_ids: set[int] = set()
+        for idx, pos in enumerate(latest_positions):
+            aid = str(pos.get("account_id") or "")
+            pos_tagged = {**pos, "_idx": idx}
+            for cand in (pos.get("isin"), pos.get("ticker"), pos.get("security_key")):
+                if cand and str(cand).strip():
+                    snap_by_key[(aid, str(cand).strip().upper())] = pos_tagged
+
+        for op in open_positions:
+            snap = snap_by_key.get((op.account_id, op.security_key))
+            if snap is None:
+                continue
+            matched_snap_ids.add(int(snap["_idx"]))
+            op.security_name = pick_best_security_name(
+                op.security_key, [op.security_name, str(snap.get("name") or "")]
+            )
+            bqty = _to_dec(snap.get("quantity"))
+            if bqty is not None:
+                op.broker_qty = _r8(bqty)
+                diff = _r8(op.open_qty - bqty)
+                op.qty_diff = diff
+                op.reconciled = abs(diff) <= _Q4
+                if not op.reconciled:
+                    warnings.append(
+                        f"{op.account_alias} / {op.security_key}: FIFO open qty "
+                        f"({_r4(op.open_qty)}) differs from broker snapshot ({_r4(bqty)}) "
+                        f"by {_r4(diff):+}"
+                    )
+            bmv = _to_dec(snap.get("market_value"))
+            if bmv is not None:
+                op.broker_market_value = _r2(bmv)
+            if snap.get("captured_at"):
+                op.broker_captured_at = str(snap["captured_at"])[:10]
+
+        for idx, pos in enumerate(latest_positions):
+            if idx in matched_snap_ids:
+                continue
+            bqty = _to_dec(pos.get("quantity"))
+            if bqty is None or bqty <= 0:
+                continue
+            sec_k = (
+                str(pos.get("isin") or pos.get("ticker") or pos.get("security_key") or "UNKNOWN")
+                .strip()
+                .upper()
+            )
+            alias = str(pos.get("account_alias") or pos.get("account_id") or "")
+            bmv = _to_dec(pos.get("market_value"))
+            open_positions.append(
+                OpenPositionSummary(
+                    account_id=str(pos.get("account_id") or ""),
+                    account_alias=alias,
+                    provider=str(pos.get("provider") or ""),
+                    security_key=sec_k,
+                    security_name=str(pos.get("name") or sec_k),
+                    currency=str(pos.get("currency") or "EUR").upper(),
+                    open_qty=_r8(Decimal("0")),
+                    open_lot_count=0,
+                    oldest_lot_date=None,
+                    newest_lot_date=None,
+                    cost_basis_native=Decimal("0.00"),
+                    cost_basis_eur=Decimal("0.00"),
+                    avg_cost_native=None,
+                    avg_cost_eur=None,
+                    broker_qty=_r8(bqty),
+                    qty_diff=_r8(-bqty),
+                    reconciled=False,
+                    broker_market_value=_r2(bmv) if bmv is not None else None,
+                    broker_captured_at=(
+                        str(pos["captured_at"])[:10] if pos.get("captured_at") else None
+                    ),
+                )
+            )
+            warnings.append(
+                f"{alias} / {sec_k}: broker reports {_r4(bqty)} share(s) "
+                "but FIFO ledger has 0 open lots"
+            )
+
+    annual_summary = [
+        AnnualFifoSummary(
+            tax_year=b["tax_year"],
+            account_id=b["account_id"],
+            account_alias=b["account_alias"],
+            provider=b["provider"],
+            security_key=b["security_key"],
+            security_name=b["security_name"],
+            currency=b["currency"],
+            sale_count=b["sale_count"],
+            qty_sold=_r8(b["qty_sold"]),
+            proceeds_eur=_r2(b["proceeds_eur"]),
+            fees_eur=_r2(b["fees_eur"]),
+            cost_basis_eur=_r2(b["cost_basis_eur"]),
+            gain_loss_eur=_r2(b["gain_loss_eur"]),
+            gain_loss_method_b_eur=_r2(b["gain_loss_method_b_eur"]),
+            fx_effect_eur=_r2(b["fx_effect_eur"]),
+            unmatched_qty=_r8(b["unmatched_qty"]),
+        )
+        for _, b in sorted(
+            annual_buckets.items(), key=lambda kv: (-kv[0][0], kv[1]["account_alias"], kv[0][2])
+        )
+    ]
+
+    # Year-level totals across all accounts/securities
+    by_year: dict[int, dict[str, Any]] = {}
+    for row in annual_summary:
+        yb = by_year.setdefault(
+            row.tax_year,
+            {
+                "tax_year": row.tax_year,
+                "sale_count": 0,
+                "proceeds_eur": Decimal("0"),
+                "fees_eur": Decimal("0"),
+                "cost_basis_eur": Decimal("0"),
+                "gain_loss_eur": Decimal("0"),
+                "gain_loss_method_b_eur": Decimal("0"),
+                "fx_effect_eur": Decimal("0"),
+                "unmatched_qty": Decimal("0"),
+            },
+        )
+        yb["sale_count"] += row.sale_count
+        yb["proceeds_eur"] += row.proceeds_eur
+        yb["fees_eur"] += row.fees_eur
+        yb["cost_basis_eur"] += row.cost_basis_eur
+        yb["gain_loss_eur"] += row.gain_loss_eur
+        yb["gain_loss_method_b_eur"] += row.gain_loss_method_b_eur
+        yb["fx_effect_eur"] += row.fx_effect_eur
+        yb["unmatched_qty"] += row.unmatched_qty
+    annual_totals_eur = [by_year[y] for y in sorted(by_year, reverse=True)]
+
+    # Process dividends, distributions, interest, Vorabpauschale & withholding taxes (Bundesbank FX)
+    income_entries: list[IncomeTaxEntry] = []
+    kap_buckets: dict[tuple[int, str], dict[str, Any]] = {}
+
+    def _kap_bucket(year: int, aid: str, alias: str, prov: str, ctry: str) -> dict[str, Any]:
+        return kap_buckets.setdefault(
+            (year, aid),
+            {
+                "tax_year": year,
+                "account_id": aid,
+                "account_alias": alias,
+                "provider": prov,
+                "institution_country": ctry,
+                "sale_count": 0,
+                "stock_gains_eur": Decimal("0"),
+                "stock_losses_eur": Decimal("0"),
+                "dividends_eur": Decimal("0"),
+                "interest_eur": Decimal("0"),
+                "vorabpauschale_eur": Decimal("0"),
+                "foreign_withholding_tax_eur": Decimal("0"),
+                "german_tax_withheld_eur": Decimal("0"),
+                "fx_effect_eur": Decimal("0"),
+                "unmatched_qty": Decimal("0"),
+            },
+        )
+
+    for e in all_entries:
+        if e.kind != "sell":
+            continue
+        alias, prov, ctry = acct_meta.get(e.account_id, (e.account_alias, e.provider, "DE"))
+        kb = _kap_bucket(e.tax_year, e.account_id, alias, prov, ctry)
+        kb["sale_count"] += 1
+        kb["unmatched_qty"] += e.unmatched_qty
+        if e.gain_loss_eur is not None:
+            if e.gain_loss_eur >= 0:
+                kb["stock_gains_eur"] += e.gain_loss_eur
+            else:
+                kb["stock_losses_eur"] += abs(e.gain_loss_eur)
+        if e.fx_effect_eur is not None:
+            kb["fx_effect_eur"] += e.fx_effect_eur
+
+    for inc in income_events or ():
+        ev_type = str(inc.get("event_type") or "")
+        if ev_type not in {
+            "dividend",
+            "distribution",
+            "interest",
+            "vorabpauschale",
+            "tax_adjustment",
+        }:
+            continue
+        aid = str(inc["account_id"])
+        alias = str(inc.get("account_alias") or aid)
+        prov = str(inc.get("provider") or "")
+        ctry = str(inc.get("institution_country") or "").strip().upper()
+        if not ctry:
+            ctry = "US" if prov == "schwab" else "DE"
+        acct_meta.setdefault(aid, (alias, prov, ctry))
+
+        inc_dt: date = inc["trade_date"]
+        ccy = str(inc.get("settlement_currency") or inc.get("trade_currency") or "EUR").upper()
+        fx_rate, fx_date = fx_lookup(ccy, inc_dt)
+
+        gross_raw = _to_dec(inc.get("gross_amount"))
+        net_raw = _to_dec(inc.get("net_amount"))
+        if ev_type == "tax_adjustment":
+            gross_native = Decimal("0")
+        elif gross_raw is not None:
+            gross_native = abs(gross_raw)
+        elif net_raw is not None:
+            gross_native = abs(net_raw)
+        else:
+            gross_native = Decimal("0")
+
+        foreign_wht_native = Decimal("0")
+        foreign_wht_eur = Decimal("0")
+        german_tax_eur = Decimal("0")
+        raw_tls_obj = inc.get("tax_lines")
+        raw_tls: list[Any] = raw_tls_obj if isinstance(raw_tls_obj, list) else []
+        for tl in raw_tls:
+            if not isinstance(tl, dict):
+                continue
+            ttype = str(tl.get("tax_type") or "")
+            jur = str(tl.get("jurisdiction") or "").upper()
+            tl_amt = abs(_to_dec(tl.get("amount")) or Decimal("0"))
+            if tl_amt == 0:
+                continue
+            tl_ccy = str(tl.get("currency") or ccy).upper()
+            tl_fx, _ = fx_lookup(tl_ccy, inc_dt)
+            tl_eur = tl_amt / tl_fx
+            if ttype == "withholding_tax" and jur != "DE":
+                foreign_wht_native += tl_amt
+                foreign_wht_eur += tl_eur
+            elif ttype == "tax_refund":
+                german_tax_eur -= tl_eur
+            elif jur == "DE" or ttype in {
+                "capital_gains_tax",
+                "solidarity_surcharge",
+                "church_tax",
+                "vorabpauschale_tax",
+            }:
+                german_tax_eur += tl_eur
+
+        # Fallback if a foreign tax_adjustment row has no separate brokerage_tax_lines
+        if (
+            ev_type == "tax_adjustment"
+            and foreign_wht_native == 0
+            and german_tax_eur == 0
+            and net_raw is not None
+            and net_raw < 0
+            and ctry != "DE"
+        ):
+            foreign_wht_native = abs(net_raw)
+            foreign_wht_eur = abs(net_raw) / fx_rate
+
+        gross_eur = _r2(gross_native / fx_rate)
+        fwht_eur_r = _r2(foreign_wht_eur)
+        gtax_eur_r = _r2(german_tax_eur)
+
+        sec_key = (
+            str(inc.get("isin") or inc.get("ticker") or inc.get("name") or ev_type.upper())
+            .strip()
+            .upper()
+        )
+        sec_name = str(inc.get("name") or sec_key).strip()
+        income_entries.append(
+            IncomeTaxEntry(
+                event_id=str(inc.get("id") or ""),
+                account_id=aid,
+                account_alias=alias,
+                provider=prov,
+                institution_country=ctry,
+                trade_date=inc_dt,
+                tax_year=inc_dt.year,
+                event_type=ev_type,
+                security_key=sec_key,
+                security_name=sec_name,
+                currency=ccy,
+                gross_native=_r4(gross_native),
+                fx_rate=fx_rate,
+                fx_date=fx_date,
+                gross_eur=gross_eur,
+                foreign_wht_native=_r4(foreign_wht_native),
+                foreign_wht_eur=fwht_eur_r,
+                german_tax_eur=gtax_eur_r,
+                source_doc_key=str(inc["source_doc_key"]) if inc.get("source_doc_key") else None,
+            )
+        )
+
+        kb = _kap_bucket(inc_dt.year, aid, alias, prov, ctry)
+        if ev_type in {"dividend", "distribution"}:
+            kb["dividends_eur"] += gross_eur
+        elif ev_type == "interest":
+            kb["interest_eur"] += gross_eur
+        elif ev_type == "vorabpauschale":
+            kb["vorabpauschale_eur"] += gross_eur
+        kb["foreign_withholding_tax_eur"] += fwht_eur_r
+        kb["german_tax_withheld_eur"] += gtax_eur_r
+
+    kap_summary = [
+        AnnualKapSummary(
+            tax_year=b["tax_year"],
+            account_id=b["account_id"],
+            account_alias=b["account_alias"],
+            provider=b["provider"],
+            institution_country=b["institution_country"],
+            is_foreign=(b["institution_country"] != "DE"),
+            sale_count=b["sale_count"],
+            stock_gains_eur=_r2(b["stock_gains_eur"]),
+            stock_losses_eur=_r2(b["stock_losses_eur"]),
+            net_stock_gain_eur=_r2(b["stock_gains_eur"] - b["stock_losses_eur"]),
+            dividends_eur=_r2(b["dividends_eur"]),
+            interest_eur=_r2(b["interest_eur"]),
+            vorabpauschale_eur=_r2(b["vorabpauschale_eur"]),
+            total_capital_income_eur=_r2(
+                (b["stock_gains_eur"] - b["stock_losses_eur"])
+                + b["dividends_eur"]
+                + b["interest_eur"]
+                + b["vorabpauschale_eur"]
+            ),
+            foreign_withholding_tax_eur=_r2(b["foreign_withholding_tax_eur"]),
+            german_tax_withheld_eur=_r2(b["german_tax_withheld_eur"]),
+            fx_effect_eur=_r2(b["fx_effect_eur"]),
+            unmatched_qty=_r8(b["unmatched_qty"]),
+        )
+        for _, b in sorted(
+            kap_buckets.items(),
+            key=lambda kv: (
+                -kv[0][0],
+                0 if kv[1]["institution_country"] != "DE" else 1,
+                kv[1]["account_alias"],
+            ),
+        )
+    ]
+
+    all_entries.sort(key=lambda e: (e.trade_date, e.account_alias, e.security_key, e.event_id))
+    income_entries.sort(key=lambda e: (e.trade_date, e.account_alias, e.event_type, e.event_id))
+    return FifoLedgerReport(
+        entries=all_entries,
+        open_positions=open_positions,
+        annual_summary=annual_summary,
+        annual_totals_eur=annual_totals_eur,
+        warnings=warnings,
+        income_entries=income_entries,
+        kap_summary=kap_summary,
+    )

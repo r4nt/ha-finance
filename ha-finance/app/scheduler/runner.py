@@ -15,17 +15,19 @@ from app.connectors.base import (
     ATTENDED_PSU_IP,
     BrokerageConnector,
     ConnectorAuthRequiredError,
+    ConnectorError,
     FinancialConnector,
 )
 from app.connectors.gmail import GmailReadOnlyConnector
 from app.db.repositories import IngestorRepository
-from app.domain.models import AuthState, AuthStatus
+from app.domain.models import AuthState, AuthStatus, PositionSnapshot, quantize_money
 from app.evidence.matcher import (
     EvidenceService,
     parse_evidence_date,
     should_auto_match_evidence,
 )
 from app.ha.supervisor import HASupervisorClient
+from app.market.quotes import MarketQuoteService
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,7 @@ class SyncOrchestrator:
         gmail_connector: GmailReadOnlyConnector,
         evidence_service: EvidenceService,
         ha_client: HASupervisorClient,
+        quote_service: MarketQuoteService | None = None,
     ) -> None:
         self._settings = settings
         self._repo = ingestor_repo
@@ -53,6 +56,7 @@ class SyncOrchestrator:
         self._gmail = gmail_connector
         self._evidence = evidence_service
         self._ha = ha_client
+        self._quotes = quote_service or MarketQuoteService()
         self._lock = asyncio.Lock()
         self._bg_task: asyncio.Task[None] | None = None
 
@@ -79,15 +83,34 @@ class SyncOrchestrator:
         elapsed_days = int((datetime.now(UTC) - last_ok).total_seconds() // 86400)
         return min(max(elapsed_days + 7, 14), 90)
 
+    def available_providers(self) -> list[str]:
+        return list(self._connectors.keys())
+
     def trigger_background_sync(
-        self, *, lookback_days: int = 30, psu_ip: str | None = None
+        self,
+        *,
+        lookback_days: int = 30,
+        psu_ip: str | None = None,
+        provider: str | None = None,
+        account_id: UUID | None = None,
     ) -> bool:
         """Start an asynchronous sync if none is currently running; returns True if started."""
+        if provider is not None and provider not in self._connectors:
+            raise LookupError(f"Unknown connector provider: {provider}")
 
         async def _job() -> None:
             tok = ATTENDED_PSU_IP.set(psu_ip) if psu_ip else None
             try:
-                await self.sync_all(lookback_days=lookback_days)
+                if provider is not None:
+                    res = await self.sync_provider(
+                        provider, lookback_days=lookback_days, account_id=account_id
+                    )
+                    await self._publish_health(
+                        sync_succeeded=res.get("status") == "ok"
+                        and int(res.get("accounts") or 0) > 0
+                    )
+                else:
+                    await self.sync_all(lookback_days=lookback_days)
             finally:
                 if tok is not None:
                     ATTENDED_PSU_IP.reset(tok)
@@ -136,6 +159,92 @@ class SyncOrchestrator:
         except Exception:
             logger.exception("Failed to publish health to Home Assistant")
 
+    async def refresh_live_prices(self, *, force: bool = False) -> dict[str, int]:
+        """Fetch live public quotes for all tracked positions and append fresh snapshots."""
+        rows = await self._repo.get_latest_positions_with_accounts()
+        if not rows:
+            return {"accounts": 0, "positions": 0, "updated": 0, "failed": 0}
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            qty = Decimal(str(r["quantity"]))
+            cb = Decimal(str(r["cost_basis"])) if r.get("cost_basis") is not None else None
+            avg_cost = (cb / qty) if (cb is not None and qty > 0) else None
+            items.append(
+                {
+                    "isin": r.get("isin"),
+                    "ticker": r.get("ticker"),
+                    "currency": str(r.get("currency") or "EUR").strip(),
+                    "name": r.get("name"),
+                    "avg_cost_per_unit": avg_cost,
+                }
+            )
+
+        quotes = await self._quotes.fetch_quotes_batch(items, force=force)
+        by_account: dict[UUID, list[tuple[dict[str, Any], Any]]] = {}
+        for row, q in zip(rows, quotes, strict=True):
+            by_account.setdefault(UUID(str(row["account_id"])), []).append((row, q))
+
+        now = datetime.now(UTC)
+        updated_accounts = 0
+        updated_positions = 0
+        failed_positions = 0
+
+        for acct_id, pairs in by_account.items():
+            acct_quoted = sum(1 for _, q in pairs if q is not None)
+            if acct_quoted == 0:
+                failed_positions += len(pairs)
+                continue
+            snaps: list[PositionSnapshot] = []
+            for r, q in pairs:
+                qty = Decimal(str(r["quantity"]))
+                cb = Decimal(str(r["cost_basis"])) if r.get("cost_basis") is not None else None
+                ccy = str(r.get("currency") or "EUR").strip().upper()[:3]
+                unit_px: Decimal | None
+                mkt_val: Decimal | None
+                if q is not None:
+                    unit_px = q.price
+                    mkt_val = quantize_money((qty * q.price).quantize(Decimal("0.0001")))
+                    src = q.source
+                    updated_positions += 1
+                else:
+                    unit_px = (
+                        Decimal(str(r["unit_price"])) if r.get("unit_price") is not None else None
+                    )
+                    mkt_val = (
+                        Decimal(str(r["market_value"]))
+                        if r.get("market_value") is not None
+                        else None
+                    )
+                    src = str(r.get("source") or "carried_forward")
+                    failed_positions += 1
+                snaps.append(
+                    PositionSnapshot(
+                        captured_at=now,
+                        account_external_id=str(r["account_external_id"]),
+                        security_key=str(r["security_key"]),
+                        isin=str(r["isin"]) if r.get("isin") else None,
+                        wkn=str(r["wkn"]) if r.get("wkn") else None,
+                        ticker=str(r["ticker"]) if r.get("ticker") else None,
+                        name=str(r["name"]),
+                        quantity=qty,
+                        unit_price=unit_px,
+                        market_value=mkt_val,
+                        cost_basis=cb,
+                        currency=ccy,
+                        source=src,
+                    )
+                )
+            await self._repo.insert_position_snapshots(acct_id, snaps)
+            updated_accounts += 1
+
+        return {
+            "accounts": updated_accounts,
+            "positions": len(rows),
+            "updated": updated_positions,
+            "failed": failed_positions,
+        }
+
     async def sync_all(self, *, lookback_days: int | None = None) -> dict[str, Any]:
         results: dict[str, Any] = {}
         any_ok = False
@@ -144,6 +253,11 @@ class SyncOrchestrator:
             results[provider] = res
             if res.get("status") == "ok" and int(res.get("accounts") or 0) > 0:
                 any_ok = True
+
+        try:
+            await self.refresh_live_prices(force=False)
+        except Exception:
+            logger.warning("Live market price refresh failed during sync_all", exc_info=False)
 
         await self._publish_health(sync_succeeded=any_ok)
         return results
@@ -181,7 +295,11 @@ class SyncOrchestrator:
         return res
 
     async def sync_provider(
-        self, provider_name: str, *, lookback_days: int | None = None
+        self,
+        provider_name: str,
+        *,
+        lookback_days: int | None = None,
+        account_id: UUID | None = None,
     ) -> dict[str, Any]:
         connector = self._connectors.get(provider_name)
         if connector is None:
@@ -192,7 +310,7 @@ class SyncOrchestrator:
             if statuses and all(st.state == AuthState.NOT_CONFIGURED for st in statuses):
                 return self._sync_result(provider_name, "not_configured", skipped=True)
 
-            run_id = await self._repo.start_sync_run(provider_name)
+            run_id = await self._repo.start_sync_run(provider_name, account_id=account_id)
             fetched_total = 0
             inserted_total = 0
             matched_evidence = 0
@@ -229,15 +347,34 @@ class SyncOrchestrator:
                     )
                     return self._sync_result(provider_name, final_status)
 
+                target_ext_to_id = (
+                    {ext: aid for ext, aid in ext_to_id.items() if aid == account_id}
+                    if account_id is not None
+                    else ext_to_id
+                )
+                if account_id is not None and not target_ext_to_id:
+                    await self._repo.finish_sync_run(
+                        run_id,
+                        status="error",
+                        fetched_count=0,
+                        inserted_count=0,
+                        error_summary="Requested account is not active for this provider",
+                    )
+                    return self._sync_result(
+                        provider_name,
+                        "error",
+                        error="Requested account is not active for this provider",
+                    )
+
                 for bal in await connector.fetch_balances():
-                    acct_id = ext_to_id.get(bal.account_external_id)
+                    acct_id = target_ext_to_id.get(bal.account_external_id)
                     if acct_id is not None:
                         await self._repo.insert_balance_snapshot(acct_id, bal)
 
                 if isinstance(connector, BrokerageConnector):
                     by_acct: dict[UUID, list[Any]] = {}
                     for pos in await connector.fetch_positions():
-                        aid = ext_to_id.get(pos.account_external_id)
+                        aid = target_ext_to_id.get(pos.account_external_id)
                         if aid is not None:
                             by_acct.setdefault(aid, []).append(pos)
                     for aid, snaps in by_acct.items():
@@ -246,7 +383,7 @@ class SyncOrchestrator:
                 today = date.today()
                 gmail_budget = _MAX_AUTO_GMAIL_MATCHES_PER_RUN
 
-                for ext_id, acct_id in ext_to_id.items():
+                for ext_id, acct_id in target_ext_to_id.items():
                     days = await self._compute_account_lookback_days(
                         acct_id, lookback_days, provider_last_ok
                     )
@@ -263,8 +400,9 @@ class SyncOrchestrator:
                         logger.warning("Account auth expired during sync (%s)", type(exc).__name__)
                         continue
                     except Exception as exc:
-                        account_errors.append(f"Account sync error: {type(exc).__name__}")
-                        logger.warning("Account transaction sync failed (%s)", type(exc).__name__)
+                        detail = str(exc) if isinstance(exc, ConnectorError) else type(exc).__name__
+                        account_errors.append(f"Account sync error: {detail}")
+                        logger.warning("Account transaction sync failed (%s)", detail)
                         continue
 
                     fetched_total += len(txs)
@@ -280,7 +418,9 @@ class SyncOrchestrator:
                                 date_to=today,
                             )
                             brokerage_total += await self._repo.insert_brokerage_events(
-                                acct_id, br_events
+                                acct_id,
+                                br_events,
+                                replace_on_conflict=lookback_days is not None,
                             )
                         except ConnectorAuthRequiredError as exc:
                             auth_errors += 1
@@ -289,8 +429,11 @@ class SyncOrchestrator:
                                 "Brokerage auth expired during sync (%s)", type(exc).__name__
                             )
                         except Exception as exc:
-                            account_errors.append(f"Brokerage sync error: {type(exc).__name__}")
-                            logger.warning("Brokerage event sync failed (%s)", type(exc).__name__)
+                            detail = (
+                                str(exc) if isinstance(exc, ConnectorError) else type(exc).__name__
+                            )
+                            account_errors.append(f"Brokerage sync error: {detail}")
+                            logger.warning("Brokerage event sync failed (%s)", detail)
 
                     if self._settings.gmail_match_enabled and newly_inserted and gmail_budget > 0:
                         newest_first = sorted(
@@ -304,9 +447,9 @@ class SyncOrchestrator:
                         matched_evidence += matched
                         gmail_budget -= used
 
-                if auth_errors > 0 and auth_errors == len(ext_to_id):
+                if auth_errors > 0 and auth_errors == len(target_ext_to_id):
                     final_status = "auth_required"
-                elif account_errors and len(account_errors) == len(ext_to_id):
+                elif account_errors and len(account_errors) == len(target_ext_to_id):
                     final_status = "error"
                 else:
                     final_status = "ok"
@@ -322,7 +465,7 @@ class SyncOrchestrator:
                 return self._sync_result(
                     provider_name,
                     final_status,
-                    accounts=len(accounts),
+                    accounts=len(target_ext_to_id),
                     fetched=fetched_total,
                     inserted=inserted_total,
                     matched_evidence=matched_evidence,

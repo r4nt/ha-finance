@@ -217,6 +217,8 @@ async def test_enable_banking_auth_flow_csrf_and_sync(tmp_path: Path) -> None:
                                 "credit_debit_indicator": "DBIT",
                                 "transaction_amount": {"amount": "42.90", "currency": "EUR"},
                                 "creditor": {"name": "Steam Games"},
+                                "creditor_account": {"iban": "DE12500105170648489890"},
+                                "creditor_id": "DE98ZZZ09999999999",
                                 "remittance_information": ["Steam", "Order 99"],
                                 "secret_iban": "DE89370400440532013000",
                             },
@@ -258,6 +260,8 @@ async def test_enable_banking_auth_flow_csrf_and_sync(tmp_path: Path) -> None:
         assert len(txs) == 2
         assert txs[0].amount == Decimal("-42.9000")
         assert txs[0].counterparty_name == "Steam Games"
+        assert txs[0].counterparty_iban == "DE12500105170648489890"
+        assert txs[0].raw_payload["creditor_id"] == "DE98ZZZ09999999999"
         assert "secret_iban" not in txs[0].raw_payload
         assert txs[1].amount == Decimal("15.0000")
 
@@ -412,3 +416,128 @@ async def test_enable_banking_routes_and_card_template(tmp_path: Path) -> None:
             )
             assert r_disc.status_code == 303
             assert "not found" in parse_qs(urlparse(r_disc.headers["location"]).query)["err"][0]
+
+
+@pytest.mark.asyncio
+async def test_enable_banking_422_bisects_cutoff_and_5xx_preserves_fetched(tmp_path: Path) -> None:
+    """Straddling 422 WRONG_TRANSACTIONS_PERIOD narrows to cutoff; older 5xx preserves txs."""
+    vault = SecretVault(tmp_path / "vault")
+    eb = EnableBankingConnector(vault.scoped(*EnableBankingConnector.VAULT_NAMESPACES))
+    pem, _ = _generate_rsa_pem()
+    eb.configure_app(app_id="eb-cutoff", private_key_pem=pem)
+    vault.set_json(
+        EB_SESSIONS_NAMESPACE,
+        {
+            "sess-1": {
+                "aspsp_name": "Comdirect",
+                "aspsp_country": "DE",
+                "valid_until": "2099-01-01T00:00:00+00:00",
+                "accounts": [
+                    {
+                        "uid": "acct_com_001",
+                        "alias": "Comdirect Giro",
+                        "currency": "EUR",
+                        "account_type": "checking",
+                    }
+                ],
+            }
+        },
+    )
+
+    # Bank rejects any request with date_from < 2026-08-01 with HTTP 422 WRONG_TRANSACTIONS_PERIOD
+    cutoff = date(2026, 8, 1)
+
+    def _cutoff_handler(request: httpx.Request) -> httpx.Response:
+        df = date.fromisoformat(request.url.params["date_from"])
+        dt = date.fromisoformat(request.url.params["date_to"])
+        if df < cutoff:
+            return httpx.Response(
+                422,
+                json={"error": "WRONG_TRANSACTIONS_PERIOD", "message": "Too old"},
+            )
+        if dt >= date(2026, 10, 1):
+            return httpx.Response(
+                200,
+                json={
+                    "transactions": [
+                        {
+                            "transaction_id": "recent-1",
+                            "status": "BOOK",
+                            "booking_date": "2026-11-10",
+                            "credit_debit_indicator": "DBIT",
+                            "transaction_amount": {"amount": "19.99", "currency": "EUR"},
+                            "creditor": {"name": "Recent Shop"},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "transactions": [
+                    {
+                        "transaction_id": f"near-cutoff-{df.isoformat()}",
+                        "status": "BOOK",
+                        "booking_date": df.isoformat(),
+                        "credit_debit_indicator": "DBIT",
+                        "transaction_amount": {"amount": "5.00", "currency": "EUR"},
+                        "creditor": {"name": "Cutoff Shop"},
+                    }
+                ]
+            },
+        )
+
+    with respx.mock(base_url=EB_API_BASE) as mock_api:
+        mock_api.get("/accounts/acct_com_001/transactions").mock(side_effect=_cutoff_handler)
+        txs = await eb.fetch_transactions(
+            account_external_id="eb:acct_com_001",
+            date_from=date(2024, 1, 1),
+            date_to=date(2026, 12, 20),
+        )
+        # Captured both the recent window AND narrowed into Aug/Sep 2026 right up to cutoff
+        assert any(t.raw_external_id == "recent-1" for t in txs)
+        assert any(t.booked_at.date() <= date(2026, 8, 25) for t in txs)
+
+        # Older window returning 502 still preserves the already-fetched recent window
+        def _server_err_handler(request: httpx.Request) -> httpx.Response:
+            dt = request.url.params["date_to"]
+            if dt == "2026-12-20":
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {
+                                "transaction_id": "keep-me",
+                                "status": "BOOK",
+                                "booking_date": "2026-12-10",
+                                "credit_debit_indicator": "CRDT",
+                                "transaction_amount": {"amount": "100.00", "currency": "EUR"},
+                                "debtor": {"name": "Employer"},
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(502, json={"error": "UPSTREAM_ERROR"})
+
+        mock_api.get("/accounts/acct_com_001/transactions").mock(side_effect=_server_err_handler)
+        kept = await eb.fetch_transactions(
+            account_external_id="eb:acct_com_001",
+            date_from=date(2025, 1, 1),
+            date_to=date(2026, 12, 20),
+        )
+        assert len(kept) == 1
+        assert kept[0].raw_external_id == "keep-me"
+
+        # First window returning 422 with tiny span surfaces sanitized error code
+        mock_api.get("/accounts/acct_com_001/transactions").mock(
+            return_value=httpx.Response(
+                422, json={"error": "WRONG_TRANSACTIONS_PERIOD", "message": "secret detail"}
+            )
+        )
+        with pytest.raises(EnableBankingError, match="422: WRONG_TRANSACTIONS_PERIOD") as exc_info:
+            await eb.fetch_transactions(
+                account_external_id="eb:acct_com_001",
+                date_from=date(2026, 12, 15),
+                date_to=date(2026, 12, 20),
+            )
+        assert "secret detail" not in str(exc_info.value)

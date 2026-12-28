@@ -443,3 +443,33 @@ def test_migration_connect_retry_raises_on_unreachable_port() -> None:
     )
     with pytest.raises(psycopg.OperationalError):
         run_migrations(bad, max_wait_sec=0.1)
+
+
+@pytest.mark.asyncio
+async def test_sync_provider_single_account_targeting(
+    clean_pools: DualRolePools, live_pg_settings: Settings, tmp_path: Path
+) -> None:
+    """Targeting a single account_id syncs only that account's transactions."""
+    repo = IngestorRepository(clean_pools)
+    vault = SecretVault(tmp_path / "vault_single_acct")
+    gmail = GmailReadOnlyConnector(vault.scoped(*GmailReadOnlyConnector.VAULT_NAMESPACES))
+    kv = EvidenceKVStore(tmp_path / "ev_single.sqlite")
+    connector = _MockBankConnector()
+    orchestrator = SyncOrchestrator(
+        settings=live_pg_settings,
+        ingestor_repo=repo,
+        connectors=[connector],
+        gmail_connector=gmail,
+        evidence_service=EvidenceService(gmail, kv),
+        ha_client=HASupervisorClient(live_pg_settings),
+    )
+
+    # First upsert accounts so we have the UUID of the second account (comdirect)
+    accounts = await connector.fetch_accounts()
+    ids = {a.external_id: await repo.upsert_account(a) for a in accounts}
+    comdirect_id = ids["DE12200411330123456789"]
+
+    res = await orchestrator.sync_provider("mock_bank", lookback_days=30, account_id=comdirect_id)
+    assert res["status"] == "ok"
+    assert res["accounts"] == 1
+    assert [w[0] for w in connector.requested_windows] == ["DE12200411330123456789"]

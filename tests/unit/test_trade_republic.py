@@ -46,6 +46,7 @@ from app.connectors.trade_republic.connector import (
     _validate_ws_url,
 )
 from app.connectors.trade_republic.pdf_parser import (
+    combine_trade_republic_pdf_events,
     parse_german_decimal,
     parse_trade_republic_pdf,
 )
@@ -55,6 +56,7 @@ from app.domain.models import (
     BrokerageEventType,
     BrokerageTaxType,
 )
+from app.security.doc_vault import DocumentVault
 from app.security.vault import SecretVault
 
 
@@ -949,3 +951,331 @@ async def test_trade_republic_routes_smoke_and_template(tmp_path: Path) -> None:
         assert r_disc.status_code == 303
         assert "Disconnected" in parse_qs(urlparse(r_disc.headers["location"]).query)["msg"][0]
         assert (await tr.auth_status())[0].state == AuthState.NOT_CONFIGURED
+
+
+@pytest.mark.asyncio
+async def test_trade_republic_archives_api_pdf_in_doc_vault(tmp_path: Path) -> None:
+    vault = SecretVault(tmp_path / "vault")
+    doc_vault = DocumentVault(tmp_path / "doc_vault", vault)
+    pdf_bytes = _make_minimal_pdf(
+        [
+            "TRADE REPUBLIC BANK GMBH",
+            "DIVIDENDE",
+            "Datum: 15.05.2026",
+            "Apple Inc.",
+            "ISIN: US0378331005",
+            "Anzahl: 10 Stk.",
+            "Bruttobetrag: 50,00 EUR",
+            "Kapitalertragsteuer: -5,00 EUR",
+            "Ausmachender Betrag: 45,00 EUR",
+        ]
+    )
+    pdf_url = (
+        "https://traderepublic-data-production.s3.eu-central-1.amazonaws.com/docs/div_2026.pdf"
+    )
+
+    def _doc_client_factory() -> httpx.AsyncClient:
+        client = readonly_http_client(allowed_hosts=TR_DOCUMENT_HOSTS)
+        client._transport = httpx.MockTransport(
+            lambda req: httpx.Response(
+                200, content=pdf_bytes, headers={"content-type": "application/pdf"}
+            )
+        )
+        return client
+
+    skipped_hosts: set[str] = set()
+    tr = TradeRepublicConnector(
+        vault, doc_vault=doc_vault, doc_http_client_factory=_doc_client_factory
+    )
+    async with _doc_client_factory() as client:
+        ev, used, doc_key = await tr._download_and_parse_detail_pdf(
+            client,
+            {
+                "sections": [
+                    {
+                        "title": "Dokumente",
+                        "data": [
+                            {
+                                "title": "Abrechnung",
+                                "action": {"type": "browserModal", "payload": pdf_url},
+                            },
+                            {
+                                "title": "External",
+                                "action": {
+                                    "type": "browserModal",
+                                    "payload": "https://untrusted.example.com/a.pdf",
+                                },
+                            },
+                        ],
+                    }
+                ]
+            },
+            timeline_item_id="tl-div-1",
+            title="Apple Inc.",
+            event_date=date(2026, 5, 15),
+            skipped_hosts=skipped_hosts,
+        )
+
+    assert used == 1
+    assert ev is not None
+    assert skipped_hosts == {"untrusted.example.com"}
+    assert doc_key is not None and doc_key.startswith("doc:trade_republic:")
+    stored = doc_vault.get(doc_key)
+    assert stored is not None
+    assert stored[0] == pdf_bytes
+    assert stored[1]["filename"].startswith("2026-05-15_Abrechnung_Apple Inc")
+    assert stored[1]["filename"].endswith(".pdf")
+    assert stored[1]["metadata"]["timeline_item_id"] == "tl-div-1"
+    assert stored[1]["metadata"]["title"] == "Apple Inc."
+    assert "timelineActivityLog" in ALLOWED_READONLY_TR_TOPICS
+
+
+def test_parse_trade_republic_real_layouts_and_multi_pdf_combine() -> None:
+    # 1. Real TR Buy with Market-OrderKauf, POSITION ANZAHL PREIS BETRAG, Abwicklungspauschale
+    buy1 = _make_minimal_pdf(
+        [
+            "DATUM 10.02.2026",
+            "WERTPAPIERABRECHNUNG",
+            "ÜBERSICHT",
+            "Market-OrderKauf am 10.02.2026, um 10:00 Uhr (Europe/Berlin).",
+            "POSITION ANZAHL PREIS BETRAG",
+            "Global ETF USD (Acc)",
+            "ISIN: IE00B4L5Y983",
+            "2,0000 Stk. 100,00 EUR 200,00 EUR",
+            "GESAMT 200,00 EUR",
+            "ABRECHNUNG",
+            "POSITION BETRAG",
+            "Abwicklungspauschale -1,00 EUR",
+            "GESAMT -201,00 EUR",
+            "BUCHUNG",
+            "DE89370400440532013000 12.02.2026 -201,00 EUR",
+        ]
+    )
+    buy2 = _make_minimal_pdf(
+        [
+            "DATUM 10.02.2026",
+            "WERTPAPIERABRECHNUNG",
+            "ÜBERSICHT",
+            "Market-Order Kauf am 10.02.2026, um 10:00 Uhr (Europe/Berlin).",
+            "POSITION ANZAHL PREIS BETRAG",
+            "Global ETF USD (Acc)",
+            "ISIN: IE00B4L5Y983",
+            "0,5000 Stk. 102,00 EUR 51,00 EUR",
+            "GESAMT 51,00 EUR",
+            "BUCHUNG",
+            "DE89370400440532013000 12.02.2026 -51,00 EUR",
+        ]
+    )
+    ev1, ev2 = parse_trade_republic_pdf(buy1), parse_trade_republic_pdf(buy2)
+    assert ev1.event_type == BrokerageEventType.BUY and ev1.fees == Decimal("1.00")
+    assert ev1.net_amount == Decimal("-201.00") and ev1.quantity == Decimal("2.0000")
+    assert ev2.net_amount == Decimal("-51.00") and ev2.fees is None
+
+    combined_buy = combine_trade_republic_pdf_events([ev1, ev2])
+    assert combined_buy.quantity == Decimal("2.5000")
+    assert combined_buy.gross_amount == Decimal("251.00")
+    assert combined_buy.fees == Decimal("1.00")
+    assert combined_buy.net_amount == Decimal("-252.00")
+    assert combined_buy.unit_price == Decimal("100.400000")
+
+    # 2. Sell + Tax Optimization (Abrechnung 2) combines cleanly
+    sell1 = _make_minimal_pdf(
+        [
+            "DATUM 15.04.2024",
+            "Market-Order Verkauf am 15.04.2024",
+            "POSITION ANZAHL PREIS BETRAG",
+            "Sample ETF",
+            "ISIN: DE0000000001",
+            "10 Stk. 50,00 EUR 500,00 EUR",
+            "GESAMT 500,00 EUR",
+            "ABRECHNUNG",
+            "POSITION BETRAG",
+            "Fremdkostenzuschlag -1,00 EUR",
+            "Kapitalertragsteuer -20,00 EUR",
+            "Solidaritätszuschlag -1,10 EUR",
+            "GESAMT 477,90 EUR",
+        ]
+    )
+    sell2_opt = _make_minimal_pdf(
+        [
+            "DATUM 15.04.2024",
+            "Market-Order Verkauf am 15.04.2024",
+            "POSITION ANZAHL PREIS BETRAG",
+            "Sample ETF",
+            "ISIN: DE0000000001",
+            "10 Stk. 50,00 EUR 0",
+            "GESAMT 0",
+            "ABRECHNUNG",
+            "POSITION BETRAG",
+            "Kapitalertragsteuer Optimierung 20,00 EUR",
+            "Solidaritätszuschlag Optimierung 1,10 EUR",
+            "GESAMT 21,10 EUR",
+        ]
+    )
+    ev_s1, ev_s2 = parse_trade_republic_pdf(sell1), parse_trade_republic_pdf(sell2_opt)
+    assert ev_s1.event_type == BrokerageEventType.SELL and ev_s1.net_amount == Decimal("477.90")
+    assert ev_s2.event_type == BrokerageEventType.TAX_ADJUSTMENT
+    assert ev_s2.net_amount == Decimal("21.10")
+    comb_sell = combine_trade_republic_pdf_events([ev_s1, ev_s2])
+    assert comb_sell.event_type == BrokerageEventType.SELL
+    assert comb_sell.net_amount == Decimal("499.00")
+    assert comb_sell.gross_amount == Decimal("500.00")
+    assert len(comb_sell.tax_lines) == 4
+
+    # 3. Zero-tax Vorabpauschale (ignores Quellensteuertopf inside STEUERLICHE VERRECHNUNG)
+    vorab_zero = _make_minimal_pdf(
+        [
+            "DATUM 05.01.2025",
+            "Besteuerung der Vorabpauschale gem. § 18 InvStG.",
+            "ISIN: IE00B4L5Y983",
+            "Steuerpflichtige Vorabpauschale 42,50 EUR",
+            "STEUERLICHE VERRECHNUNG",
+            "Freistellungsauftrag (eingereicht: 1000,00 EUR) 1000,00 EUR 957,50 EUR",
+            "Quellensteuertopf 0,00 EUR 0,00 EUR",
+        ]
+    )
+    ev_vz = parse_trade_republic_pdf(vorab_zero)
+    assert ev_vz.event_type == BrokerageEventType.VORABPAUSCHALE
+    assert ev_vz.gross_amount == Decimal("42.50")
+    assert ev_vz.net_amount == Decimal("0.00")
+    assert ev_vz.tax_lines == []
+
+    # 4. Bond buy (POSITION NOMINALE PREIS BETRAG with German thousands) & par redemption
+    bond_buy = _make_minimal_pdf(
+        [
+            "DATUM 26.08.2025",
+            "Market-Order BUY am 26.08.2025",
+            "POSITION NOMINALE PREIS BETRAG",
+            "Anleihe Okt. 2025",
+            "ISIN: DE0001141828",
+            "10.000 EUR 99,50 % 9.950,00 EUR",
+            "GESAMT 9.950,00 EUR",
+            "ABRECHNUNG",
+            "POSITION BETRAG",
+            "Fremdkostenzuschlag -1,00 EUR",
+            "GESAMT -9.951,00 EUR",
+        ]
+    )
+    ev_bb = parse_trade_republic_pdf(bond_buy)
+    assert ev_bb.event_type == BrokerageEventType.BUY
+    assert ev_bb.quantity == Decimal("10000")
+    assert ev_bb.unit_price == Decimal("0.995000")
+    assert ev_bb.gross_amount == Decimal("9950.00")
+    assert ev_bb.fees == Decimal("1.00")
+    assert ev_bb.net_amount == Decimal("-9951.00")
+
+    bond_redeem = _make_minimal_pdf(
+        [
+            "DATUM 13.10.2025",
+            "NR. BUCHUNG WERTPAPIER BETRAG",
+            "1 Ausbuchung Anleihe Okt. 2025",
+            "DE0001141828 10.000,00 EUR",
+            "ABRECHNUNG",
+            "Zwischensumme 10.000,00 EUR",
+            "BUCHUNG",
+            "DE89370400440532013000 13.10.2025 10.000,00 EUR",
+        ]
+    )
+    ev_br = parse_trade_republic_pdf(bond_redeem)
+    assert ev_br.event_type == BrokerageEventType.SELL
+    assert ev_br.quantity == Decimal("10000.00")
+    assert ev_br.unit_price == Decimal("1.000000")
+    assert ev_br.net_amount == Decimal("10000.00")
+
+    # 5. Non-transaction documents fail closed (archived only)
+    for doc_lines in (
+        ["DATUM 01.03.2024", "Jahressteuerbescheinigung für das Jahr 2023", "Vorabpauschale"],
+        ["DATUM 01.03.2024", "DEPOTAUSZUG", "Verkauf"],
+        ["DATUM 01.03.2024", "Auftragsbestätigung Limit-Order Kauf"],
+    ):
+        with pytest.raises(ValueError, match="Non-transaction"):
+            parse_trade_republic_pdf(_make_minimal_pdf(doc_lines))
+
+
+@pytest.mark.asyncio
+async def test_trade_republic_authenticated_browser_modal_strips_cookie_on_s3_redirect(
+    tmp_path: Path,
+) -> None:
+    vault = SecretVault(tmp_path / "vault")
+    vault.set_json(TR_CONFIG_NAMESPACE, {"tr_session": "secret-session-tok"})
+    doc_vault = DocumentVault(tmp_path / "doc_vault", vault)
+    pdf_bytes = _make_minimal_pdf(
+        [
+            "DATUM 01.02.2026",
+            "Zinsabrechnung",
+            "Bruttobetrag: 10,00 EUR",
+            "Ausmachender Betrag: 10,00 EUR",
+        ]
+    )
+    seen_cookies: dict[str, str | None] = {}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        seen_cookies[req.url.host] = req.headers.get("cookie")
+        if req.url.host == "api.traderepublic.com":
+            return httpx.Response(
+                302,
+                headers={
+                    "location": (
+                        "https://taxes-sftp-production.s3.eu-central-1.amazonaws.com/tax_2025.pdf"
+                    )
+                },
+            )
+        return httpx.Response(200, content=pdf_bytes)
+
+    def _doc_factory() -> httpx.AsyncClient:
+        client = readonly_http_client(allowed_hosts=TR_DOCUMENT_HOSTS | {"api.traderepublic.com"})
+        client._transport = httpx.MockTransport(_handler)
+        return client
+
+    tr = TradeRepublicConnector(vault, doc_vault=doc_vault, doc_http_client_factory=_doc_factory)
+    async with _doc_factory() as client:
+        ev, used, doc_key = await tr._download_and_parse_detail_pdf(
+            client,
+            {
+                "sections": [
+                    {
+                        "title": "Dokumente",
+                        "data": [
+                            {
+                                "title": "Abrechnung",
+                                "action": {
+                                    "type": "authenticatedBrowserModal",
+                                    "payload": "https://api.traderepublic.com/api/v1/docs/123",
+                                },
+                            }
+                        ],
+                    }
+                ]
+            },
+            timeline_item_id="tl-int-2026",
+            event_date=date(2026, 2, 1),
+        )
+
+    assert used == 1 and ev is not None and doc_key is not None
+    assert seen_cookies["api.traderepublic.com"] == "tr_session=secret-session-tok"
+    assert seen_cookies["taxes-sftp-production.s3.eu-central-1.amazonaws.com"] is None
+
+
+def test_tr_pdf_parser_joins_wrapped_multiline_security_names() -> None:
+    """Wrapped TR ETF/bond names above 'Inhaber-Anteile' / 'ISIN:' must be preserved cleanly."""
+    from app.connectors.trade_republic.pdf_parser import _extract_isin_and_name
+
+    lines = [
+        "Ausschüttung mit dem Ex-Tag 15.11.2022.",
+        "POSITION ANZAHL Ertrag BETRAG",
+        "iS.eb.r.G.G.5.5-10.5y U.ETF DE",
+        "Inhaber-Anteile",
+        "ISIN: DE0006289499",
+    ]
+    isin, name = _extract_isin_and_name(lines, "\n".join(lines))
+    assert isin == "DE0006289499"
+    assert name == "iS.eb.r.G.G.5.5-10.5y U.ETF DE"
+
+    lines_redemption = [
+        "NR. BUCHUNG WERTPAPIER BETRAG",
+        "1 Ausbuchung Anleihe Okt. 2025",
+        "DE0001030716 10.000,00 EUR",
+    ]
+    isin2, name2 = _extract_isin_and_name(lines_redemption, "\n".join(lines_redemption))
+    assert isin2 == "DE0001030716"
+    assert name2 == "Anleihe Okt. 2025"

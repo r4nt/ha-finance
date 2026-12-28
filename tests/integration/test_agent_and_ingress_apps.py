@@ -49,6 +49,7 @@ from app.evidence.kv_store import EvidenceKVStore
 from app.evidence.matcher import EvidenceService
 from app.ha.supervisor import HASupervisorClient
 from app.scheduler.runner import SyncOrchestrator
+from app.security.doc_vault import DocumentVault
 from app.security.vault import AgentTokenManager, SecretVault
 
 
@@ -284,9 +285,13 @@ async def test_agent_api_rest_full_surface_and_security_isolation(
             )
         ).status_code == 401
 
-        # Admin routes do not exist on :8080
+        # Admin & Document Vault routes do not exist on :8080
         assert (await client.post("/admin/agent-token/rotate", headers=headers)).status_code == 404
         assert (await client.get("/reauth", headers=headers)).status_code == 404
+        assert (await client.get("/vault", headers=headers)).status_code == 404
+        assert (
+            await client.get(f"/vault/download/doc:manual:{'a' * 64}", headers=headers)
+        ).status_code == 404
 
         # list_accounts never leaks IBAN or metadata
         accts = (await client.get("/api/v1/accounts", headers=headers)).json()
@@ -1183,3 +1188,164 @@ async def test_link_evidence_keeps_only_closest_date_tx_per_account(
         }
     assert mb_owners == {tx_dec09, tx_dkb}
     assert tie_owners == {tx_tie_a, tx_tie_b}
+
+
+def _make_minimal_pdf(lines: list[str]) -> bytes:
+    def _esc(text: str) -> bytes:
+        out = bytearray()
+        for b in text.encode("cp1252"):
+            if b in (ord("\\"), ord("("), ord(")")):
+                out.append(ord("\\"))
+            out.append(b)
+        return bytes(out)
+
+    parts = [b"BT\n/F1 10 Tf\n40 760 Td\n14 TL\n"]
+    for i, line in enumerate(lines):
+        parts.append((b"" if i == 0 else b"T* ") + b"(" + _esc(line) + b") Tj\n")
+    parts.append(b"ET\n")
+    stream = b"".join(parts)
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [5 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+        b"/Encoding /WinAnsiEncoding >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+        + stream
+        + b"endstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+        b"/Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offs = [0]
+    for obj in objs:
+        offs.append(len(buf))
+        buf.extend(obj)
+    xref = len(buf)
+    buf.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offs[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(buf)
+
+
+@pytest.mark.asyncio
+async def test_ingress_document_vault_upload_download_and_reanalyze(
+    clean_pools: DualRolePools, tmp_path: Path
+) -> None:
+    """End-to-end Ingress Document Vault: upload, encrypted storage, safe download, re-analyze."""
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        dev_mode=True,
+        supervisor_token="",
+    )
+    vault = SecretVault(settings.vault_dir)
+    doc_vault = DocumentVault(settings.doc_vault_dir, vault)
+    token_mgr = AgentTokenManager(vault.scoped(AgentTokenManager.NAMESPACE))
+    kv = EvidenceKVStore(settings.evidence_kv_path)
+    ingestor = IngestorRepository(clean_pools)
+    gmail = GmailReadOnlyConnector(
+        vault.scoped(*GmailReadOnlyConnector.VAULT_NAMESPACES), doc_vault=doc_vault
+    )
+    orch = SyncOrchestrator(
+        settings=settings,
+        ingestor_repo=ingestor,
+        connectors=[],
+        gmail_connector=gmail,
+        evidence_service=EvidenceService(gmail, kv),
+        ha_client=HASupervisorClient(settings),
+    )
+    ingress_app = create_ingress_app(
+        settings=settings,
+        ingestor_repo=ingestor,
+        kv_store=kv,
+        doc_vault=doc_vault,
+        orchestrator=orch,
+        token_manager=token_mgr,
+        reauth_plugins=[],
+    )
+
+    tr_pdf = _make_minimal_pdf(
+        [
+            "TRADE REPUBLIC BANK GMBH",
+            "DIVIDENDE",
+            "Datum: 15.05.2026",
+            "Apple Inc.",
+            "ISIN: US0378331005",
+            "Anzahl: 20 Stk.",
+            "Bruttobetrag: 100,00 EUR",
+            "Quellensteuer (US): -15,00 EUR",
+            "Kapitalertragsteuer: -10,00 EUR",
+            "Ausmachender Betrag: 75,00 EUR",
+        ]
+    )
+    schwab_json = (
+        b'{"BrokerageTransactions":[{"Date":"05/20/2026","Action":"Dividend",'
+        b'"Symbol":"MSFT","Description":"MICROSOFT CORP","Quantity":"",'
+        b'"Price":"","Fees & Comm":"","Amount":"$42.00"}]}'
+    )
+    manual_pdf = b"%PDF-1.4\nManual Bank Statement Archive\n%%EOF\n"
+    hdrs = {"Origin": "http://127.0.0.1:8099", "Host": "127.0.0.1:8099"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ingress_app), base_url="http://127.0.0.1:8099"
+    ) as client:
+        # 1. Vault page renders cleanly
+        r0 = await client.get("/vault")
+        assert r0.status_code == 200 and "Encrypted Document Vault" in r0.text
+
+        # 2. Upload TR PDF (auto-parsed), Schwab JSON (auto-parsed), and manual PDF (archive only)
+        r_tr = await client.post(
+            "/vault/upload",
+            headers=hdrs,
+            data={"provider": "trade_republic", "parse_now": "true"},
+            files=[("files", ("tr_div_2026.pdf", tr_pdf, "application/pdf"))],
+        )
+        assert r_tr.status_code == 303 and "1+brokerage+event" in r_tr.headers["location"]
+
+        r_sw = await client.post(
+            "/vault/upload",
+            headers=hdrs,
+            data={"provider": "schwab", "parse_now": "true"},
+            files=[("files", ("EAC_Transactions_2026.json", schwab_json, "application/json"))],
+        )
+        assert r_sw.status_code == 303 and "1+brokerage+event" in r_sw.headers["location"]
+
+        r_man = await client.post(
+            "/vault/upload",
+            headers=hdrs,
+            data={"provider": "manual"},
+            files=[("files", ("comdirect_tax_2026.pdf", manual_pdf, "application/pdf"))],
+        )
+        assert r_man.status_code == 303
+        assert doc_vault.count() == 3
+
+        # 3. Safe download returns exact bytes with attachment + nosniff; invalid keys fail closed
+        docs = doc_vault.list_docs("trade_republic")
+        assert len(docs) == 1
+        tr_key = str(docs[0]["doc_key"])
+        r_dl = await client.get(f"/vault/download/{tr_key}")
+        assert r_dl.status_code == 200
+        assert r_dl.content == tr_pdf
+        assert r_dl.headers["content-type"] == "application/pdf"
+        assert 'attachment; filename="tr_div_2026.pdf"' in r_dl.headers["content-disposition"]
+        assert r_dl.headers["x-content-type-options"] == "nosniff"
+        assert (await client.get("/vault/download/doc:../etc:bad")).status_code == 400
+
+        # 4. Re-analyze all archived documents — updates in place without duplicating events/taxes
+        r_re = await client.post("/vault/reanalyze", headers=hdrs, data={"provider": "all"})
+        assert r_re.status_code == 303
+        assert "Re-analyzed+2+document" in r_re.headers["location"]
+
+        brokerage = await ingestor.get_brokerage_inspector_data(limit=50)
+        assert len(brokerage["brokerage_events"]) == 2
+        tr_events = [e for e in brokerage["brokerage_events"] if e["isin"] == "US0378331005"]
+        assert len(tr_events) == 1
+        assert tr_events[0]["source_doc_key"] == tr_key
+        assert len(tr_events[0]["tax_lines"]) == 2
+
+        # 5. Inspector page shows Download link backed by vault doc_key
+        r_insp = await client.get("/inspector")
+        assert r_insp.status_code == 200
+        assert f"/vault/download/{tr_key}" in r_insp.text

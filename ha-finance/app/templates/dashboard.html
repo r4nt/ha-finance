@@ -2,7 +2,15 @@
 {% block content %}
 {% if dash.totals_by_currency %}
 <div class="card">
-  <h2>Portfolio &amp; Cash Summary (Tracked Accounts)</h2>
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
+    <h2 style="margin:0;">Portfolio &amp; Cash Summary (Tracked Accounts)</h2>
+    {% if dash.positions_count > 0 %}
+    <form method="post" action="{{ base }}/prices/refresh" style="margin:0;">
+      <input type="hidden" name="next_path" value="/">
+      <button type="submit" class="btn-secondary" style="margin:0; padding:0.32rem 0.7rem; font-size:0.82rem;">Refresh Live Prices</button>
+    </form>
+    {% endif %}
+  </div>
   <table>
     <thead>
       <tr>
@@ -30,6 +38,14 @@
         <td class="num"><strong>{{ "%.2f"|format(t.combined_total) }} {{ t.currency }}</strong></td>
       </tr>
       {% endfor %}
+      {% if eur_summary %}
+      <tr style="border-top:2px solid var(--border);">
+        <td><strong>Total (EUR equiv.)</strong><br><span class="muted" style="font-size:0.74rem;">ECB FX: {{ eur_summary.fx_note }}</span></td>
+        <td class="num"><strong>{{ "%.2f"|format(eur_summary.cash_eur) }} EUR</strong></td>
+        <td class="num"><strong>{{ "%.2f"|format(eur_summary.brokerage_eur) }} EUR</strong></td>
+        <td class="num"><strong>{{ "%.2f"|format(eur_summary.combined_eur) }} EUR</strong></td>
+      </tr>
+      {% endif %}
     </tbody>
   </table>
 </div>
@@ -49,8 +65,8 @@
     <div class="metric">{{ dash.unclassified_count }}</div>
   </div>
   <div class="card">
-    <h3>Cached Receipts (KV)</h3>
-    <div class="metric">{{ kv_count }}</div>
+    <h3>Receipts (KV) / Vault Docs</h3>
+    <div class="metric">{{ kv_count }} <span class="muted" style="font-size:1rem;">/ <a href="{{ base }}/vault">{{ vault_doc_count }}</a></span></div>
   </div>
 </div>
 
@@ -82,7 +98,16 @@
     </tbody>
   </table>
   <form method="post" action="{{ base }}/sync/now" style="display:flex; gap:0.75rem; align-items:flex-end; flex-wrap:wrap; margin-top:0.75rem;">
-    <div style="max-width:160px;">
+    <div style="min-width:170px;">
+      <label for="sync_provider">Provider</label>
+      <select id="sync_provider" name="provider">
+        <option value="">All providers</option>
+        {% for p in sync_providers %}
+          <option value="{{ p }}">{{ p }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div style="max-width:140px;">
       <label for="lookback_days">Lookback days</label>
       <input id="lookback_days" name="lookback_days" type="number" min="1" max="3650" value="30">
     </div>
@@ -139,31 +164,47 @@
 
 <div class="card">
   <h2>Accounts</h2>
-  <table>
-    <thead>
-      <tr><th>Alias</th><th>Institution</th><th>Type</th><th>Mode</th><th class="num">Latest Balance / Portfolio</th></tr>
-    </thead>
-    <tbody>
-      {% for a in dash.accounts %}
-      <tr>
-        <td>{{ a.alias }}</td>
-        <td>{{ a.institution_name or '—' }}</td>
-        <td>{{ a.account_type }}</td>
-        <td>{% if a.is_tracked %}Tracked{% else %}Untracked Own{% endif %}</td>
-        <td class="num">
-          {% if a.latest_balance is not none %}
-            {{ "%.2f"|format(a.latest_balance) }} {{ a.balance_currency }}
-          {% elif a.portfolio_value is not none %}
-            {{ "%.2f"|format(a.portfolio_value) }} {{ a.portfolio_currency or a.currency }}
-            <span class="muted" style="font-size:0.8rem;">({{ a.position_count }} pos{% if not a.has_market_value %}, cost basis{% endif %})</span>
-          {% else %}—{% endif %}
-        </td>
-      </tr>
-      {% else %}
-      <tr><td colspan="5" class="muted">No accounts synced yet. Visit Re-Auth &amp; Connectors to link DKB, comdirect, or Gmail.</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Alias</th><th>Institution</th><th>Type</th><th>Mode</th><th class="num">Latest Balance / Portfolio</th><th>Sync</th></tr>
+      </thead>
+      <tbody>
+        {% for a in dash.accounts %}
+        <tr>
+          <td>{{ a.alias }}</td>
+          <td>{{ a.institution_name or '—' }}</td>
+          <td>{{ a.account_type }}</td>
+          <td>{% if a.is_tracked %}Tracked{% else %}Untracked Own{% endif %}</td>
+          <td class="num">
+            {% if a.latest_balance is not none %}
+              {{ "%.2f"|format(a.latest_balance) }} {{ a.balance_currency }}
+            {% elif a.portfolio_value is not none %}
+              {{ "%.2f"|format(a.portfolio_value) }} {{ a.portfolio_currency or a.currency }}
+              <span class="muted" style="font-size:0.8rem;">({{ a.position_count }} pos{% if not a.has_market_value %}, cost basis{% endif %})</span>
+            {% else %}—{% endif %}
+          </td>
+          <td style="white-space:nowrap;">
+            {% if a.provider in sync_providers %}
+            <form method="post" action="{{ base }}/sync/now" style="display:inline-flex; gap:0.35rem; margin:0;">
+              <input type="hidden" name="provider" value="{{ a.provider }}">
+              <input type="hidden" name="account_id" value="{{ a.id }}">
+              <button type="submit" name="lookback_days" value="30" style="margin:0; padding:0.26rem 0.55rem; font-size:0.78rem;">Sync</button>
+              <button type="submit" name="lookback_days" value="3650" class="btn-secondary" style="margin:0; padding:0.26rem 0.55rem; font-size:0.78rem;">Max Backfill</button>
+            </form>
+            {% elif a.provider == 'schwab' %}
+            <a class="btn btn-secondary" style="margin:0; padding:0.26rem 0.55rem; font-size:0.78rem;" href="{{ base }}/reauth">Import</a>
+            {% else %}
+            <span class="muted" style="font-size:0.8rem;">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">No accounts synced yet. Visit Re-Auth &amp; Connectors to link DKB, comdirect, or Gmail.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
 
 <div class="card">

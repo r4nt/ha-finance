@@ -1,0 +1,197 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:0.75rem;">
+    <div>
+      <h2 style="margin-bottom:0.25rem;">Banking4 Vault Overlap Verification &amp; Merge</h2>
+      <div class="muted">
+        File: <code>{{ filename }}</code> · Vault GUID: <code>{{ vault_guid }}</code> ·
+        <strong>{{ analyses | length }}</strong> account(s) found ·
+        <strong>+{{ total_new_hist }}</strong> historical transaction(s) ready to backfill
+        {% if gap_count > 0 %}
+          · <span class="pill pill-err">{{ gap_count }} account(s) have a missing gap!</span>
+        {% endif %}
+      </div>
+    </div>
+    <form method="post" action="{{ base }}/reauth/banking4/review/{{ token }}/cancel" style="margin:0;">
+      <button type="submit" class="btn-secondary" style="margin:0;">Cancel &amp; Discard</button>
+    </form>
+  </div>
+
+  {% if warnings %}
+  <details class="advanced" style="margin-top:0.75rem;">
+    <summary>Vault Reader Warnings ({{ warnings | length }})</summary>
+    <ul class="muted" style="margin:0.4rem 0 0 1.2rem; padding:0; font-size:0.82rem;">
+      {% for w in warnings %}<li>{{ w }}</li>{% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</div>
+
+<form method="post" action="{{ base }}/reauth/banking4/review/{{ token }}/merge">
+  <div class="card">
+    <h2>Account Mapping &amp; Overlap Verification</h2>
+    <p class="muted" style="margin-top:-0.25rem;">
+      For each mapped account, transactions in the overlapping date range are cross-checked by
+      <strong>date (±2d) + exact amount</strong>. Only transactions <strong>strictly older</strong>
+      than your existing DB history are imported by default (zero duplicates in the overlap).
+      Change any dropdown and click <strong>Re-check Overlap</strong> to verify a different mapping.
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Banking4 Account</th>
+            <th>Banking4 History</th>
+            <th>Target ha-finance Account</th>
+            <th>Overlap &amp; Gap Check</th>
+            <th>Historical Backfill</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for a in analyses %}
+          <tr>
+            <td>
+              <strong>{{ a.b4_account.name }}</strong>
+              <div class="hint">
+                {{ a.b4_account.kind_name }} · {{ a.b4_account.currency }}
+                {% if a.b4_account.iban %} · <code>{{ a.b4_account.iban }}</code>{% elif a.b4_account.account_number %} · <code>{{ a.b4_account.account_number }}</code>{% endif %}
+                {% if a.b4_account.is_hidden %} · <span class="pill pill-muted">hidden</span>{% endif %}
+              </div>
+              {% if a.b4_account.has_statements %}
+                <div class="muted" style="font-size:0.78rem;">Vault balance: {{ "%.2f"|format(a.b4_account.statement_balance) }} {{ a.b4_account.currency }}</div>
+              {% endif %}
+            </td>
+            <td style="white-space:nowrap;">
+              {% if a.b4_booked_count > 0 %}
+                <strong>{{ a.b4_booked_count }}</strong> booked
+                <div class="hint">{{ a.b4_min_date }} → {{ a.b4_max_date }}</div>
+                {% if a.b4_pending_count > 0 or a.b4_master_count > 0 %}
+                  <div class="muted" style="font-size:0.74rem;">
+                    ({% if a.b4_master_count %}{{ a.b4_master_count }} split masters excluded{% endif %}{% if a.b4_master_count and a.b4_pending_count %}, {% endif %}{% if a.b4_pending_count %}{{ a.b4_pending_count }} pending ignored{% endif %})
+                  </div>
+                {% endif %}
+              {% else %}
+                <span class="muted">No booked statements</span>
+              {% endif %}
+            </td>
+            <td style="min-width:230px;">
+              {% if a.b4_booked_count > 0 %}
+              <select name="map_{{ a.b4_account.oid }}">
+                <option value="skip" {% if a.target_account_id == 'skip' %}selected{% endif %}>Skip (do not import)</option>
+                <option value="create_new" {% if a.target_account_id == 'create_new' %}selected{% endif %}>+ Create new historical account</option>
+                {% for ex in existing_accounts %}
+                  <option value="{{ ex.id }}" {% if a.target_account_id == (ex.id|string) %}selected{% endif %}>
+                    {{ ex.alias }} [{{ ex.provider }} · {{ ex.tx_count }} txs{% if ex.min_date %}, {{ ex.min_date }}→{{ ex.max_date }}{% endif %}]
+                  </option>
+                {% endfor %}
+              </select>
+              <div class="hint">{{ a.match_reason }}</div>
+              {% else %}
+              <input type="hidden" name="map_{{ a.b4_account.oid }}" value="skip">
+              <span class="muted">—</span>
+              {% endif %}
+            </td>
+            <td style="min-width:270px;">
+              {% if a.target_account_id == 'skip' %}
+                <span class="pill pill-muted">Skipped</span>
+              {% elif a.status == 'verified_exact' %}
+                <span class="pill pill-ok">Verified exact overlap</span>
+                <div class="hint">
+                  Window: <strong>{{ a.overlap_start }} → {{ a.overlap_end }}</strong><br>
+                  <strong>{{ a.overlap_matched_count }}/{{ a.overlap_b4_count }}</strong> B4 matched ·
+                  <strong>{{ a.overlap_matched_count }}/{{ a.overlap_db_count }}</strong> DB matched · No missing window!
+                </div>
+              {% elif a.status == 'verified_overlap' %}
+                <span class="pill pill-ok">Overlap verified</span>
+                <div class="hint">
+                  Window: <strong>{{ a.overlap_start }} → {{ a.overlap_end }}</strong><br>
+                  <strong>{{ a.overlap_matched_count }}</strong> matched (B4: {{ a.overlap_b4_count }}, DB: {{ a.overlap_db_count }}) ·
+                  Sum diff: {{ "%+.2f"|format(a.overlap_b4_sum - a.overlap_db_sum) }} {{ a.b4_account.currency }}
+                </div>
+              {% elif a.status == 'overlap_mismatch' %}
+                <span class="pill pill-warn">Low overlap match — check mapping!</span>
+                <div class="hint">
+                  Window: {{ a.overlap_start }} → {{ a.overlap_end }} ·
+                  Matched only <strong>{{ a.overlap_matched_count }}</strong> (B4: {{ a.overlap_b4_count }}, DB: {{ a.overlap_db_count }})
+                </div>
+              {% elif a.status == 'adjacent_no_gap' %}
+                <span class="pill pill-warn">Adjacent (0-day gap, 0-day overlap)</span>
+                <div class="hint">
+                  B4 ends {{ a.b4_max_date }}, DB starts {{ a.db_min_date }} (next day).
+                </div>
+              {% elif a.status == 'gap_detected' %}
+                <span class="pill pill-err">MISSING WINDOW: {{ a.gap_days }} day(s)!</span>
+                <div class="hint">
+                  B4 ends <strong>{{ a.b4_max_date }}</strong>, DB starts <strong>{{ a.db_min_date }}</strong>.<br>
+                  Sync Banking4 once to close this gap if you want a verified overlap!
+                </div>
+              {% elif a.status == 'no_existing_data' %}
+                <span class="pill pill-muted">Fresh import (no existing txs)</span>
+              {% else %}
+                <span class="muted">—</span>
+              {% endif %}
+
+              {% if a.target_account_id != 'skip' and (a.overlap_b4_only or a.overlap_db_only) %}
+              <details class="advanced" style="margin-top:0.35rem; padding:0.3rem 0.55rem;">
+                <summary>
+                  Inspect overlap diffs (B4-only: {{ a.overlap_b4_only | length }}, DB-only: {{ a.overlap_db_only | length }})
+                </summary>
+                {% if a.overlap_b4_only %}
+                <div class="hint" style="margin-top:0.35rem;"><strong>In Banking4 only ({{ a.overlap_b4_only | length }}):</strong></div>
+                <ul class="muted" style="margin:0.15rem 0 0.4rem 1.1rem; padding:0; font-size:0.76rem;">
+                  {% for u in a.overlap_b4_only[:15] %}
+                    <li><code>{{ u.tx_date }}</code> · <strong>{{ "%+.2f"|format(u.amount) }} {{ u.currency }}</strong> · {{ u.counterparty or u.description }}</li>
+                  {% endfor %}
+                  {% if a.overlap_b4_only | length > 15 %}<li>… and {{ (a.overlap_b4_only | length) - 15 }} more</li>{% endif %}
+                </ul>
+                {% endif %}
+                {% if a.overlap_db_only %}
+                <div class="hint"><strong>In ha-finance DB only ({{ a.overlap_db_only | length }}):</strong></div>
+                <ul class="muted" style="margin:0.15rem 0 0 1.1rem; padding:0; font-size:0.76rem;">
+                  {% for u in a.overlap_db_only[:15] %}
+                    <li><code>{{ u.tx_date }}</code> · <strong>{{ "%+.2f"|format(u.amount) }} {{ u.currency }}</strong> · {{ u.counterparty or u.description }}</li>
+                  {% endfor %}
+                  {% if a.overlap_db_only | length > 15 %}<li>… and {{ (a.overlap_db_only | length) - 15 }} more</li>{% endif %}
+                </ul>
+                {% endif %}
+              </details>
+              {% endif %}
+            </td>
+            <td style="white-space:nowrap;">
+              {% if a.target_account_id == 'skip' or a.b4_booked_count == 0 %}
+                <span class="muted">0</span>
+              {% else %}
+                <strong>+{{ a.historical_to_import_count }}</strong> historical tx(s)
+                {% if a.historical_min_date %}
+                  <div class="hint">{{ a.historical_min_date }} → {{ a.historical_max_date }}</div>
+                {% endif %}
+                {% if a.already_imported_b4_count > 0 %}
+                  <div class="muted" style="font-size:0.74rem;">({{ a.already_imported_b4_count }} already imported)</div>
+                {% endif %}
+                {% if a.overlap_unmatched_b4_indices %}
+                  <label style="display:inline-flex; align-items:center; gap:0.35rem; margin-top:0.35rem; font-size:0.76rem; color:var(--text);">
+                    <input type="checkbox" name="inc_unmatched_{{ a.b4_account.oid }}" value="1" {% if a.b4_account.oid in include_unmatched %}checked{% endif %} style="width:auto;">
+                    +{{ a.overlap_unmatched_b4_indices | length }} unmatched overlap
+                  </label>
+                {% endif %}
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap; margin-top:1rem;">
+      <button type="submit" formaction="{{ base }}/reauth/banking4/review/{{ token }}/recheck" class="btn-secondary" style="margin-top:0;">
+        Re-check Overlap with Updated Mappings
+      </button>
+      <button type="submit" style="margin-top:0;">
+        Merge Selected Accounts into ha-finance
+      </button>
+    </div>
+  </div>
+</form>
+{% endblock %}

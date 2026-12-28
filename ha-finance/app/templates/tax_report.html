@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Anlage KAP Berechnungsnachweis {{ tax_year }}</title>
+  <style>
+    @page { size: A4 landscape; margin: 12mm; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 1.25rem 1.5rem 2.5rem;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #0f172a;
+      background: #ffffff;
+      font-size: 11px;
+      line-height: 1.4;
+    }
+    .toolbar {
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 0.65rem 0.9rem;
+      margin-bottom: 1rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      font-size: 12px;
+    }
+    .toolbar a {
+      display: inline-block;
+      padding: 0.3rem 0.65rem;
+      border-radius: 5px;
+      background: #0284c7;
+      color: #ffffff;
+      text-decoration: none;
+      font-weight: 600;
+      margin-left: 0.35rem;
+    }
+    .toolbar a.secondary { background: #475569; }
+    @media print {
+      body { padding: 0; }
+      .no-print { display: none !important; }
+      .sale-block { page-break-inside: avoid; }
+    }
+    h1 { font-size: 16px; margin: 0 0 0.25rem; }
+    h2 { font-size: 13px; margin: 1.15rem 0 0.45rem; border-bottom: 1.5px solid #0f172a; padding-bottom: 0.2rem; }
+    h3 { font-size: 11.5px; margin: 0.7rem 0 0.3rem; }
+    .meta { color: #475569; margin-bottom: 0.75rem; font-size: 10.5px; }
+    .method-box {
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      padding: 0.55rem 0.75rem;
+      margin-bottom: 0.9rem;
+      font-size: 10px;
+    }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 0.75rem; font-size: 10px; }
+    th, td { border: 1px solid #cbd5e1; padding: 0.28rem 0.42rem; text-align: left; }
+    th { background: #f1f5f9; font-weight: 700; color: #1e293b; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .total-row td { background: #e2e8f0; font-weight: 700; }
+    .sale-hdr td { background: #eff6ff; font-weight: 700; }
+    .muted { color: #64748b; }
+    .neg { color: #b91c1c; }
+    .pos { color: #15803d; }
+  </style>
+</head>
+<body>
+  <div class="toolbar no-print">
+    <div>
+      <strong>Print / Save as PDF:</strong> press <code>Ctrl+P</code> (or <code>Cmd+P</code>) and choose <em>Save as PDF</em> (A4 Landscape). This bar hides automatically when printing.
+    </div>
+    <div>
+      <a href="{{ base }}/fifo/tax-report/{{ tax_year }}/pdf?account_id={{ account_id }}&amp;scope={{ scope }}">Download PDF</a>
+      <a href="{{ base }}/fifo/tax-report/{{ tax_year }}/csv?account_id={{ account_id }}&amp;scope={{ scope }}">Download CSV</a>
+      <a class="secondary" href="{{ base }}/fifo?tax_year={{ tax_year }}">Back to FIFO &amp; Taxes</a>
+    </div>
+  </div>
+
+  <h1>Anlage KAP — Berechnungsnachweis für Kapitalerträge ({{ tax_year }})</h1>
+  <div class="meta">
+    Veranlagungszeitraum: <strong>{{ tax_year }}</strong>
+    · Konten: {% for k in kap_rows %}<strong>{{ k.account_alias }}</strong> ({{ k.institution_country }}){% if not loop.last %}, {% endif %}{% endfor %}
+    · Erstellt: {{ generated_at }}
+  </div>
+
+  <div class="method-box">
+    <strong>Berechnungsmethodik (§ 20 Abs. 2 &amp; Abs. 4 Satz 1, 7 EStG):</strong>
+    Streng chronologisches <strong>FIFO-Verfahren</strong> je Depot und Wertpapier.
+    <strong>Getrennte Stichtagsumrechnung (Methode a):</strong> Anschaffungskosten (RSU-Vesting-FMV am Vesting-Tag bzw. Kaufkurs inkl. Anschaffungsnebenkosten) werden zum amtlichen <strong>EZB-Referenzkurs der Deutschen Bundesbank</strong> (<code>BBEX3.D.USD.EUR.BB.AC.000</code>) am Anschaffungs-/Vesting-Tag in EUR umgerechnet; Veräußerungserlöse und Veräußerungskosten (Gebühren) werden zum EZB-Referenzkurs am Verkaufstag in EUR umgerechnet.
+    Fällt ein Datum auf ein Wochenende oder einen Bankfeiertag, wird der unmittelbar vorhergehende amtliche EZB-Referenzkurs verwendet (Spalte <em>FX-Datum</em>).
+    Dividenden und anrechenbare ausländische Quellensteuer (15 % US-Quellensteuer gem. DBA DE/USA Art. 10) werden zum EZB-Referenzkurs am Zahlungstag in EUR umgerechnet.
+  </div>
+
+  <h2>1. Zusammenfassung für Anlage KAP (EUR)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Anlage KAP Zeile / Position</th>
+        <th>Erläuterung</th>
+        <th class="num">Betrag (EUR)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="total-row">
+        <td><strong>Zeile 19</strong> — Ausländische Kapitalerträge (gesamt)</td>
+        <td>Saldo Aktienveräußerungen ({{ "%.2f"|format(totals.gain_a_eur) }}) + Dividenden ({{ "%.2f"|format(totals.dividends_eur) }}) + Zinsen/Vorabpauschale ({{ "%.2f"|format(totals.interest_eur + totals.vorabpauschale_eur) }})</td>
+        <td class="num"><strong>{{ "%.2f"|format(totals.kap_z19_eur) }} €</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Zeile 20</strong> — Darin enthaltene Gewinne aus Aktienveräußerungen</td>
+        <td>Summe positiver FIFO-Veräußerungsgewinne (getrennte Umrechnung)</td>
+        <td class="num">{{ "%.2f"|format(totals.kap_z20_eur) }} €</td>
+      </tr>
+      <tr>
+        <td><strong>Zeile 23</strong> — Darin enthaltene Verluste aus Aktienveräußerungen</td>
+        <td>Summe negativer FIFO-Veräußerungsergebnisse (Absolutbetrag)</td>
+        <td class="num">{{ "%.2f"|format(totals.kap_z23_eur) }} €</td>
+      </tr>
+      <tr>
+        <td>Dividenden &amp; Ausschüttungen (Brutto)</td>
+        <td>Vor Abzug ausländischer Quellensteuer (in Zeile 19 enthalten)</td>
+        <td class="num">{{ "%.2f"|format(totals.dividends_eur) }} €</td>
+      </tr>
+      <tr>
+        <td><strong>Zeile 41</strong> — Anrechenbare noch nicht angerechnete ausländische Steuern</td>
+        <td>Einbehaltene ausländische Quellensteuer auf Dividenden (z. B. 15 % US-Quellensteuer)</td>
+        <td class="num"><strong>{{ "%.2f"|format(totals.foreign_tax_eur) }} €</strong></td>
+      </tr>
+      {% if totals.german_tax_eur != 0 %}
+      <tr>
+        <td>Bereits einbehaltene deutsche Steuern (KESt / Soli / KiSt)</td>
+        <td>Von inländischer Depotbank abgeführt</td>
+        <td class="num">{{ "%.2f"|format(totals.german_tax_eur) }} €</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+
+  <h2>2. Einzelaufstellung Aktienveräußerungen &amp; FIFO-Tranchen ({{ sales | length }} Verkäufe)</h2>
+  {% for e in sales %}
+  <div class="sale-block">
+    <h3>
+      Verkauf {{ loop.index }}: {{ e.trade_date }} · {{ e.account_alias }} · <code>{{ e.security_key }}</code>
+      — {{ "%.4f"|format(e.quantity) }} Stk. @ {{ "%.4f"|format(e.unit_price_native or 0) }} {{ e.currency }}
+      (Verkaufskurs EZB: 1 EUR = {{ e.fx_rate }} {{ e.currency }}, FX-Datum {{ e.fx_date }})
+    </h3>
+    <table>
+      <thead>
+        <tr>
+          <th>Grant / Award ID</th>
+          <th>Anschaffung / Vest</th>
+          <th class="num">Stück</th>
+          <th class="num">Ansch.-Kurs ({{ e.currency }})</th>
+          <th class="num">Erlös ({{ e.currency }})</th>
+          <th class="num">Kosten ({{ e.currency }})</th>
+          <th class="num">Gebühr ({{ e.currency }})</th>
+          <th class="num">FX Ansch. (1 EUR)</th>
+          <th>FX-Datum</th>
+          <th class="num">Erlös (EUR)</th>
+          <th class="num">Gebühr (EUR)</th>
+          <th class="num">Ansch.-Kosten (EUR)</th>
+          <th class="num">Gewinn/Verlust (EUR)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for sl in e.consumed_lots %}
+        <tr>
+          <td><code>{{ sl.award_id or '—' }}</code></td>
+          <td>{{ sl.lot_date }}</td>
+          <td class="num">{{ "%.4f"|format(sl.qty) }}</td>
+          <td class="num">{{ "%.4f"|format(sl.unit_cost_native) }}</td>
+          <td class="num">{{ "%.2f"|format(sl.proceeds_native) }}</td>
+          <td class="num">{{ "%.2f"|format(sl.cost_native) }}</td>
+          <td class="num">{{ "%.2f"|format(sl.fees_native) }}</td>
+          <td class="num">{{ sl.acq_fx_rate }}</td>
+          <td class="muted">{{ sl.acq_fx_date }}</td>
+          <td class="num">{{ "%.2f"|format(sl.proceeds_eur) }} €</td>
+          <td class="num">{{ "%.2f"|format(sl.fees_eur) }} €</td>
+          <td class="num">{{ "%.2f"|format(sl.cost_eur) }} €</td>
+          <td class="num {% if sl.gain_loss_eur < 0 %}neg{% else %}pos{% endif %}">{{ "%+.2f"|format(sl.gain_loss_eur) }} €</td>
+        </tr>
+        {% endfor %}
+        <tr class="sale-hdr">
+          <td colspan="2">Zwischensumme Verkauf {{ e.trade_date }} ({{ e.consumed_lots | length }} Tranchen)</td>
+          <td class="num">{{ "%.4f"|format(e.quantity) }}</td>
+          <td class="num">{{ "%.4f"|format(e.unit_price_native or 0) }}</td>
+          <td class="num">{{ "%.2f"|format(e.gross_native or 0) }}</td>
+          <td class="num">—</td>
+          <td class="num">{{ "%.2f"|format(e.fees_native) }}</td>
+          <td class="num">{{ e.fx_rate }}</td>
+          <td class="muted">{{ e.fx_date }}</td>
+          <td class="num">{{ "%.2f"|format(e.gross_eur or 0) }} €</td>
+          <td class="num">{{ "%.2f"|format(e.fees_eur) }} €</td>
+          <td class="num">{{ "%.2f"|format(e.cost_basis_eur or 0) }} €</td>
+          <td class="num">{{ "%+.2f"|format(e.gain_loss_eur or 0) }} €</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Keine Aktienveräußerungen im Jahr {{ tax_year }}.</p>
+  {% endfor %}
+
+  {% if sales %}
+  <table>
+    <tbody>
+      <tr class="total-row">
+        <td>GESAMTSUMME VERÄUSSERUNGEN {{ tax_year }} ({{ sales | length }} Verkäufe)</td>
+        <td class="num">Erlös: {{ "%.2f"|format(totals.proceeds_eur) }} €</td>
+        <td class="num">Gebühren: {{ "%.2f"|format(totals.fees_eur) }} €</td>
+        <td class="num">Anschaffungskosten: {{ "%.2f"|format(totals.cost_eur) }} €</td>
+        <td class="num">Steuerpfl. Ergebnis (§ 20 Abs. 4): {{ "%+.2f"|format(totals.gain_a_eur) }} €</td>
+      </tr>
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h2>3. Dividenden, Zinsen &amp; Ausländische Quellensteuer ({{ incomes | length }} Buchungen)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Zahlungstag</th>
+        <th>Konto</th>
+        <th>Art</th>
+        <th>Wertpapier</th>
+        <th class="num">Brutto (Orig.)</th>
+        <th class="num">Quellensteuer (Orig.)</th>
+        <th class="num">EZB FX (1 EUR)</th>
+        <th>FX-Datum</th>
+        <th class="num">Brutto (EUR)</th>
+        <th class="num">Ausl. Steuer (EUR)</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for inc in incomes %}
+      <tr>
+        <td>{{ inc.trade_date }}</td>
+        <td>{{ inc.account_alias }}</td>
+        <td>{% if inc.event_type == 'tax_adjustment' %}Quellensteuer{% else %}{{ inc.event_type }}{% endif %}</td>
+        <td><code>{{ inc.security_key }}</code></td>
+        <td class="num">{% if inc.gross_native > 0 %}{{ "%.2f"|format(inc.gross_native) }} {{ inc.currency }}{% else %}—{% endif %}</td>
+        <td class="num">{% if inc.foreign_wht_native > 0 %}-{{ "%.2f"|format(inc.foreign_wht_native) }} {{ inc.currency }}{% else %}—{% endif %}</td>
+        <td class="num">{{ inc.fx_rate }}</td>
+        <td class="muted">{{ inc.fx_date }}</td>
+        <td class="num">{% if inc.gross_eur > 0 %}{{ "%.2f"|format(inc.gross_eur) }} €{% else %}—{% endif %}</td>
+        <td class="num">{% if inc.foreign_wht_eur > 0 %}{{ "%.2f"|format(inc.foreign_wht_eur) }} €{% else %}—{% endif %}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="10" class="muted">Keine Dividenden-, Zins- oder Quellensteuerbuchungen im Jahr {{ tax_year }}.</td></tr>
+      {% endfor %}
+      {% if incomes %}
+      <tr class="total-row">
+        <td colspan="8">GESAMTSUMME DIVIDENDEN / ZINSEN / QUELLENSTEUER {{ tax_year }}</td>
+        <td class="num">{{ "%.2f"|format(totals.dividends_eur + totals.interest_eur + totals.vorabpauschale_eur) }} €</td>
+        <td class="num">{{ "%.2f"|format(totals.foreign_tax_eur) }} €</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</body>
+</html>

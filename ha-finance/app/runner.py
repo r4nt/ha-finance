@@ -14,6 +14,7 @@ import uvicorn
 from app.api.agent_rest import create_agent_app
 from app.api.ingress_ui import create_ingress_app
 from app.config import load_settings
+from app.connectors.banking4 import build_banking4_plugin
 from app.connectors.enable_banking import (
     EnableBankingConnector,
     build_enable_banking_plugin,
@@ -26,8 +27,10 @@ from app.db.pool import DualRolePools
 from app.db.repositories import AgentRepository, IngestorRepository
 from app.evidence.kv_store import EvidenceKVStore
 from app.evidence.matcher import EvidenceService
+from app.fx.bundesbank import BundesbankFxStore
 from app.ha.supervisor import HASupervisorClient
 from app.scheduler.runner import SyncOrchestrator
+from app.security.doc_vault import DocumentVault
 from app.security.vault import AgentTokenManager, SecretVault
 
 
@@ -52,6 +55,8 @@ async def run_services() -> None:
     logger = logging.getLogger("ha_finance.runner")
 
     vault = SecretVault(settings.vault_dir)
+    doc_vault = DocumentVault(settings.doc_vault_dir, vault)
+    fx_store = BundesbankFxStore(settings.fx_cache_dir)
     token_manager = AgentTokenManager(vault.scoped(AgentTokenManager.NAMESPACE))
     kv_store = EvidenceKVStore(settings.evidence_kv_path)
 
@@ -63,9 +68,13 @@ async def run_services() -> None:
 
     enable_banking = EnableBankingConnector(vault.scoped(*EnableBankingConnector.VAULT_NAMESPACES))
     fints = FinTSConnector(vault.scoped(*FinTSConnector.VAULT_NAMESPACES))
-    trade_republic = TradeRepublicConnector(vault.scoped(*TradeRepublicConnector.VAULT_NAMESPACES))
+    trade_republic = TradeRepublicConnector(
+        vault.scoped(*TradeRepublicConnector.VAULT_NAMESPACES), doc_vault=doc_vault
+    )
     schwab = SchwabConnector(vault.scoped(*SchwabConnector.VAULT_NAMESPACES))
-    gmail = GmailReadOnlyConnector(vault.scoped(*GmailReadOnlyConnector.VAULT_NAMESPACES))
+    gmail = GmailReadOnlyConnector(
+        vault.scoped(*GmailReadOnlyConnector.VAULT_NAMESPACES), doc_vault=doc_vault
+    )
     evidence_service = EvidenceService(
         gmail,
         kv_store,
@@ -88,13 +97,16 @@ async def run_services() -> None:
         settings=settings,
         ingestor_repo=ingestor_repo,
         kv_store=kv_store,
+        doc_vault=doc_vault,
+        fx_store=fx_store,
         orchestrator=orchestrator,
         token_manager=token_manager,
         reauth_plugins=[
             build_enable_banking_plugin(enable_banking),
             build_fints_plugin(fints),
             build_trade_republic_plugin(trade_republic, orchestrator=orchestrator),
-            build_schwab_plugin(schwab),
+            build_schwab_plugin(schwab, ingestor_repo=ingestor_repo, doc_vault=doc_vault),
+            build_banking4_plugin(ingestor_repo=ingestor_repo),
             build_gmail_plugin(gmail),
         ],
     )
@@ -105,6 +117,7 @@ async def run_services() -> None:
     )
 
     # proxy_headers=False ensures request.client.host reflects the kernel TCP peer IP (172.30.32.2)
+    # In dev_mode, send Connection: close so loopback TCP tunnels never pool half-closed sockets.
     ingress_server = _ManagedUvicornServer(
         uvicorn.Config(
             ingress_app,
@@ -113,6 +126,7 @@ async def run_services() -> None:
             log_level=settings.log_level.lower(),
             proxy_headers=False,
             access_log=False,
+            headers=[("Connection", "close")] if settings.dev_mode else None,
         )
     )
     agent_server = _ManagedUvicornServer(

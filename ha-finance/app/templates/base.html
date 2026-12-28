@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
   {% if auto_refresh %}<meta http-equiv="refresh" content="5">{% endif %}
   <title>ha-finance — Read-Only Financial Ingestion</title>
   <style>
@@ -47,14 +48,15 @@
       border: 1px solid rgba(34, 197, 94, 0.35);
       margin-left: 0.5rem;
     }
-    nav a {
+    nav a, nav a:visited {
       color: var(--muted);
       text-decoration: none;
       margin-left: 1rem;
       font-weight: 500;
     }
-    nav a.active, nav a:hover { color: var(--accent); }
-    main { max-width: 1120px; margin: 1.5rem auto; padding: 0 1.25rem 3rem; }
+    nav a.active, nav a.active:visited, nav a:hover { color: var(--accent); }
+    main { max-width: 1240px; margin: 1.5rem auto; padding: 0 1.25rem 3rem; }
+    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-bottom: 1.25rem; }
     .card {
       background: var(--card);
@@ -125,7 +127,7 @@
       font-family: inherit;
     }
     textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }
-    button, .btn {
+    button, .btn, a.btn, a.btn:visited, a.btn:hover {
       display: inline-block;
       margin-top: 0.7rem;
       padding: 0.5rem 0.95rem;
@@ -136,6 +138,16 @@
       font-weight: 600;
       cursor: pointer;
       text-decoration: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    button.btn-secondary, a.btn-secondary, a.btn-secondary:visited {
+      background: var(--border);
+      color: var(--text);
+    }
+    button.btn-secondary:hover, a.btn-secondary:hover {
+      background: #475569;
+      color: #fff;
     }
     button.danger { background: var(--err); color: #fff; }
     code {
@@ -157,6 +169,8 @@
       <a href="{{ base }}/" class="{% if page == 'dashboard' %}active{% endif %}">Dashboard</a>
       <a href="{{ base }}/reauth" class="{% if page == 'reauth' %}active{% endif %}">Re-Auth &amp; Connectors</a>
       <a href="{{ base }}/inspector" class="{% if page == 'inspector' %}active{% endif %}">Inspector</a>
+      <a href="{{ base }}/fifo" class="{% if page == 'fifo' %}active{% endif %}">FIFO &amp; Taxes</a>
+      <a href="{{ base }}/vault" class="{% if page == 'vault' %}active{% endif %}">Document Vault</a>
       <a href="{{ base }}/agent" class="{% if page == 'agent' %}active{% endif %}">Agent API &amp; Audit</a>
     </nav>
   </header>
