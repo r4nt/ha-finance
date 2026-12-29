@@ -41,6 +41,7 @@ _MAX_UNIT_ABS = Decimal("1000000000000")
 
 _DATE_RE = re.compile(r"\b([0-3][0-9])\.([01][0-9])\.([12][0-9]{3})\b", re.ASCII)
 _COMPACT_DATE_RE = re.compile(r"([0-3][0-9])\.([01][0-9])\.([12][0-9]{3})", re.ASCII)
+_SHORT_DATE_RE = re.compile(r"([0-3][0-9])\.([01][0-9])\.([0-9]{2})(?!\d)", re.ASCII)
 _CCY_CODES = r"(?:EUR|USD|CHF|GBP|CAD|AUD|JPY|SEK|NOK|DKK|HKD)"
 _WKN_RE = re.compile(r"\b([A-Z0-9]{6})\b", re.ASCII)
 
@@ -52,8 +53,7 @@ _NON_TX_DOC_RE = re.compile(
     r"basisinformationsblatt|auftragsbest[äa]tigung|orderstreichung|"
     r"order[äa]nderung|wertpapierinformation|zinsbescheinigung|"
     r"verwahrentgelt|kundenmitteilung|kreditkartenabrechnung|"
-    r"saldenbest[äa]tigung|freistellungsauftrag|nicht-anlage|"
-    r"ein-?/ausbuchungsbest[äa]tigung)",
+    r"saldenbest[äa]tigung|freistellungsauftrag|nicht-anlage)",
     re.I,
 )
 _HARD_NON_TX_RE = re.compile(
@@ -168,13 +168,22 @@ def _parse_signed_amount(raw: str) -> Decimal:
 
 
 def _parse_de_date(raw: str) -> date | None:
-    m = _COMPACT_DATE_RE.search(_compact(raw))
-    if not m:
-        return None
-    try:
-        return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
-    except ValueError:
-        return None
+    comp = _compact(raw)
+    m = _COMPACT_DATE_RE.search(comp)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return None
+    m2 = _SHORT_DATE_RE.search(comp)
+    if m2:
+        yy = int(m2.group(3))
+        yr = 2000 + yy if yy < 70 else 1900 + yy
+        try:
+            return date(yr, int(m2.group(2)), int(m2.group(1)))
+        except ValueError:
+            return None
+    return None
 
 
 def _round_cents(value: Decimal) -> Decimal:
@@ -1178,6 +1187,133 @@ def _parse_standalone_steuermitteilung(
     )
 
 
+def _parse_depot_transfer(
+    main_part: str,
+    *,
+    source_hash: str,
+    account_external_id: str,
+) -> CanonicalBrokerageEvent:
+    """Parse comdirect Depotübertrag / Ein- und Ausbuchungsbestätigung PDF."""
+    lines = [ln.strip() for ln in main_part.splitlines() if ln.strip()]
+    comp_all = _compact(main_part).lower()
+
+    is_outgoing = (
+        "ausgang" in comp_all
+        or "ausbuchung" in comp_all
+        or "auslieferung" in comp_all
+        or "beguenstigter" in comp_all
+        or "begünstigter" in comp_all
+    )
+    is_incoming = (
+        "ihremdepotbeigefügt" in comp_all
+        or "ihremdepotbeigefuegt" in comp_all
+        or "eingang" in comp_all
+        or "einbuchung" in comp_all
+        or "einlieferung" in comp_all
+        or ("auftraggeber" in comp_all and not is_outgoing)
+    )
+    if is_outgoing and not is_incoming:
+        event_type = BrokerageEventType.TRANSFER_OUT
+    elif is_incoming:
+        event_type = BrokerageEventType.TRANSFER_IN
+    else:
+        raise ValueError("comdirect Depotübertrag direction (in/out) could not be determined")
+
+    trade_date: date | None = None
+    settlement_date: date | None = None
+    quantity: Decimal | None = None
+    wkn: str | None = None
+    isin: str | None = None
+    name: str | None = None
+    taxbox_id: str | None = None
+    counterparty_bank: str | None = None
+
+    m_isin = ISIN_RE.search(main_part)
+    if m_isin:
+        isin = m_isin.group(1).upper()
+
+    m_tb = re.search(r"Taxbox-?ID\s*[\"„“']?([A-Za-z0-9\-]{8,32})[\"“”']?", main_part, re.I)
+    if m_tb:
+        taxbox_id = m_tb.group(1)
+
+    for idx, line in enumerate(lines):
+        comp = _compact(line)
+        comp_low = comp.lower()
+
+        if "geschaeftstag" in comp_low or "geschäftstag" in comp_low:
+            dt = _parse_de_date(line)
+            if dt is None and idx + 1 < len(lines):
+                dt = _parse_de_date(lines[idx + 1])
+            if dt is not None and trade_date is None:
+                trade_date = dt
+            continue
+        if comp_low.startswith("valuta"):
+            dt = _parse_de_date(line)
+            if dt is None and idx + 1 < len(lines):
+                dt = _parse_de_date(lines[idx + 1])
+            if dt is not None and settlement_date is None:
+                settlement_date = dt
+            continue
+        if comp_low in {"beguenstigter", "begünstigter", "auftraggeber"} and idx + 1 < len(lines):
+            counterparty_bank = lines[idx + 1][:120]
+            continue
+
+        # Security row: "STK          1.699          628949   iS.eb.r.G.G.5.5-10.5y U.ETF DE"
+        m_stk = re.match(
+            r"^STK\s+([0-9][0-9.]*(?:,[0-9]+)?)\s+([A-Z0-9]{6})\s+(.+)$",
+            line,
+            re.I,
+        )
+        if m_stk and quantity is None:
+            with contextlib.suppress(ValueError):
+                quantity = parse_german_decimal(m_stk.group(1))
+            wkn = m_stk.group(2).upper()
+            name = " ".join(m_stk.group(3).split())[:200]
+            continue
+
+    if quantity is None or quantity <= 0:
+        raise ValueError("comdirect Depotübertrag missing valid share quantity")
+    if isin is None and wkn is None:
+        raise ValueError("comdirect Depotübertrag missing ISIN/WKN")
+    if trade_date is None:
+        trade_date = settlement_date or _parse_de_date(main_part)
+    if trade_date is None:
+        raise ValueError("comdirect Depotübertrag missing Geschäfts-/Valutatag")
+
+    ref_nr = _extract_referenz_nr(main_part)
+    dedup_key = f"comdirect:pdf:{source_hash[:24]}"
+    return CanonicalBrokerageEvent(
+        provider="comdirect",
+        account_external_id=account_external_id,
+        event_type=event_type,
+        isin=isin,
+        wkn=wkn,
+        name=name or isin or wkn,
+        quantity=quantity,
+        unit_price=None,
+        gross_amount=None,
+        net_amount=Decimal("0.00"),
+        fees=None,
+        trade_currency="EUR",
+        settlement_currency="EUR",
+        fx_rate=None,
+        trade_date=trade_date,
+        settlement_date=settlement_date,
+        tax_year=trade_date.year,
+        dedup_key=dedup_key,
+        raw_external_id=taxbox_id or ref_nr or dedup_key,
+        tax_lines=[],
+        raw_payload={
+            "source": "comdirect_pdf",
+            "doc_role": "depot_transfer",
+            "transfer_kind": "depot_transfer",
+            "sha256": source_hash,
+            "taxbox_id": taxbox_id,
+            "counterparty_bank": counterparty_bank,
+        },
+    )
+
+
 def parse_comdirect_pdf_text(
     text: str,
     *,
@@ -1198,8 +1334,22 @@ def parse_comdirect_pdf_text(
         or "ertragsgutschrift" in main_comp_low
         or "gutschriftfälligerwertpapier-erträge" in main_comp_low
     )
+    has_depot_transfer = (
+        not has_trade
+        and not has_dividend
+        and bool(ISIN_RE.search(main_part))
+        and "stk" in main_comp_low
+        and (
+            "depotuebertrag" in main_comp_low
+            or "depotübertrag" in main_comp_low
+            or "ihremdepotbeigefügt" in main_comp_low
+            or "ihremdepotbeigefuegt" in main_comp_low
+            or ("ausgang" in main_comp_low and "wpknr" in main_comp_low)
+            or ("eingang" in main_comp_low and "wpknr" in main_comp_low)
+        )
+    )
 
-    if not has_trade and not has_dividend and not tax_part:
+    if not has_trade and not has_dividend and not has_depot_transfer and not tax_part:
         if _NON_TX_DOC_RE.search(text):
             raise ValueError("Non-transaction comdirect document (archived only)")
         raise ValueError("Unrecognized comdirect PDF document type")
@@ -1217,6 +1367,12 @@ def parse_comdirect_pdf_text(
         ev = _parse_dividend_gutschrift(
             main_part,
             tax_info,
+            source_hash=digest,
+            account_external_id=account_external_id,
+        )
+    elif has_depot_transfer:
+        ev = _parse_depot_transfer(
+            main_part,
             source_hash=digest,
             account_external_id=account_external_id,
         )

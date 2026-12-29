@@ -56,7 +56,10 @@
   <div class="kpi-card">
     <div class="kpi-label">Unclassified{% if analytics.selected_year %} ({{ analytics.selected_year }}){% endif %}</div>
     <div class="kpi-value">{{ "{:,}".format(analytics.unclassified_count) }}</div>
-    <div class="kpi-sub">€{{ analytics.unclassified_abs_eur | money }} gross volume not yet classified</div>
+    <div class="kpi-sub">
+      <span class="neg">{{ analytics.unclassified_out_eur | signed_money }} EUR</span> out ({{ "{:,}".format(analytics.unclassified_out_count) }})
+      · <span class="pos">{{ analytics.unclassified_in_eur | signed_money }} EUR</span> in ({{ "{:,}".format(analytics.unclassified_in_count) }})
+    </div>
   </div>
 </div>
 
@@ -204,7 +207,14 @@
               <td class="num muted">{{ y.investments_net_eur | signed_money }} EUR</td>
               <td class="num">
                 {% if y.unclassified_count > 0 %}
-                  <a href="{{ base }}/spending?year={{ y.year }}#unclassified">{{ "{:,}".format(y.unclassified_count) }} (€{{ y.unclassified_abs_eur | money }})</a>
+                  <a href="{{ base }}/spending?year={{ y.year }}#unclassified">
+                    <span class="neg">{{ y.unclassified_out_eur | signed_money }} EUR</span>
+                    {% if y.unclassified_in_count > 0 %}
+                      <div class="muted" style="font-size:0.72rem;"><span class="pos">{{ y.unclassified_in_eur | signed_money }} EUR</span> in · {{ "{:,}".format(y.unclassified_count) }} txs</div>
+                    {% else %}
+                      <div class="muted" style="font-size:0.72rem;">{{ "{:,}".format(y.unclassified_count) }} txs</div>
+                    {% endif %}
+                  </a>
                 {% else %}
                   <span class="pill pill-ok">0</span>
                 {% endif %}
@@ -230,10 +240,9 @@
           <thead>
             <tr>
               <th>Year</th>
-              <th class="num">Unclassified Txs</th>
-              <th class="num">Unclassified Outflows</th>
-              <th class="num">Unclassified Inflows</th>
-              <th class="num">Gross Volume</th>
+              <th class="num">Outflows (Spend)</th>
+              <th class="num">Inflows</th>
+              <th class="num">Total Txs</th>
               <th>Action</th>
             </tr>
           </thead>
@@ -241,10 +250,15 @@
             {% for uy in analytics.unclassified_by_year %}
             <tr {% if analytics.selected_year == uy.year %}style="background:var(--accent-soft);"{% endif %}>
               <td><a href="{{ base }}/spending?year={{ uy.year }}#unclassified"><strong>{{ uy.year }}</strong></a></td>
-              <td class="num">{{ "{:,}".format(uy.count) }}</td>
-              <td class="num neg">{{ uy.outflows_eur | signed_money }} EUR</td>
-              <td class="num pos">{{ uy.inflows_eur | signed_money }} EUR</td>
-              <td class="num"><strong>€{{ uy.abs_volume_eur | money }}</strong></td>
+              <td class="num">
+                <strong class="neg">{{ uy.outflows_eur | signed_money }} EUR</strong>
+                <div class="muted" style="font-size:0.72rem;">{{ "{:,}".format(uy.out_count) }} txs</div>
+              </td>
+              <td class="num">
+                <strong class="pos">{{ uy.inflows_eur | signed_money }} EUR</strong>
+                <div class="muted" style="font-size:0.72rem;">{{ "{:,}".format(uy.in_count) }} txs</div>
+              </td>
+              <td class="num muted">{{ "{:,}".format(uy.count) }}</td>
               <td>
                 <a class="btn btn-secondary btn-sm" href="{{ base }}/transactions?classified=no&amp;date_from={{ uy.year }}-01-01&amp;date_to={{ uy.year }}-12-31">Filter Txs</a>
               </td>
@@ -256,12 +270,12 @@
     </div>
     {% endif %}
 
-    <div class="card card-flush">
+    <div class="card card-flush" style="margin-bottom:1rem;">
       <div class="card-head">
         <h2>
-          Biggest Unclassified Transactions{% if analytics.selected_year %} ({{ analytics.selected_year }}){% else %} (All Years){% endif %}
+          Biggest Unclassified Outflows{% if analytics.selected_year %} ({{ analytics.selected_year }}){% else %} (All Years){% endif %}
         </h2>
-        <span class="muted" style="font-size:0.78rem;">Top {{ analytics.top_unclassified | length }} sorted by largest amount first</span>
+        <span class="muted" style="font-size:0.78rem;">Top {{ analytics.top_unclassified_outflows | length }} of {{ "{:,}".format(analytics.unclassified_out_count) }} outflows ({{ analytics.unclassified_out_eur | signed_money }} EUR)</span>
       </div>
       <div class="table-wrap">
         <table class="table-compact">
@@ -275,7 +289,7 @@
             </tr>
           </thead>
           <tbody>
-            {% for u in analytics.top_unclassified %}
+            {% for u in analytics.top_unclassified_outflows %}
             <tr>
               <td class="muted" style="white-space:nowrap;">{{ u.date }}</td>
               <td style="max-width:320px;">
@@ -293,7 +307,7 @@
                 {% endif %}
               </td>
               <td class="num" style="white-space:nowrap;">
-                <strong class="{% if u.amount >= 0 %}pos{% else %}neg{% endif %}">{{ u.amount | signed_money }} {{ u.currency }}</strong>
+                <strong class="neg">{{ u.amount | signed_money }} {{ u.currency }}</strong>
                 {% if u.currency != 'EUR' %}
                   <div class="muted" style="font-size:0.72rem;">≈ {{ u.amount_eur | signed_money }} EUR</div>
                 {% endif %}
@@ -302,8 +316,8 @@
             {% else %}
             <tr>
               <td colspan="5" class="empty-state">
-                <strong>Zero unclassified transactions{% if analytics.selected_year %} in {{ analytics.selected_year }}{% endif %}!</strong>
-                Everything in this period is classified.
+                <strong>Zero unclassified outflows{% if analytics.selected_year %} in {{ analytics.selected_year }}{% endif %}!</strong>
+                All spending in this period is classified.
               </td>
             </tr>
             {% endfor %}
@@ -311,6 +325,55 @@
         </table>
       </div>
     </div>
+
+    {% if analytics.top_unclassified_inflows %}
+    <details class="advanced card card-flush">
+      <summary style="padding:0.85rem 1.15rem;">
+        <strong>Biggest Unclassified Inflows{% if analytics.selected_year %} ({{ analytics.selected_year }}){% else %} (All Years){% endif %}</strong>
+        — {{ "{:,}".format(analytics.unclassified_in_count) }} txs (<span class="pos">{{ analytics.unclassified_in_eur | signed_money }} EUR</span>)
+      </summary>
+      <div class="table-wrap">
+        <table class="table-compact">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Counterparty &amp; Description</th>
+              <th>Account</th>
+              <th>Receipts</th>
+              <th class="num">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for u in analytics.top_unclassified_inflows %}
+            <tr>
+              <td class="muted" style="white-space:nowrap;">{{ u.date }}</td>
+              <td style="max-width:320px;">
+                <strong>{{ u.counterparty }}</strong>
+                {% if u.description %}
+                  <div class="muted" style="font-size:0.75rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="{{ u.description }}">{{ u.description }}</div>
+                {% endif %}
+              </td>
+              <td><span class="pill pill-muted">{{ u.account_alias }}</span></td>
+              <td style="white-space:nowrap;">
+                {% if u.evidence_count > 0 %}
+                  <a class="pill pill-ok" href="{{ base }}/inspector/tx/{{ u.id }}">{{ u.evidence_count }} receipt{% if u.evidence_count != 1 %}s{% endif %}</a>
+                {% else %}
+                  <span class="muted">—</span>
+                {% endif %}
+              </td>
+              <td class="num" style="white-space:nowrap;">
+                <strong class="pos">{{ u.amount | signed_money }} {{ u.currency }}</strong>
+                {% if u.currency != 'EUR' %}
+                  <div class="muted" style="font-size:0.72rem;">≈ {{ u.amount_eur | signed_money }} EUR</div>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+    {% endif %}
   </div>
 </div>
 

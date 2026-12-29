@@ -521,20 +521,32 @@ class EnableBankingConnector:
             uid = str(acct.get("uid") or "").strip()
             if not _UID_RE.fullmatch(uid):
                 continue
-            iban = re.sub(r"\s+", "", str(_as_dict(acct.get("account_id")).get("iban") or ""))
+            acct_id_obj = _as_dict(acct.get("account_id"))
+            iban = re.sub(r"\s+", "", str(acct_id_obj.get("iban") or "")).upper()
+            other_id = str(_as_dict(acct_id_obj.get("other")).get("identification") or "").strip()
+            other_digits = re.sub(r"\D+", "", other_id)
             ccy = (str(acct.get("currency") or "").strip() or "EUR").upper()[:3]
             product = _CONTROL_RE.sub("", str(acct.get("product") or "")).strip()[:60]
             cash_type = str(acct.get("cash_account_type") or "CACC").upper()
-            tag = iban[-4:] if len(iban) >= 4 else ccy
-            alias = f"{f'{aspsp_name} {product}'.strip()} ({tag})"[:120]
-            stored_accounts.append(
-                {
-                    "uid": uid,
-                    "alias": alias,
-                    "account_type": _ACCOUNT_TYPE_MAP.get(cash_type, AccountType.CHECKING).value,
-                    "currency": ccy,
-                }
+            acct_type_val = _ACCOUNT_TYPE_MAP.get(cash_type, AccountType.CHECKING).value
+            card_last4 = (
+                other_digits[-4:]
+                if acct_type_val == AccountType.CREDIT_CARD.value and len(other_digits) >= 4
+                else None
             )
+            tag = iban[-4:] if len(iban) >= 4 else (card_last4 or ccy)
+            alias = f"{f'{aspsp_name} {product}'.strip()} ({tag})"[:120]
+            stored_entry: dict[str, Any] = {
+                "uid": uid,
+                "alias": alias,
+                "account_type": acct_type_val,
+                "currency": ccy,
+            }
+            if iban:
+                stored_entry["iban"] = iban
+            if card_last4:
+                stored_entry["card_last4"] = card_last4
+            stored_accounts.append(stored_entry)
         if not stored_accounts:
             raise EnableBankingError("Enable Banking session returned no valid accounts")
 
@@ -650,6 +662,8 @@ class EnableBankingConnector:
                     alias=str(acct.get("alias") or sess.get("aspsp_name") or "Account"),
                     account_type=atype,
                     currency=str(acct.get("currency") or "EUR").upper()[:3],
+                    iban=str(acct.get("iban") or "") or None,
+                    card_last4=str(acct.get("card_last4") or "") or None,
                 )
             )
         return accounts

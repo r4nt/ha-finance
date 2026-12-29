@@ -25,12 +25,18 @@ class SpendingAnalytics:
     savings_rate_pct: float | None = None
     total_investments_net_eur: Decimal = Decimal("0.00")
     unclassified_count: int = 0
+    unclassified_out_count: int = 0
+    unclassified_in_count: int = 0
+    unclassified_out_eur: Decimal = Decimal("0.00")
+    unclassified_in_eur: Decimal = Decimal("0.00")
     unclassified_abs_eur: Decimal = Decimal("0.00")
     by_year: list[dict[str, Any]] = field(default_factory=list)
     by_month: list[dict[str, Any]] = field(default_factory=list)
     categories: list[dict[str, Any]] = field(default_factory=list)
     unclassified_by_year: list[dict[str, Any]] = field(default_factory=list)
     top_unclassified: list[dict[str, Any]] = field(default_factory=list)
+    top_unclassified_outflows: list[dict[str, Any]] = field(default_factory=list)
+    top_unclassified_inflows: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _to_date(val: Any) -> date:
@@ -86,6 +92,8 @@ def compute_spending_analytics(
                 "refunds": Decimal("0"),
                 "investments_net": Decimal("0"),
                 "unclassified_count": 0,
+                "unclassified_out_count": 0,
+                "unclassified_in_count": 0,
                 "unclassified_out_eur": Decimal("0"),
                 "unclassified_in_eur": Decimal("0"),
                 "unclassified_abs_eur": Decimal("0"),
@@ -197,8 +205,10 @@ def compute_spending_analytics(
         yb["unclassified_count"] += 1
         yb["unclassified_abs_eur"] += abs(amt_eur)
         if amt_eur < 0:
+            yb["unclassified_out_count"] += 1
             yb["unclassified_out_eur"] += amt_eur
         else:
+            yb["unclassified_in_count"] += 1
             yb["unclassified_in_eur"] += amt_eur
 
         if filter_year is not None and yr != filter_year:
@@ -245,6 +255,10 @@ def compute_spending_analytics(
                 "savings_rate_pct": rate_pct,
                 "investments_net_eur": b["investments_net"].quantize(Decimal("0.01")),
                 "unclassified_count": b["unclassified_count"],
+                "unclassified_out_count": b["unclassified_out_count"],
+                "unclassified_in_count": b["unclassified_in_count"],
+                "unclassified_out_eur": b["unclassified_out_eur"].quantize(Decimal("0.01")),
+                "unclassified_in_eur": b["unclassified_in_eur"].quantize(Decimal("0.01")),
                 "unclassified_abs_eur": b["unclassified_abs_eur"].quantize(Decimal("0.01")),
             }
         )
@@ -253,6 +267,8 @@ def compute_spending_analytics(
                 {
                     "year": yr,
                     "count": b["unclassified_count"],
+                    "out_count": b["unclassified_out_count"],
+                    "in_count": b["unclassified_in_count"],
                     "outflows_eur": b["unclassified_out_eur"].quantize(Decimal("0.01")),
                     "inflows_eur": b["unclassified_in_eur"].quantize(Decimal("0.01")),
                     "abs_volume_eur": b["unclassified_abs_eur"].quantize(Decimal("0.01")),
@@ -269,6 +285,10 @@ def compute_spending_analytics(
     tot_sav = (tot_inc - tot_spend).quantize(Decimal("0.01"))
     tot_inv = sum((y["investments_net_eur"] for y in sel_years), Decimal("0.00"))
     tot_unc_cnt = sum((int(y["unclassified_count"]) for y in sel_years), 0)
+    tot_unc_out_cnt = sum((int(y["unclassified_out_count"]) for y in sel_years), 0)
+    tot_unc_in_cnt = sum((int(y["unclassified_in_count"]) for y in sel_years), 0)
+    tot_unc_out = sum((y["unclassified_out_eur"] for y in sel_years), Decimal("0.00"))
+    tot_unc_in = sum((y["unclassified_in_eur"] for y in sel_years), Decimal("0.00"))
     tot_unc_abs = sum((y["unclassified_abs_eur"] for y in sel_years), Decimal("0.00"))
     sav_rate = round(float((tot_sav / tot_inc) * Decimal("100")), 1) if tot_inc > 0 else None
 
@@ -354,10 +374,20 @@ def compute_spending_analytics(
         savings_rate_pct=sav_rate,
         total_investments_net_eur=tot_inv,
         unclassified_count=tot_unc_cnt,
+        unclassified_out_count=tot_unc_out_cnt,
+        unclassified_in_count=tot_unc_in_cnt,
+        unclassified_out_eur=tot_unc_out,
+        unclassified_in_eur=tot_unc_in,
         unclassified_abs_eur=tot_unc_abs,
         by_year=by_year_out,
         by_month=by_month_out,
         categories=cats_out,
         unclassified_by_year=unclassified_by_year_out,
         top_unclassified=filtered_unclassified[:top_unclassified_limit],
+        top_unclassified_outflows=[r for r in filtered_unclassified if r["amount_eur"] < 0][
+            :top_unclassified_limit
+        ],
+        top_unclassified_inflows=[r for r in filtered_unclassified if r["amount_eur"] >= 0][
+            :top_unclassified_limit
+        ],
     )

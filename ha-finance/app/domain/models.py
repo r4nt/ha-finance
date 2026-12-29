@@ -103,6 +103,8 @@ class CanonicalAccount(BaseModel):
     alias: str
     account_type: AccountType
     currency: CurrencyCode
+    iban: str | None = None
+    card_last4: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

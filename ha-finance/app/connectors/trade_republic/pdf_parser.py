@@ -111,6 +111,14 @@ _TRADE_DATE_LABELS = (
 )
 _SETTLEMENT_DATE_LABELS = ("valuta", "wertstellung", "zahltag", "buchungstag", "datum der zahlung")
 _EVENT_TYPE_RULES: tuple[tuple[str, BrokerageEventType], ...] = (
+    (
+        r"depot[uü]bertrag\s+eingehend|\beinbuchung\s+depot[uü]bertrag\b",
+        BrokerageEventType.TRANSFER_IN,
+    ),
+    (
+        r"depot[uü]bertrag\s+ausgehend|\bausbuchung\s+depot[uü]bertrag\b",
+        BrokerageEventType.TRANSFER_OUT,
+    ),
     (r"vorabpauschale|preliminary\s+lump\s+sum", BrokerageEventType.VORABPAUSCHALE),
     (r"dividende", BrokerageEventType.DIVIDEND),
     (r"aussch[uü]ttung|ausschuettung|ertragsabrechnung", BrokerageEventType.DISTRIBUTION),
@@ -461,6 +469,8 @@ def _reconcile_and_normalize_net(
     net_amount: Decimal | None,
 ) -> Decimal:
     """Enforce fail-closed deterministic reconciliation within 0.02 EUR tolerance."""
+    if event_type in {BrokerageEventType.TRANSFER_IN, BrokerageEventType.TRANSFER_OUT}:
+        return net_amount if net_amount is not None else Decimal("0.00")
     if net_amount is None or (gross_amount is None and not tax_lines):
         raise ValueError(
             "Trade Republic PDF missing required reconciliation amounts (net and gross/tax)"
@@ -594,6 +604,11 @@ def parse_trade_republic_pdf(pdf_bytes: bytes) -> CanonicalBrokerageEvent:
             fields["gross_amount"] = None
             fields["quantity"] = None
             fields["unit_price"] = None
+    if event_type in {BrokerageEventType.TRANSFER_IN, BrokerageEventType.TRANSFER_OUT}:
+        if fields["quantity"] is None or fields["quantity"] <= 0:
+            raise ValueError("Trade Republic Depotübertrag PDF missing valid share quantity")
+        if isin is None:
+            raise ValueError("Trade Republic Depotübertrag PDF missing ISIN")
     normalized_net = quantize_money(
         _reconcile_and_normalize_net(
             event_type=event_type,
@@ -647,5 +662,10 @@ def parse_trade_republic_pdf(pdf_bytes: bytes) -> CanonicalBrokerageEvent:
             "event_type": event_type.value,
             "isin": isin,
             "trade_date": trade_date.isoformat(),
+            **(
+                {"transfer_kind": "depot_transfer"}
+                if event_type in {BrokerageEventType.TRANSFER_IN, BrokerageEventType.TRANSFER_OUT}
+                else {}
+            ),
         },
     )

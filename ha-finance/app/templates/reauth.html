@@ -21,4 +21,115 @@
 {% for tpl, plugins in plugin_cards %}
   {% include tpl %}
 {% endfor %}
+
+{% if linked_accounts %}
+<details id="conn-merge" class="provider-card" {% if merge_suggestions %}open{% endif %}>
+  <summary>
+    <div class="provider-card-left">
+      <div class="acct-avatar" data-prov="default">ML</div>
+      <div>
+        <div class="provider-card-title">Multi-Source Account Linking &amp; Merging</div>
+        <div class="provider-card-desc">Link Enable Banking + FinTS accounts (same IBAN) or combine replaced credit card numbers into one account</div>
+      </div>
+    </div>
+    <div class="provider-card-right">
+      {% if merge_suggestions %}
+        <span class="pill pill-warn">{{ merge_suggestions | length }} merge suggestion{% if merge_suggestions | length != 1 %}s{% endif %}</span>
+      {% else %}
+        <span class="pill pill-ok">{{ linked_accounts | length }} account{% if linked_accounts | length != 1 %}s{% endif %}</span>
+      {% endif %}
+      <span class="provider-chevron">▸</span>
+    </div>
+  </summary>
+
+  <div class="provider-card-body" style="padding-top:1rem;">
+    <p class="muted" style="margin-top:0; font-size:0.84rem;">
+      Accounts sharing the exact same <strong>IBAN</strong> or <strong>credit card last-4</strong> auto-link on sync.
+      If an older connector session didn't store an IBAN, or your bank issued a replacement credit card number, merge them here once — all future syncs from both sources route into the target account with automatic cross-source deduplication.
+    </p>
+
+    {% if merge_suggestions %}
+    <div class="alert alert-warn" style="flex-direction:column; align-items:stretch; gap:0.65rem; margin-bottom:1rem;">
+      <strong>Suggested Account Merges</strong>
+      {% for sug in merge_suggestions %}
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; flex-wrap:wrap; padding-top:0.45rem; border-top:1px solid var(--border);">
+        <div style="font-size:0.85rem;">
+          <strong>{{ sug.source_alias }}</strong> <span class="pill pill-muted">{{ sug.source_provider }}</span> ({{ "{:,}".format(sug.source_tx_count) }} txs)
+          &rarr;
+          <strong>{{ sug.target_alias }}</strong> <span class="pill pill-muted">{{ sug.target_provider }}</span> ({{ "{:,}".format(sug.target_tx_count) }} txs)
+          <div class="muted" style="font-size:0.78rem;">{{ sug.reason }}</div>
+        </div>
+        <form method="post" action="{{ base }}/reauth/accounts/merge" style="margin:0;">
+          <input type="hidden" name="source_account_id" value="{{ sug.source_id }}">
+          <input type="hidden" name="target_account_id" value="{{ sug.target_id }}">
+          <button type="submit" class="btn-flat btn-sm">Merge &amp; Link</button>
+        </form>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <div class="table-wrap" style="margin-bottom:1rem;">
+      <table class="table-compact">
+        <thead>
+          <tr>
+            <th>Canonical Account</th>
+            <th>Type</th>
+            <th>Linked Upstream Sources</th>
+            <th class="num">Txs</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for a in linked_accounts %}
+          <tr>
+            <td><strong>{{ a.alias }}</strong> <span class="muted">({{ a.currency }})</span></td>
+            <td><span class="pill pill-muted">{{ a.account_type }}</span></td>
+            <td style="font-size:0.8rem;">
+              {% for s in a.sources %}
+                <span class="pill {% if a.sources | length > 1 %}pill-ok{% else %}pill-muted{% endif %}" style="margin:0.1rem 0.2rem 0.1rem 0;">
+                  {{ s.provider }}{% if s.iban_masked %} · {{ s.iban_masked }}{% elif s.card_last4 %} · ••{{ s.card_last4 }}{% endif %}
+                </span>
+              {% else %}
+                <span class="pill pill-muted">{{ a.provider }}</span>
+              {% endfor %}
+              {% for c4 in a.merged_card_last4s %}
+                <span class="pill pill-accent" style="margin:0.1rem 0.2rem 0.1rem 0;">card ••{{ c4 }}</span>
+              {% endfor %}
+            </td>
+            <td class="num muted">{{ "{:,}".format(a.tx_count) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    {% if linked_accounts | length >= 2 %}
+    <details class="advanced">
+      <summary>Manually Link / Merge Two Accounts (e.g. Enable Banking + FinTS or Replaced Credit Card)</summary>
+      <form method="post" action="{{ base }}/reauth/accounts/merge" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:0.75rem; align-items:end; margin-top:0.75rem;">
+        <div>
+          <label for="merge_src" style="margin-top:0;">Source Account (will be folded into target)</label>
+          <select id="merge_src" name="source_account_id" required>
+            {% for a in linked_accounts %}
+              <option value="{{ a.id }}">{{ a.alias }} [{{ a.provider }}, {{ a.currency }}, {{ a.tx_count }} txs]</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label for="merge_tgt" style="margin-top:0;">Target Canonical Account (kept)</label>
+          <select id="merge_tgt" name="target_account_id" required>
+            {% for a in linked_accounts %}
+              <option value="{{ a.id }}" {% if loop.index == 2 %}selected{% endif %}>{{ a.alias }} [{{ a.provider }}, {{ a.currency }}, {{ a.tx_count }} txs]</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <button type="submit" class="btn-secondary btn-flat">Merge Source into Target</button>
+        </div>
+      </form>
+    </details>
+    {% endif %}
+  </div>
+</details>
+{% endif %}
 {% endblock %}

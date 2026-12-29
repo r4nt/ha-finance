@@ -344,6 +344,18 @@ def test_spending_analytics_excludes_transfers_and_ranks_biggest_unclassified() 
         },
         {
             "id": str(uuid4()),
+            "booked_at": date(2026, 3, 4),
+            "value_date": date(2026, 3, 4),
+            "amount": Decimal("1500.00"),
+            "currency": "EUR",
+            "counterparty_name": "Tax Refund",
+            "merchant_raw": None,
+            "description": "",
+            "account_alias": "Giro",
+            "evidence_count": 0,
+        },
+        {
+            "id": str(uuid4()),
             "booked_at": date(2025, 11, 1),
             "value_date": date(2025, 11, 1),
             "amount": Decimal("-4000.00"),
@@ -367,6 +379,19 @@ def test_spending_analytics_excludes_transfers_and_ranks_biggest_unclassified() 
     assert an.total_savings_eur == Decimal("4200.00")
     assert an.savings_rate_pct == 84.0
     assert an.total_investments_net_eur == Decimal("-50000.00")
-    # Biggest unclassified in 2026 comes FIRST (-12,500 before -25; 2025 item excluded by year!)
-    assert [u["counterparty"] for u in an.top_unclassified] == ["Big Purchase", "Small Shop"]
+    assert an.unclassified_out_count == 2
+    assert an.unclassified_in_count == 1
+    assert an.unclassified_out_eur == Decimal("-12525.00")
+    assert an.unclassified_in_eur == Decimal("1500.00")
+    assert [u["counterparty"] for u in an.top_unclassified_outflows] == [
+        "Big Purchase",
+        "Small Shop",
+    ]
+    assert [u["counterparty"] for u in an.top_unclassified_inflows] == ["Tax Refund"]
+    # Biggest unclassified in 2026 comes FIRST (-12,500 before +1,500 before -25; 2025 excluded!)
+    assert [u["counterparty"] for u in an.top_unclassified] == [
+        "Big Purchase",
+        "Tax Refund",
+        "Small Shop",
+    ]
     assert len(an.unclassified_by_year) == 2

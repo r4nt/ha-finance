@@ -42,6 +42,13 @@ from app.domain.models import (
     validate_allocation_sum,
     validate_transfer_pair,
 )
+from app.ledger.account_linking import (
+    extract_card_last4,
+    find_cross_source_duplicate,
+    normalize_iban,
+    normalize_institution_family,
+    suggest_account_merges,
+)
 from app.ledger.discovery import (
     aggregate_unclassified_counterparties,
     discover_vacation_candidates,
@@ -334,7 +341,180 @@ class IngestorRepository:
         self._pools = pools
 
     async def upsert_account(self, account: CanonicalAccount) -> UUID:
+        """Upsert a canonical account with automatic IBAN / card_last4 multi-source linking.
+
+        Raw IBANs are stored strictly in ingestor-only ``finance.account_sources`` and stripped
+        from ``finance.accounts.metadata`` so ``ha_finance_agent_api`` never sees raw IBANs.
+        """
+        iban = normalize_iban(
+            account.iban
+            or (str(account.metadata.get("iban") or "") if account.metadata else "")
+            or account.external_id
+        )
+        card_last4 = extract_card_last4(
+            explicit_last4=account.card_last4
+            or (str(account.metadata.get("card_last4") or "") if account.metadata else None),
+            external_id=account.external_id,
+            alias=account.alias,
+            account_type=account.account_type.value,
+        )
+        safe_meta = {
+            k: v
+            for k, v in (account.metadata or {}).items()
+            if k not in {"iban", "card_number", "pan"}
+        }
+
         async with self._pools.ingestor_conn() as conn, conn.transaction():
+            # 1. Exact existing source mapping in finance.account_sources
+            src_row = await _fetchone(
+                conn,
+                """
+                SELECT s.account_id, a.provider AS primary_provider,
+                       a.institution_name AS primary_inst, a.external_id AS primary_ext
+                FROM finance.account_sources s
+                JOIN finance.accounts a ON a.id = s.account_id
+                WHERE s.provider = %s AND s.institution_name = %s AND s.external_id = %s
+                """,
+                (account.provider, account.institution_name, account.external_id),
+            )
+            if src_row is not None:
+                acct_id = UUID(str(src_row["account_id"]))
+                await conn.execute(
+                    """
+                    UPDATE finance.account_sources
+                    SET iban = COALESCE(%s, iban),
+                        card_last4 = COALESCE(%s, card_last4),
+                        source_alias = %s,
+                        updated_at = now()
+                    WHERE provider = %s AND institution_name = %s AND external_id = %s
+                    """,
+                    (
+                        iban,
+                        card_last4,
+                        account.alias,
+                        account.provider,
+                        account.institution_name,
+                        account.external_id,
+                    ),
+                )
+                is_primary = (
+                    str(src_row["primary_provider"]) == account.provider
+                    and str(src_row["primary_inst"]) == account.institution_name
+                    and str(src_row["primary_ext"]) == account.external_id
+                )
+                if is_primary:
+                    await conn.execute(
+                        """
+                        UPDATE finance.accounts
+                        SET institution_country = COALESCE(%s, institution_country),
+                            alias = %s,
+                            account_type = %s,
+                            currency = %s,
+                            is_tracked = true,
+                            metadata = (metadata - 'iban') || %s,
+                            updated_at = now()
+                        WHERE id = %s
+                        """,
+                        (
+                            account.institution_country,
+                            account.alias,
+                            account.account_type.value,
+                            account.currency,
+                            Jsonb(safe_meta),
+                            acct_id,
+                        ),
+                    )
+                elif safe_meta:
+                    await conn.execute(
+                        """
+                        UPDATE finance.accounts
+                        SET metadata = (metadata - 'iban') || %s,
+                            updated_at = now()
+                        WHERE id = %s
+                        """,
+                        (Jsonb(safe_meta), acct_id),
+                    )
+                return acct_id
+
+            # 2. Auto-link by globally-unique normalized IBAN (same currency)
+            matched_id: UUID | None = None
+            if iban is not None:
+                iban_row = await _fetchone(
+                    conn,
+                    """
+                    SELECT a.id
+                    FROM finance.account_sources s
+                    JOIN finance.accounts a ON a.id = s.account_id
+                    WHERE s.iban = %s AND a.is_tracked = true AND a.currency = %s
+                    ORDER BY a.created_at ASC
+                    LIMIT 1
+                    """,
+                    (iban, account.currency),
+                )
+                if iban_row is not None:
+                    matched_id = UUID(str(iban_row["id"]))
+
+            # 3. Auto-link credit card by normalized institution family + card_last4
+            if (
+                matched_id is None
+                and account.account_type == AccountType.CREDIT_CARD
+                and card_last4 is not None
+            ):
+                inst_fam = normalize_institution_family(account.institution_name)
+                card_rows = await _fetchall(
+                    conn,
+                    """
+                    SELECT a.id, a.institution_name, a.metadata,
+                           ARRAY_REMOVE(ARRAY_AGG(s.card_last4), NULL) AS src_last4s
+                    FROM finance.accounts a
+                    LEFT JOIN finance.account_sources s ON s.account_id = a.id
+                    WHERE a.is_tracked = true
+                      AND a.account_type = 'credit_card'
+                      AND a.currency = %s
+                    GROUP BY a.id
+                    ORDER BY a.created_at ASC
+                    """,
+                    (account.currency,),
+                )
+                for cr in card_rows:
+                    if normalize_institution_family(cr["institution_name"]) != inst_fam:
+                        continue
+                    known_last4s = set(cr.get("src_last4s") or [])
+                    meta_merged = (cr.get("metadata") or {}).get("merged_card_last4s") or []
+                    known_last4s.update(str(x) for x in meta_merged)
+                    if card_last4 in known_last4s:
+                        matched_id = UUID(str(cr["id"]))
+                        break
+
+            if matched_id is not None:
+                await conn.execute(
+                    """
+                    INSERT INTO finance.account_sources (
+                        account_id, provider, institution_name, external_id,
+                        iban, card_last4, source_alias
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (provider, institution_name, external_id) DO UPDATE SET
+                        account_id = EXCLUDED.account_id,
+                        iban = COALESCE(EXCLUDED.iban, finance.account_sources.iban),
+                        card_last4 = COALESCE(
+                            EXCLUDED.card_last4, finance.account_sources.card_last4
+                        ),
+                        source_alias = EXCLUDED.source_alias,
+                        updated_at = now()
+                    """,
+                    (
+                        matched_id,
+                        account.provider,
+                        account.institution_name,
+                        account.external_id,
+                        iban,
+                        card_last4,
+                        account.alias,
+                    ),
+                )
+                return matched_id
+
+            # 4. Create new canonical account + register its primary source row
             row = await _fetchone(
                 conn,
                 """
@@ -348,7 +528,8 @@ class IngestorRepository:
                     ),
                     alias = EXCLUDED.alias, account_type = EXCLUDED.account_type,
                     currency = EXCLUDED.currency, is_tracked = true,
-                    metadata = finance.accounts.metadata || EXCLUDED.metadata, updated_at = now()
+                    metadata = (finance.accounts.metadata - 'iban') || EXCLUDED.metadata,
+                    updated_at = now()
                 RETURNING id
                 """,
                 (
@@ -359,11 +540,410 @@ class IngestorRepository:
                     account.alias,
                     account.account_type.value,
                     account.currency,
-                    Jsonb(account.metadata),
+                    Jsonb(safe_meta),
                 ),
             )
             assert row is not None
-            return UUID(str(row["id"]))
+            new_id = UUID(str(row["id"]))
+            await conn.execute(
+                """
+                INSERT INTO finance.account_sources (
+                    account_id, provider, institution_name, external_id,
+                    iban, card_last4, source_alias
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (provider, institution_name, external_id) DO UPDATE SET
+                    account_id = EXCLUDED.account_id,
+                    iban = COALESCE(EXCLUDED.iban, finance.account_sources.iban),
+                    card_last4 = COALESCE(EXCLUDED.card_last4, finance.account_sources.card_last4),
+                    source_alias = EXCLUDED.source_alias,
+                    updated_at = now()
+                """,
+                (
+                    new_id,
+                    account.provider,
+                    account.institution_name,
+                    account.external_id,
+                    iban,
+                    card_last4,
+                    account.alias,
+                ),
+            )
+            return new_id
+
+    async def list_accounts_with_sources(self) -> dict[str, Any]:
+        """List tracked accounts with linked upstream sources and merge suggestions (UI only)."""
+        async with self._pools.ingestor_conn() as conn:
+            acct_rows = await _fetchall(
+                conn,
+                """
+                SELECT a.id, a.provider, a.institution_name, a.alias, a.account_type,
+                       a.currency, a.is_tracked, a.metadata,
+                       COUNT(t.id) AS tx_count
+                FROM finance.accounts a
+                LEFT JOIN finance.transactions t ON t.account_id = a.id
+                WHERE a.is_tracked = true
+                GROUP BY a.id
+                ORDER BY a.institution_name ASC, a.alias ASC
+                """,
+            )
+            src_rows = await _fetchall(
+                conn,
+                """
+                SELECT id, account_id, provider, institution_name, external_id,
+                       iban, card_last4, source_alias
+                FROM finance.account_sources
+                ORDER BY created_at ASC
+                """,
+            )
+
+        sources_by_acct: dict[str, list[dict[str, Any]]] = {}
+        for sr in src_rows:
+            aid = str(sr["account_id"])
+            raw_iban = str(sr["iban"]) if sr.get("iban") else None
+            sources_by_acct.setdefault(aid, []).append(
+                {
+                    "id": str(sr["id"]),
+                    "provider": str(sr["provider"]),
+                    "institution_name": str(sr["institution_name"]),
+                    "source_alias": str(sr.get("source_alias") or ""),
+                    "iban": raw_iban,
+                    "iban_masked": (
+                        f"{raw_iban[:4]}…{raw_iban[-4:]}"
+                        if raw_iban and len(raw_iban) >= 8
+                        else None
+                    ),
+                    "card_last4": str(sr["card_last4"]) if sr.get("card_last4") else None,
+                }
+            )
+
+        accounts_out: list[dict[str, Any]] = []
+        for a in acct_rows:
+            aid = str(a["id"])
+            meta = dict(a.get("metadata") or {})
+            merged_cards = [str(c) for c in (meta.get("merged_card_last4s") or []) if c]
+            accounts_out.append(
+                {
+                    "id": aid,
+                    "provider": str(a["provider"]),
+                    "institution_name": str(a["institution_name"]),
+                    "alias": str(a["alias"]),
+                    "account_type": str(a["account_type"]),
+                    "currency": str(a["currency"]).strip(),
+                    "is_tracked": bool(a["is_tracked"]),
+                    "tx_count": int(a["tx_count"] or 0),
+                    "merged_card_last4s": merged_cards,
+                    "sources": sources_by_acct.get(aid, []),
+                }
+            )
+
+        suggestions = suggest_account_merges(accounts_out)
+        # Strip raw IBANs before returning to templates (masked suffix only)
+        for a in accounts_out:
+            for s in a["sources"]:
+                s.pop("iban", None)
+        return {"accounts": accounts_out, "suggestions": suggestions}
+
+    async def merge_accounts(
+        self, source_account_id: UUID, target_account_id: UUID
+    ) -> dict[str, Any]:
+        """Atomically merge source_account_id into target_account_id (same currency).
+
+        Routes all future syncs from source's provider/IBAN/card into target, moves unique
+        transactions (deduplicating cross-source overlaps while preserving evidence links and
+        classifications), migrates snapshots/brokerage events/rules, and removes source.
+        """
+        if source_account_id == target_account_id:
+            raise ValueError("Source and target accounts must be different")
+
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT id, provider, institution_name, external_id, alias,
+                       account_type, currency, is_tracked, metadata
+                FROM finance.accounts
+                WHERE id = ANY(%s)
+                FOR UPDATE
+                """,
+                ([source_account_id, target_account_id],),
+            )
+            by_id = {UUID(str(r["id"])): dict(r) for r in rows}
+            if source_account_id not in by_id or target_account_id not in by_id:
+                raise LookupError("One or both accounts were not found")
+
+            src = by_id[source_account_id]
+            tgt = by_id[target_account_id]
+            if not src["is_tracked"] or not tgt["is_tracked"]:
+                raise ValueError("Only tracked accounts can be merged")
+            if str(src["currency"]).strip().upper() != str(tgt["currency"]).strip().upper():
+                raise ValueError(
+                    f"Cannot merge accounts with different currencies "
+                    f"({src['currency']} vs {tgt['currency']})"
+                )
+
+            # Ensure source's own primary handle is present in account_sources before moving
+            src_iban = normalize_iban(
+                str((src.get("metadata") or {}).get("iban") or "") or str(src["external_id"])
+            )
+            src_card = extract_card_last4(
+                external_id=str(src["external_id"]),
+                alias=str(src["alias"]),
+                account_type=str(src["account_type"]),
+            )
+            await conn.execute(
+                """
+                INSERT INTO finance.account_sources (
+                    account_id, provider, institution_name, external_id,
+                    iban, card_last4, source_alias
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (provider, institution_name, external_id) DO NOTHING
+                """,
+                (
+                    source_account_id,
+                    src["provider"],
+                    src["institution_name"],
+                    src["external_id"],
+                    src_iban,
+                    src_card,
+                    src["alias"],
+                ),
+            )
+
+            # Collect card_last4 suffixes from source for merged_card_last4s metadata
+            src_card_rows = await _fetchall(
+                conn,
+                "SELECT card_last4 FROM finance.account_sources "
+                "WHERE account_id = %s AND card_last4 IS NOT NULL",
+                (source_account_id,),
+            )
+            card_suffixes = set(
+                str(x) for x in ((tgt.get("metadata") or {}).get("merged_card_last4s") or []) if x
+            )
+            card_suffixes.update(
+                str(x) for x in ((src.get("metadata") or {}).get("merged_card_last4s") or []) if x
+            )
+            card_suffixes.update(str(r["card_last4"]) for r in src_card_rows if r.get("card_last4"))
+            if src_card:
+                card_suffixes.add(src_card)
+
+            # Move transactions with cross-source dedup
+            tgt_txs = [
+                dict(r)
+                for r in await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.booked_at, t.value_date, t.amount, t.currency,
+                           t.counterparty_name, t.merchant_raw, t.description, t.dedup_key,
+                           rp.provider AS source_provider,
+                           EXISTS (
+                               SELECT 1 FROM finance.transaction_allocations al
+                               WHERE al.transaction_id = t.id
+                           ) AS has_alloc
+                    FROM finance.transactions t
+                    LEFT JOIN finance.raw_payloads rp ON rp.id = t.raw_payload_id
+                    WHERE t.account_id = %s
+                    """,
+                    (target_account_id,),
+                )
+            ]
+            src_txs = [
+                dict(r)
+                for r in await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.booked_at, t.value_date, t.amount, t.currency,
+                           t.counterparty_name, t.merchant_raw, t.description, t.dedup_key,
+                           rp.provider AS source_provider,
+                           EXISTS (
+                               SELECT 1 FROM finance.transaction_allocations al
+                               WHERE al.transaction_id = t.id
+                           ) AS has_alloc
+                    FROM finance.transactions t
+                    LEFT JOIN finance.raw_payloads rp ON rp.id = t.raw_payload_id
+                    WHERE t.account_id = %s
+                    ORDER BY t.booked_at ASC, t.id ASC
+                    """,
+                    (source_account_id,),
+                )
+            ]
+
+            tgt_by_dedup = {str(r["dedup_key"]): idx for idx, r in enumerate(tgt_txs)}
+            consumed: set[int] = set()
+            moved_txs = 0
+            deduped_txs = 0
+
+            for stx in src_txs:
+                sid = UUID(str(stx["id"]))
+                match_idx: int | None = tgt_by_dedup.get(str(stx["dedup_key"]))
+                if match_idx is None:
+                    # Force cross-source comparison by treating merged accounts as distinct sources
+                    probe = {
+                        **stx,
+                        "source_provider": f"merge_src:{stx.get('source_provider') or ''}",
+                    }
+                    match_idx = find_cross_source_duplicate(
+                        probe, tgt_txs, consumed_indices=consumed, max_days=2
+                    )
+
+                if match_idx is not None:
+                    consumed.add(match_idx)
+                    keep_row = tgt_txs[match_idx]
+                    keep_id = UUID(str(keep_row["id"]))
+                    # Preserve any evidence_links from the duplicate onto the kept row
+                    await conn.execute(
+                        """
+                        INSERT INTO finance.evidence_links (
+                            transaction_id, evidence_key, source_account,
+                            match_method, matched_at
+                        )
+                        SELECT %s, evidence_key, source_account,
+                               match_method, matched_at
+                        FROM finance.evidence_links
+                        WHERE transaction_id = %s
+                        ON CONFLICT (transaction_id, evidence_key) DO NOTHING
+                        """,
+                        (keep_id, sid),
+                    )
+                    # If target had no allocations yet but source did, preserve source's work!
+                    if not keep_row["has_alloc"] and stx["has_alloc"]:
+                        await conn.execute(
+                            "UPDATE finance.transaction_allocations "
+                            "SET transaction_id = %s WHERE transaction_id = %s",
+                            (keep_id, sid),
+                        )
+                        await conn.execute(
+                            "UPDATE finance.classification_audit "
+                            "SET transaction_id = %s WHERE transaction_id = %s",
+                            (keep_id, sid),
+                        )
+                        keep_row["has_alloc"] = True
+                    else:
+                        await conn.execute(
+                            "DELETE FROM finance.transaction_allocations WHERE transaction_id = %s",
+                            (sid,),
+                        )
+                        await conn.execute(
+                            "DELETE FROM finance.classification_audit WHERE transaction_id = %s",
+                            (sid,),
+                        )
+                    await conn.execute(
+                        "DELETE FROM finance.evidence_links WHERE transaction_id = %s",
+                        (sid,),
+                    )
+                    await conn.execute(
+                        "UPDATE finance.brokerage_events "
+                        "SET cash_transaction_id = %s WHERE cash_transaction_id = %s",
+                        (keep_id, sid),
+                    )
+                    await conn.execute("DELETE FROM finance.transactions WHERE id = %s", (sid,))
+                    deduped_txs += 1
+                else:
+                    await conn.execute(
+                        "UPDATE finance.transactions SET account_id = %s WHERE id = %s",
+                        (target_account_id, sid),
+                    )
+                    moved_txs += 1
+
+            # Migrate snapshots, brokerage events, rules, counterparty refs, sync runs, & sources
+            await conn.execute(
+                """
+                INSERT INTO finance.balance_snapshots (
+                    captured_at, account_id, balance, available_balance, currency, source
+                )
+                SELECT captured_at, %s, balance, available_balance, currency, source
+                FROM finance.balance_snapshots
+                WHERE account_id = %s
+                ON CONFLICT (captured_at, account_id, source) DO NOTHING
+                """,
+                (target_account_id, source_account_id),
+            )
+            await conn.execute(
+                "DELETE FROM finance.balance_snapshots WHERE account_id = %s",
+                (source_account_id,),
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO finance.position_snapshots (
+                    captured_at, account_id, security_key, isin, wkn, ticker, name,
+                    quantity, unit_price, market_value, cost_basis, currency, source
+                )
+                SELECT captured_at, %s, security_key, isin, wkn, ticker, name,
+                       quantity, unit_price, market_value, cost_basis, currency, source
+                FROM finance.position_snapshots
+                WHERE account_id = %s
+                ON CONFLICT (captured_at, account_id, security_key, source) DO NOTHING
+                """,
+                (target_account_id, source_account_id),
+            )
+            await conn.execute(
+                "DELETE FROM finance.position_snapshots WHERE account_id = %s",
+                (source_account_id,),
+            )
+
+            # Move non-conflicting brokerage events (delete exact dedup_key duplicates)
+            await conn.execute(
+                """
+                DELETE FROM finance.brokerage_events src_be
+                WHERE src_be.account_id = %s
+                  AND EXISTS (
+                      SELECT 1 FROM finance.brokerage_events tgt_be
+                      WHERE tgt_be.account_id = %s AND tgt_be.dedup_key = src_be.dedup_key
+                  )
+                """,
+                (source_account_id, target_account_id),
+            )
+            await conn.execute(
+                "UPDATE finance.brokerage_events SET account_id = %s WHERE account_id = %s",
+                (target_account_id, source_account_id),
+            )
+
+            await conn.execute(
+                "UPDATE finance.transaction_allocations "
+                "SET counterparty_account_id = %s WHERE counterparty_account_id = %s",
+                (target_account_id, source_account_id),
+            )
+            await conn.execute(
+                "UPDATE finance.classification_rules SET account_id = %s WHERE account_id = %s",
+                (target_account_id, source_account_id),
+            )
+            await conn.execute(
+                "UPDATE finance.sync_runs SET account_id = %s WHERE account_id = %s",
+                (target_account_id, source_account_id),
+            )
+            await conn.execute(
+                """
+                UPDATE finance.account_sources
+                SET account_id = %s, updated_at = now()
+                WHERE account_id = %s
+                """,
+                (target_account_id, source_account_id),
+            )
+
+            if card_suffixes:
+                await conn.execute(
+                    """
+                    UPDATE finance.accounts
+                    SET metadata = metadata || jsonb_build_object(
+                        'merged_card_last4s', %s::jsonb
+                    ),
+                        updated_at = now()
+                    WHERE id = %s
+                    """,
+                    (json.dumps(sorted(card_suffixes)), target_account_id),
+                )
+
+            await conn.execute(
+                "DELETE FROM finance.accounts WHERE id = %s",
+                (source_account_id,),
+            )
+
+        return {
+            "source_alias": str(src["alias"]),
+            "target_alias": str(tgt["alias"]),
+            "moved_transactions": moved_txs,
+            "deduplicated_transactions": deduped_txs,
+        }
 
     async def mark_account_synced(self, account_id: UUID) -> None:
         async with self._pools.ingestor_conn() as conn, conn.transaction():
@@ -424,10 +1004,58 @@ class IngestorRepository:
     async def insert_transactions(
         self, account_id: UUID, transactions: list[CanonicalTransaction]
     ) -> list[dict[str, Any]]:
-        """Idempotently ingest transactions and return rows that were newly inserted."""
+        """Idempotently ingest transactions (with cross-source dedup) and return inserted rows."""
+        if not transactions:
+            return []
         inserted: list[dict[str, Any]] = []
         async with self._pools.ingestor_conn() as conn, conn.transaction():
+            # Load existing transactions in [min_date - 3d, max_date + 3d] to detect cross-provider
+            # duplicates when multiple connectors (e.g. Enable Banking + FinTS) feed one account.
+            min_dt = min(tx.booked_at for tx in transactions) - timedelta(days=3)
+            max_dt = max(tx.booked_at for tx in transactions) + timedelta(days=3)
+            existing_pool = [
+                dict(r)
+                for r in await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.booked_at, t.value_date, t.amount, t.currency,
+                           t.counterparty_name, t.merchant_raw, t.description, t.dedup_key,
+                           rp.provider AS source_provider
+                    FROM finance.transactions t
+                    LEFT JOIN finance.raw_payloads rp ON rp.id = t.raw_payload_id
+                    WHERE t.account_id = %s
+                      AND t.booked_at >= %s
+                      AND t.booked_at <= %s
+                    """,
+                    (account_id, min_dt, max_dt),
+                )
+            ]
+            existing_dedup_keys = {str(r["dedup_key"]) for r in existing_pool}
+            consumed_indices: set[int] = set()
+
             for tx in transactions:
+                if tx.dedup_key in existing_dedup_keys:
+                    continue
+                if existing_pool:
+                    dup_idx = find_cross_source_duplicate(
+                        {
+                            "booked_at": tx.booked_at,
+                            "value_date": tx.value_date,
+                            "amount": tx.amount,
+                            "currency": tx.currency,
+                            "counterparty_name": tx.counterparty_name,
+                            "merchant_raw": tx.merchant_raw,
+                            "description": tx.description,
+                            "source_provider": tx.provider,
+                        },
+                        existing_pool,
+                        consumed_indices=consumed_indices,
+                        max_days=2,
+                    )
+                    if dup_idx is not None:
+                        consumed_indices.add(dup_idx)
+                        continue
+
                 raw_id = await self._upsert_raw_payload(
                     conn,
                     provider=tx.provider,
@@ -463,6 +1091,7 @@ class IngestorRepository:
                     ),
                 )
                 if row is not None:
+                    existing_dedup_keys.add(tx.dedup_key)
                     inserted.append(dict(row))
         return inserted
 

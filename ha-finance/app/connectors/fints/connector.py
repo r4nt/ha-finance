@@ -1028,6 +1028,12 @@ class FinTSConnector:
                     if prod and prod.lower() != inst.lower()
                     else f"{inst} ({suffix})"
                 )[:120]
+                card_digits = re.sub(r"\D+", "", stable_id)
+                card_last4 = (
+                    card_digits[-4:]
+                    if acct_type == AccountType.CREDIT_CARD and len(card_digits) >= 4
+                    else None
+                )
                 results.append(
                     CanonicalAccount(
                         provider=self.provider_name,
@@ -1037,10 +1043,11 @@ class FinTSConnector:
                         alias=alias,
                         account_type=acct_type,
                         currency=str(acct.get("currency") or "EUR").upper()[:3],
+                        iban=str(acct.get("iban") or "") or None,
+                        card_last4=card_last4,
                         metadata={
                             "conn_id": cid,
                             "blz": cfg.get("blz"),
-                            "iban": acct.get("iban"),
                             "product_name": prod or None,
                         },
                     )

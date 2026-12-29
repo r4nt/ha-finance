@@ -388,6 +388,7 @@ def test_migration_autocreate_delayed_agent_role_and_custom_role_names(tmp_path:
             "0002_brokerage_schema",
             "0003_trips_schema",
             "0004_static_rules_schema",
+            "0005_account_sources",
         ]
 
         # Now create the custom agent role AFTER initial migrations ran and re-run run_migrations()

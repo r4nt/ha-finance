@@ -119,7 +119,7 @@
       <ol style="margin:0.35rem 0 0; padding-left:1.2rem; line-height:1.55;">
         <li>Go to <a href="{{ base }}/reauth#conn-fints">Connections &rarr; FinTS / HBCI</a>, pick your bank preset (or enter BLZ + FinTS URL), and paste your registered <strong>FinTS Product ID</strong> and bank login.</li>
         <li>Run the initial connect and approve the App-TAN / chipTAN prompt once.</li>
-        <li><strong>Deduplication:</strong> If the same checking account is also connected via Enable Banking, transactions match by account/dedup rules — or disable the overlapping account once FinTS is verified.</li>
+        <li><strong>Automatic multi-source linking &amp; merging:</strong> Accounts sharing an exact IBAN or credit card last-4 auto-link into one canonical account with cross-source deduplication. If an older session didn't store an IBAN (or you have a replaced credit card number), use <a href="{{ base }}/reauth#conn-merge">Connections &rarr; Multi-Source Account Linking</a> to merge them in one click — future syncs from both connectors route into the same account.</li>
         <li>After setup, background sync runs every <strong>{{ sync_interval_hours }}h</strong> automatically; you only re-approve TAN when your bank's SCA window expires.</li>
       </ol>
     </div>

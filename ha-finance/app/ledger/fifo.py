@@ -272,11 +272,78 @@ class FifoLedgerReport:
 def _event_sort_rank(event_type: str, raw_action: str) -> int:
     if event_type == "split":
         return 0
-    if event_type in {"buy", "transfer_in"}:
+    if event_type == "buy":
         return 1
-    if raw_action.lower() == "exercise and sell":
+    if event_type == "transfer_out":
         return 2
-    return 3
+    if event_type == "transfer_in":
+        return 3
+    if raw_action.lower() == "exercise and sell":
+        return 4
+    return 5
+
+
+def _pair_depot_transfers(
+    sec_events: list[tuple[int, dict[str, Any]]],
+) -> tuple[dict[int, tuple[int, str]], dict[int, tuple[int, str]], dict[int, date]]:
+    """Pair cross-account (transfer_out, transfer_in) events for the same security & quantity."""
+    outs: list[tuple[int, dict[str, Any], Decimal]] = []
+    ins: list[tuple[int, dict[str, Any], Decimal]] = []
+    for idx, ev in sec_events:
+        qty = _to_dec(ev.get("quantity"))
+        if qty is None or qty <= 0:
+            continue
+        et = str(ev.get("event_type") or "")
+        if et == "transfer_out":
+            outs.append((idx, ev, qty))
+        elif et == "transfer_in":
+            # Exclude paid/FMV RSU vests (which carry gross_amount/unit_price > 0)
+            gross = _to_dec(ev.get("gross_amount"))
+            upx = _to_dec(ev.get("unit_price"))
+            raw_v = ev.get("raw_payload")
+            raw_p: dict[str, Any] = raw_v if isinstance(raw_v, dict) else {}
+            is_dt = raw_p.get("transfer_kind") == "depot_transfer" or (
+                (gross is None or gross == 0) and (upx is None or upx == 0)
+            )
+            if is_dt:
+                ins.append((idx, ev, qty))
+
+    candidates: list[tuple[int, int, int, int]] = []  # (abs_days, diff_days, out_idx, in_idx)
+    for o_idx, o_ev, o_qty in outs:
+        o_acct = str(o_ev["account_id"])
+        o_dt: date = o_ev["trade_date"]
+        for i_idx, i_ev, i_qty in ins:
+            if str(i_ev["account_id"]) == o_acct:
+                continue
+            if abs(o_qty - i_qty) > Decimal("0.0001"):
+                continue
+            diff = (i_ev["trade_date"] - o_dt).days
+            if -2 <= diff <= 14:
+                candidates.append((abs(diff), diff, o_idx, i_idx))
+
+    candidates.sort()
+    ev_by_idx = dict(sec_events)
+    used_out: set[int] = set()
+    used_in: set[int] = set()
+    paired_out_to_in: dict[int, tuple[int, str]] = {}
+    paired_in_to_out: dict[int, tuple[int, str]] = {}
+    effective_sort_date: dict[int, date] = {}
+
+    for _, _, o_idx, i_idx in candidates:
+        if o_idx in used_out or i_idx in used_in:
+            continue
+        used_out.add(o_idx)
+        used_in.add(i_idx)
+        o_ev, i_ev = ev_by_idx[o_idx], ev_by_idx[i_idx]
+        o_alias = str(o_ev.get("account_alias") or o_ev["account_id"])
+        i_alias = str(i_ev.get("account_alias") or i_ev["account_id"])
+        paired_out_to_in[o_idx] = (i_idx, i_alias)
+        paired_in_to_out[i_idx] = (o_idx, o_alias)
+        # Ensure transfer_out always executes before its paired transfer_in even if -1/-2d shifted
+        if i_ev["trade_date"] < o_ev["trade_date"]:
+            effective_sort_date[i_idx] = o_ev["trade_date"]
+
+    return paired_out_to_in, paired_in_to_out, effective_sort_date
 
 
 def compute_fifo_ledger(
@@ -286,18 +353,17 @@ def compute_fifo_ledger(
     latest_positions: list[dict[str, Any]] | None = None,
     income_events: list[dict[str, Any]] | None = None,
 ) -> FifoLedgerReport:
-    """Compute a complete per-(account, security) German FIFO running ledger and tax summary."""
-    # Group by (account_id, security_key)
-    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for ev in events:
+    """Compute a complete German FIFO running ledger with tax-neutral Depotübertrag carry-over."""
+    # Group by security_key across accounts so cross-account Depotüberträge carry original lots
+    grouped_by_sec: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, ev in enumerate(events):
         ev_type = str(ev.get("event_type") or "")
         if ev_type not in {"buy", "sell", "transfer_in", "transfer_out", "split"}:
             continue
-        acct_id = str(ev["account_id"])
         sec_key = (
             str(ev.get("isin") or ev.get("ticker") or ev.get("name") or "UNKNOWN").strip().upper()
         )
-        grouped.setdefault((acct_id, sec_key), []).append(ev)
+        grouped_by_sec.setdefault(sec_key, []).append((idx, ev))
 
     all_entries: list[LedgerEntry] = []
     open_positions: list[OpenPositionSummary] = []
@@ -314,30 +380,42 @@ def compute_fifo_ledger(
         acct_country[aid] = ctry
         acct_meta[aid] = (str(ev.get("account_alias") or aid), str(ev.get("provider") or ""), ctry)
 
-    for (acct_id, sec_key), ev_list in sorted(grouped.items()):
-        ev_list.sort(
-            key=lambda e: (
-                e["trade_date"],
+    for sec_key, sec_indexed in sorted(grouped_by_sec.items()):
+        paired_out_to_in, paired_in_to_out, eff_sort_dt = _pair_depot_transfers(sec_indexed)
+        sec_indexed.sort(
+            key=lambda item: (
+                eff_sort_dt.get(item[0], item[1]["trade_date"]),
                 _event_sort_rank(
-                    str(e.get("event_type") or ""),
-                    str((e.get("raw_payload") or {}).get("Action") or ""),
+                    str(item[1].get("event_type") or ""),
+                    str((item[1].get("raw_payload") or {}).get("Action") or ""),
                 ),
-                str(e.get("id") or ""),
+                str(item[1]["account_id"]),
+                str(item[1].get("id") or ""),
             )
         )
-        lots: deque[FifoLot] = deque()
-        running_qty = Decimal("0")
-        acct_alias = str(ev_list[-1].get("account_alias") or acct_id)
-        provider = str(ev_list[-1].get("provider") or "")
-        sec_name = pick_best_security_name(sec_key, [str(e.get("name") or "") for e in ev_list])
-        last_currency = str(ev_list[-1].get("settlement_currency") or "EUR").upper()
 
-        for ev in ev_list:
+        lots_by_acct: dict[str, deque[FifoLot]] = {}
+        running_by_acct: dict[str, Decimal] = {}
+        last_ccy_by_acct: dict[str, str] = {}
+        acct_info_by_id: dict[str, tuple[str, str]] = {}
+        in_transit_lots: dict[int, list[FifoLot]] = {}
+        sec_name = pick_best_security_name(
+            sec_key, [str(e.get("name") or "") for _, e in sec_indexed]
+        )
+
+        for ev_idx, ev in sec_indexed:
+            acct_id = str(ev["account_id"])
+            acct_alias = str(ev.get("account_alias") or acct_id)
+            provider = str(ev.get("provider") or "")
+            acct_info_by_id[acct_id] = (acct_alias, provider)
+            lots = lots_by_acct.setdefault(acct_id, deque())
+            running_qty = running_by_acct.get(acct_id, Decimal("0"))
+
             ev_id = str(ev.get("id") or "")
             ev_type = str(ev.get("event_type") or "")
             trade_dt: date = ev["trade_date"]
             ccy = str(ev.get("settlement_currency") or ev.get("trade_currency") or "EUR").upper()
-            last_currency = ccy
+            last_ccy_by_acct[acct_id] = ccy
             raw_p = ev.get("raw_payload")
             raw_payload: dict[str, Any] = raw_p if isinstance(raw_p, dict) else {}
             raw_action = str(raw_payload.get("Action") or "")
@@ -356,6 +434,175 @@ def compute_fifo_ledger(
                 continue
 
             fx_rate, fx_date = fx_lookup(ccy, trade_dt)
+
+            # 0a. Tax-neutral Depotübertrag OUT (moves FIFO lots without realizing gain/loss)
+            is_depot_out = ev_type == "transfer_out" and (
+                ev_idx in paired_out_to_in
+                or raw_payload.get("transfer_kind") == "depot_transfer"
+                or ((gross_amt is None or gross_amt == 0) and (unit_px is None or unit_px == 0))
+            )
+            if is_depot_out:
+                rem = qty
+                carried: list[FifoLot] = []
+                carried_cost_eur = Decimal("0")
+                while rem > Decimal("0") and lots:
+                    lot = lots[0]
+                    take = min(lot.remaining_qty, rem)
+                    carried.append(
+                        FifoLot(
+                            event_id=lot.event_id,
+                            acquired_date=lot.acquired_date,
+                            original_qty=take,
+                            remaining_qty=take,
+                            unit_cost_native=lot.unit_cost_native,
+                            currency=lot.currency,
+                            acq_fx_rate=lot.acq_fx_rate,
+                            acq_fx_date=lot.acq_fx_date,
+                            award_id=lot.award_id,
+                        )
+                    )
+                    carried_cost_eur += (take * lot.unit_cost_native) / lot.acq_fx_rate
+                    lot.remaining_qty -= take
+                    rem -= take
+                    if lot.remaining_qty <= Decimal("0.000000005"):
+                        lots.popleft()
+
+                running_qty = sum((lot.remaining_qty for lot in lots), Decimal("0"))
+                running_by_acct[acct_id] = running_qty
+                paired_target = paired_out_to_in.get(ev_idx)
+                if paired_target is not None:
+                    in_idx, dst_alias = paired_target
+                    in_transit_lots[in_idx] = carried
+                    note = (
+                        f"Tax-neutral Depotübertrag → {dst_alias} "
+                        f"({len(carried)} FIFO lot(s) carried over)"
+                        if carried
+                        else f"Tax-neutral Depotübertrag → {dst_alias} "
+                        "(prior buy lots predate ledger history)"
+                    )
+                else:
+                    note = (
+                        f"Tax-neutral Depotübertrag out ({len(carried)} FIFO lot(s) transferred)"
+                        if carried
+                        else "Tax-neutral Depotübertrag out (destination untracked)"
+                    )
+                all_entries.append(
+                    LedgerEntry(
+                        event_id=ev_id,
+                        account_id=acct_id,
+                        account_alias=acct_alias,
+                        provider=provider,
+                        security_key=sec_key,
+                        security_name=sec_name,
+                        trade_date=trade_dt,
+                        tax_year=trade_dt.year,
+                        kind="transfer_out",
+                        event_type=ev_type,
+                        currency=ccy,
+                        quantity=_r8(qty),
+                        unit_price_native=None,
+                        gross_native=None,
+                        fees_native=Decimal("0"),
+                        net_native=Decimal("0.00"),
+                        fx_rate=fx_rate,
+                        fx_date=fx_date,
+                        gross_eur=None,
+                        fees_eur=Decimal("0.00"),
+                        cost_basis_eur=_r2(carried_cost_eur) if carried else None,
+                        gain_loss_eur=None,
+                        gain_loss_method_b_eur=None,
+                        fx_effect_eur=None,
+                        running_qty=_r8(running_qty),
+                        source_doc_key=doc_key,
+                        note=note,
+                    )
+                )
+                continue
+
+            # 0b. Tax-neutral Depotübertrag IN (receives original FIFO lots from sending account)
+            is_depot_in = ev_type == "transfer_in" and (
+                ev_idx in paired_in_to_out or raw_payload.get("transfer_kind") == "depot_transfer"
+            )
+            if is_depot_in:
+                carried = in_transit_lots.pop(ev_idx, [])
+                carried_qty = sum((lot.remaining_qty for lot in carried), Decimal("0"))
+                carried_cost_eur = sum(
+                    (
+                        (lot.remaining_qty * lot.unit_cost_native) / lot.acq_fx_rate
+                        for lot in carried
+                    ),
+                    Decimal("0"),
+                )
+                if carried:
+                    merged_lots = sorted(
+                        [*lots, *carried], key=lambda lt: (lt.acquired_date, lt.event_id)
+                    )
+                    lots.clear()
+                    lots.extend(merged_lots)
+                running_qty = sum((lot.remaining_qty for lot in lots), Decimal("0"))
+                running_by_acct[acct_id] = running_qty
+
+                missing_basis_qty = qty - carried_qty
+                paired_src = paired_in_to_out.get(ev_idx)
+                if paired_src is not None:
+                    _, src_alias = paired_src
+                    if missing_basis_qty <= Decimal("0.000000005"):
+                        note = (
+                            f"Tax-neutral Depotübertrag ← {src_alias} "
+                            f"({len(carried)} FIFO lot(s) received)"
+                        )
+                    else:
+                        note = (
+                            f"Tax-neutral Depotübertrag ← {src_alias} "
+                            "(pre-transfer buy PDF missing; cost basis not fabricated)"
+                        )
+                        warnings.append(
+                            f"{acct_alias} / {sec_key} ({trade_dt.isoformat()} transfer_in): "
+                            f"Depotübertrag from {src_alias} ({_r4(missing_basis_qty)} share(s)) "
+                            "lacks pre-transfer acquisition PDF; cost basis not fabricated"
+                        )
+                else:
+                    note = (
+                        "Tax-neutral Depotübertrag in from external broker "
+                        "(pre-transfer buy PDF missing; cost basis not fabricated)"
+                    )
+                    warnings.append(
+                        f"{acct_alias} / {sec_key} ({trade_dt.isoformat()} transfer_in): "
+                        f"Depotübertrag from external broker ({_r4(qty)} share(s)) "
+                        "lacks pre-transfer acquisition PDF; cost basis not fabricated"
+                    )
+                all_entries.append(
+                    LedgerEntry(
+                        event_id=ev_id,
+                        account_id=acct_id,
+                        account_alias=acct_alias,
+                        provider=provider,
+                        security_key=sec_key,
+                        security_name=sec_name,
+                        trade_date=trade_dt,
+                        tax_year=trade_dt.year,
+                        kind="transfer_in",
+                        event_type=ev_type,
+                        currency=ccy,
+                        quantity=_r8(qty),
+                        unit_price_native=None,
+                        gross_native=None,
+                        fees_native=Decimal("0"),
+                        net_native=Decimal("0.00"),
+                        fx_rate=fx_rate,
+                        fx_date=fx_date,
+                        gross_eur=None,
+                        fees_eur=Decimal("0.00"),
+                        cost_basis_eur=_r2(carried_cost_eur) if carried else None,
+                        gain_loss_eur=None,
+                        gain_loss_method_b_eur=None,
+                        fx_effect_eur=None,
+                        running_qty=_r8(running_qty),
+                        source_doc_key=doc_key,
+                        note=note,
+                    )
+                )
+                continue
 
             # 1. Self-contained Option Exercise and Sell (does not touch RSU FIFO lots)
             if raw_action.lower() == "exercise and sell":
@@ -442,6 +689,7 @@ def compute_fifo_ledger(
                     )
                 )
                 running_qty += qty
+                running_by_acct[acct_id] = running_qty
                 cost_eur = _r2(total_cost_native / fx_rate)
                 fees_eur = _r2(fees_amt / fx_rate)
                 all_entries.append(
@@ -485,6 +733,7 @@ def compute_fifo_ledger(
                         lot.remaining_qty = lot.remaining_qty * ratio
                         lot.unit_cost_native = lot.unit_cost_native / ratio
                     running_qty = sum((lot.remaining_qty for lot in lots), Decimal("0"))
+                    running_by_acct[acct_id] = running_qty
                 all_entries.append(
                     LedgerEntry(
                         event_id=ev_id,
@@ -593,6 +842,7 @@ def compute_fifo_ledger(
                 remaining_to_sell if remaining_to_sell > Decimal("0.000000005") else Decimal("0")
             )
             running_qty -= qty
+            running_by_acct[acct_id] = running_qty
             if unmatched > 0:
                 warnings.append(
                     f"{acct_alias} / {sec_key} ({trade_dt.isoformat()} sell): "
@@ -675,31 +925,35 @@ def compute_fifo_ledger(
                 b["fx_effect_eur"] += total_gain_a_eur - total_gain_b_eur
                 b["unmatched_qty"] += unmatched
 
-        # Record open position summary if any lots remain
-        open_qty = sum((lot.remaining_qty for lot in lots), Decimal("0"))
-        if open_qty > Decimal("0.000000005"):
-            cb_native = sum(
-                (lot.remaining_qty * lot.unit_cost_native for lot in lots), Decimal("0")
-            )
-            cb_eur = sum((lot.remaining_qty * lot.unit_cost_eur for lot in lots), Decimal("0"))
-            open_positions.append(
-                OpenPositionSummary(
-                    account_id=acct_id,
-                    account_alias=acct_alias,
-                    provider=provider,
-                    security_key=sec_key,
-                    security_name=sec_name,
-                    currency=last_currency,
-                    open_qty=_r8(open_qty),
-                    open_lot_count=len(lots),
-                    oldest_lot_date=lots[0].acquired_date,
-                    newest_lot_date=lots[-1].acquired_date,
-                    cost_basis_native=_r2(cb_native),
-                    cost_basis_eur=_r2(cb_eur),
-                    avg_cost_native=_r4(cb_native / open_qty),
-                    avg_cost_eur=_r4(cb_eur / open_qty),
+        # Record open position summary for every account that still holds lots of this security
+        for acct_id_open, acct_lots in sorted(lots_by_acct.items()):
+            open_qty = sum((lot.remaining_qty for lot in acct_lots), Decimal("0"))
+            if open_qty > Decimal("0.000000005"):
+                cb_native = sum(
+                    (lot.remaining_qty * lot.unit_cost_native for lot in acct_lots), Decimal("0")
                 )
-            )
+                cb_eur = sum(
+                    (lot.remaining_qty * lot.unit_cost_eur for lot in acct_lots), Decimal("0")
+                )
+                o_alias, o_prov = acct_info_by_id.get(acct_id_open, (acct_id_open, ""))
+                open_positions.append(
+                    OpenPositionSummary(
+                        account_id=acct_id_open,
+                        account_alias=o_alias,
+                        provider=o_prov,
+                        security_key=sec_key,
+                        security_name=sec_name,
+                        currency=last_ccy_by_acct.get(acct_id_open, "EUR"),
+                        open_qty=_r8(open_qty),
+                        open_lot_count=len(acct_lots),
+                        oldest_lot_date=acct_lots[0].acquired_date,
+                        newest_lot_date=acct_lots[-1].acquired_date,
+                        cost_basis_native=_r2(cb_native),
+                        cost_basis_eur=_r2(cb_eur),
+                        avg_cost_native=_r4(cb_native / open_qty),
+                        avg_cost_eur=_r4(cb_eur / open_qty),
+                    )
+                )
 
     # Cross-check FIFO open share counts against latest broker-reported position snapshots
     if latest_positions:

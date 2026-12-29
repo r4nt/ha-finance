@@ -2071,3 +2071,267 @@ async def test_overwrite_agent_protects_manual_pins_and_detects_new_receipts(
         assert "newly linked receipts" in r_ui.text
         assert "Replaces 1 LLM" in r_ui.text
         assert "[Replaces LLM:" in r_ui.text
+
+
+@pytest.mark.asyncio
+async def test_multi_source_account_linking_cross_dedup_and_card_merge(
+    live_pg_settings: Settings,
+    clean_pools: DualRolePools,
+    tmp_path: Path,
+) -> None:
+    """Verifies IBAN auto-linking, agent role isolation, cross-source dedup, and card merge UI."""
+    from psycopg import errors as pg_errors
+
+    ingestor = IngestorRepository(clean_pools)
+    agent = AgentRepository(clean_pools)
+    dev_settings = live_pg_settings.model_copy(update={"dev_mode": True, "data_dir": tmp_path})
+    vault = SecretVault(dev_settings.vault_dir)
+    token_mgr = AgentTokenManager(vault.scoped(AgentTokenManager.NAMESPACE))
+    kv = EvidenceKVStore(dev_settings.evidence_kv_path)
+    gmail = GmailReadOnlyConnector(vault.scoped(*GmailReadOnlyConnector.VAULT_NAMESPACES))
+    ev_svc = EvidenceService(gmail, kv)
+    orch = SyncOrchestrator(
+        settings=dev_settings,
+        ingestor_repo=ingestor,
+        connectors=[],
+        gmail_connector=gmail,
+        evidence_service=ev_svc,
+        ha_client=HASupervisorClient(dev_settings),
+    )
+    ingress_app = create_ingress_app(
+        settings=dev_settings,
+        ingestor_repo=ingestor,
+        kv_store=kv,
+        orchestrator=orch,
+        token_manager=token_mgr,
+        reauth_plugins=[],
+    )
+
+    # 1. Auto-link Enable Banking + FinTS sharing the exact same IBAN
+    eb_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="enable_banking",
+            institution_name="DKB",
+            external_id="eb:dkb-uid-1",
+            alias="DKB Girokonto (3000)",
+            account_type=AccountType.CHECKING,
+            currency="EUR",
+            iban="DE89 3704 0044 0532 0130 00",
+        )
+    )
+    fints_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="fints",
+            institution_name="Deutsche Kreditbank",
+            external_id="DE89370400440532013000",
+            alias="DKB Giro (3000)",
+            account_type=AccountType.CHECKING,
+            currency="EUR",
+            iban="DE89370400440532013000",
+            metadata={"iban": "DE89370400440532013000"},
+        )
+    )
+    assert fints_id == eb_id
+
+    # Security: ha_finance_agent_api MUST NOT see finance.account_sources OR raw iban in metadata!
+    async with clean_pools.agent_conn() as aconn:
+        with pytest.raises(pg_errors.InsufficientPrivilege):
+            await aconn.execute("SELECT * FROM finance.account_sources")
+    accts_for_agent = await agent.list_accounts()
+    assert all("iban" not in (a.get("metadata") or {}) for a in accts_for_agent)
+
+    # 2. Cross-source transaction dedup (Enable Banking + FinTS into same canonical account)
+    eb_ins = await ingestor.insert_transactions(
+        eb_id,
+        [
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="eb:dkb-uid-1",
+                booked_at=datetime(2026, 6, 10, tzinfo=UTC),
+                value_date=date(2026, 6, 9),
+                amount=Decimal("-42.50"),
+                currency="EUR",
+                counterparty_name="Supermarket",
+                description="Card payment",
+                dedup_key="eb:tx1",
+                raw_external_id="eb_tx1",
+                raw_payload={"id": "eb_tx1"},
+            ),
+            # Two genuine identical same-day coffees from the SAME provider -> both kept!
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="eb:dkb-uid-1",
+                booked_at=datetime(2026, 6, 11, tzinfo=UTC),
+                value_date=date(2026, 6, 11),
+                amount=Decimal("-4.50"),
+                currency="EUR",
+                counterparty_name="Cafe",
+                description="Morning",
+                dedup_key="eb:coffee1",
+                raw_external_id="eb_c1",
+                raw_payload={"id": "eb_c1"},
+            ),
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="eb:dkb-uid-1",
+                booked_at=datetime(2026, 6, 11, tzinfo=UTC),
+                value_date=date(2026, 6, 11),
+                amount=Decimal("-4.50"),
+                currency="EUR",
+                counterparty_name="Cafe",
+                description="Afternoon",
+                dedup_key="eb:coffee2",
+                raw_external_id="eb_c2",
+                raw_payload={"id": "eb_c2"},
+            ),
+        ],
+    )
+    assert len(eb_ins) == 3
+
+    # FinTS sync brings the overlapping -42.50 (1d shifted) + 1 genuinely older tx -> only +1 added!
+    fints_ins = await ingestor.insert_transactions(
+        fints_id,
+        [
+            CanonicalTransaction(
+                provider="fints",
+                account_external_id="DE89370400440532013000",
+                booked_at=datetime(2026, 6, 9, tzinfo=UTC),
+                value_date=date(2026, 6, 9),
+                amount=Decimal("-42.50"),
+                currency="EUR",
+                counterparty_name="Supermarket",
+                description="MT940",
+                dedup_key="fints:tx1",
+                raw_external_id="fints_tx1",
+                raw_payload={"id": "fints_tx1"},
+            ),
+            CanonicalTransaction(
+                provider="fints",
+                account_external_id="DE89370400440532013000",
+                booked_at=datetime(2026, 5, 1, tzinfo=UTC),
+                value_date=date(2026, 5, 1),
+                amount=Decimal("-99.00"),
+                currency="EUR",
+                counterparty_name="Older Merchant",
+                description="Historical pull",
+                dedup_key="fints:old1",
+                raw_external_id="fints_old1",
+                raw_payload={"id": "fints_old1"},
+            ),
+        ],
+    )
+    assert len(fints_ins) == 1
+    assert Decimal(str(fints_ins[0]["amount"])) == Decimal("-99.00")
+
+    # 3. Manual merge of replaced credit card numbers via Ingress UI (/reauth/accounts/merge)
+    card1_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="comdirect",
+            institution_name="comdirect",
+            external_id="comdirect:visa:1111",
+            alias="comdirect Visa 1111",
+            account_type=AccountType.CREDIT_CARD,
+            currency="EUR",
+            card_last4="1111",
+        )
+    )
+    card2_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="comdirect",
+            institution_name="comdirect",
+            external_id="comdirect:visa:2222",
+            alias="comdirect Visa 2222",
+            account_type=AccountType.CREDIT_CARD,
+            currency="EUR",
+            card_last4="2222",
+        )
+    )
+    assert card1_id != card2_id
+
+    c1_rows = await ingestor.insert_transactions(
+        card1_id,
+        [
+            CanonicalTransaction(
+                provider="comdirect",
+                account_external_id="comdirect:visa:1111",
+                booked_at=datetime(2026, 7, 1, tzinfo=UTC),
+                amount=Decimal("-50.00"),
+                currency="EUR",
+                counterparty_name="Shop A",
+                description="Old card",
+                dedup_key="cd:c1_1",
+                raw_external_id="cd_c1_1",
+                raw_payload={},
+            ),
+        ],
+    )
+    c2_rows = await ingestor.insert_transactions(
+        card2_id,
+        [
+            CanonicalTransaction(
+                provider="comdirect",
+                account_external_id="comdirect:visa:2222",
+                booked_at=datetime(2026, 7, 1, tzinfo=UTC),
+                amount=Decimal("-50.00"),
+                currency="EUR",
+                counterparty_name="Shop A",
+                description="Overlapping duplicate",
+                dedup_key="cd:c2_dup",
+                raw_external_id="cd_c2_dup",
+                raw_payload={},
+            ),
+            CanonicalTransaction(
+                provider="comdirect",
+                account_external_id="comdirect:visa:2222",
+                booked_at=datetime(2026, 7, 10, tzinfo=UTC),
+                amount=Decimal("-75.00"),
+                currency="EUR",
+                counterparty_name="Shop B",
+                description="New replacement card",
+                dedup_key="cd:c2_new",
+                raw_external_id="cd_c2_new",
+                raw_payload={},
+            ),
+        ],
+    )
+    await ingestor.link_evidence(
+        transaction_id=UUID(str(c2_rows[0]["id"])),
+        evidence_key="gmail:primary:dup_ev",
+        source_account="primary",
+    )
+
+    hdrs = {"Origin": "http://127.0.0.1:8099"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ingress_app), base_url="http://127.0.0.1:8099"
+    ) as iclient:
+        r_pg = await iclient.get("/reauth")
+        assert r_pg.status_code == 200
+        assert "Multi-Source Account Linking" in r_pg.text
+        assert "Suggested Account Merges" in r_pg.text
+
+        r_merge = await iclient.post(
+            "/reauth/accounts/merge",
+            headers=hdrs,
+            data={"source_account_id": str(card2_id), "target_account_id": str(card1_id)},
+        )
+        assert r_merge.status_code == 303
+        assert "%2B1+unique+tx" in r_merge.headers["location"]
+        assert "1+overlapping+duplicate" in r_merge.headers["location"]
+
+    # After merge: evidence link from duplicate was preserved on kept c1 row,
+    # and future upserts of card 2222 route straight into card1_id!
+    kept_tx = await agent.get_transaction(UUID(str(c1_rows[0]["id"])))
+    assert [e["evidence_key"] for e in kept_tx["evidence_links"]] == ["gmail:primary:dup_ev"]
+
+    routed_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="comdirect",
+            institution_name="comdirect",
+            external_id="comdirect:visa:2222",
+            alias="comdirect Visa 2222",
+            account_type=AccountType.CREDIT_CARD,
+            currency="EUR",
+            card_last4="2222",
+        )
+    )
+    assert routed_id == card1_id

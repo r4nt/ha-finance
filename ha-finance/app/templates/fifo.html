@@ -512,6 +512,10 @@
               <td>
                 {% if e.kind == 'sell' %}
                   <span class="pill pill-warn">SELL</span>
+                {% elif e.kind == 'transfer_out' %}
+                  <span class="pill pill-accent">TRANSFER OUT</span>
+                {% elif e.kind == 'transfer_in' %}
+                  <span class="pill pill-accent">TRANSFER IN</span>
                 {% elif e.kind == 'exercise_and_sell' %}
                   <span class="pill pill-muted">OPT EX&amp;SELL</span>
                 {% elif e.kind == 'split' %}
@@ -522,7 +526,7 @@
                 {% if e.note %}<div class="hint">{{ e.note }}</div>{% endif %}
               </td>
               <td class="num">
-                {% if e.kind == 'sell' %}-{% elif e.kind == 'acquire' %}+{% endif %}{{ e.quantity | qty }}<br>
+                {% if e.kind in ('sell', 'transfer_out') %}-{% elif e.kind in ('acquire', 'transfer_in') %}+{% endif %}{{ e.quantity | qty }}<br>
                 <span class="muted" style="font-size:0.75rem;">bal {{ e.running_qty | qty }}</span>
               </td>
               <td class="num">

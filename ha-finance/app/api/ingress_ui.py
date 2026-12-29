@@ -766,6 +766,7 @@ def create_ingress_app(
             bool((ctx.get("fints", {}).get("pending_tan") or {}).get("auto_polling"))
             for _, ctx in plugin_cards
         )
+        acct_sources = await ingestor_repo.list_accounts_with_sources()
         return templates.TemplateResponse(
             request,
             "reauth.html",
@@ -781,12 +782,35 @@ def create_ingress_app(
                     if p not in {"trade_republic", "comdirect"} and p in configured_providers
                 ],
                 "accounts_by_provider": await ingestor_repo.list_accounts_by_provider(),
+                "linked_accounts": acct_sources["accounts"],
+                "merge_suggestions": acct_sources["suggestions"],
                 "auto_refresh": (
                     orchestrator.is_sync_running or tr_pending or cd_pending or fints_pending
                 ),
                 "msg": clean_banner(msg),
                 "err": clean_banner(err),
             },
+        )
+
+    @app.post("/reauth/accounts/merge")
+    async def merge_accounts_route(
+        request: Request,
+        source_account_id: Annotated[UUID, Form()],
+        target_account_id: Annotated[UUID, Form()],
+    ) -> RedirectResponse:
+        try:
+            res = await ingestor_repo.merge_accounts(source_account_id, target_account_id)
+        except (ValueError, LookupError) as exc:
+            return ingress_redirect(request, "/reauth", err=str(exc))
+        return ingress_redirect(
+            request,
+            "/reauth",
+            msg=(
+                f"Linked & merged '{res['source_alias']}' into '{res['target_alias']}': "
+                f"+{res['moved_transactions']} unique tx(s) moved, "
+                f"{res['deduplicated_transactions']} overlapping duplicate(s) skipped. "
+                "Future syncs from both sources will route into the same account."
+            ),
         )
 
     @app.get("/inspector", response_class=HTMLResponse)
