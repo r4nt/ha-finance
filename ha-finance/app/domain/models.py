@@ -347,7 +347,14 @@ class TripUpsertRequest(BaseModel):
 
 
 RuleDirection = Literal["any", "in", "out"]
-StaticStage = Literal["transfers", "paypal_passthrough", "fx_wires", "refunds", "rules"]
+StaticStage = Literal[
+    "transfers",
+    "paypal_passthrough",
+    "fx_wires",
+    "refunds",
+    "amazon_evidence",
+    "rules",
+]
 
 
 def _validate_safe_regex(pattern: str | None) -> str | None:
@@ -356,8 +363,8 @@ def _validate_safe_regex(pattern: str | None) -> str | None:
     cleaned = pattern.strip()
     if not cleaned:
         return None
-    if len(cleaned) > 256:
-        raise ValueError("Regex pattern must be at most 256 characters")
+    if len(cleaned) > 600:
+        raise ValueError("Regex pattern must be at most 600 characters")
     import re
 
     try:
@@ -380,9 +387,9 @@ class ClassificationRuleUpsertRequest(BaseModel):
     currency: CurrencyCode | None = None
     min_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
     max_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
-    counterparty_regex: str | None = Field(default=None, max_length=256)
-    description_regex: str | None = Field(default=None, max_length=256)
-    full_text_regex: str | None = Field(default=None, max_length=256)
+    counterparty_regex: str | None = Field(default=None, max_length=600)
+    description_regex: str | None = Field(default=None, max_length=600)
+    full_text_regex: str | None = Field(default=None, max_length=600)
     flow_type: FlowType
     category_id: UUID | None = None
     category_slug: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_\-]{0,99}$")
@@ -444,7 +451,7 @@ class ClassificationRuleUpsertRequest(BaseModel):
 
 
 def _default_static_stages() -> list[StaticStage]:
-    return ["transfers", "paypal_passthrough", "fx_wires", "refunds", "rules"]
+    return ["transfers", "paypal_passthrough", "fx_wires", "refunds", "amazon_evidence", "rules"]
 
 
 class StaticMatchRunRequest(BaseModel):

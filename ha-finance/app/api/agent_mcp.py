@@ -133,8 +133,8 @@ with one-click rollback. Raw bank transactions, balances, and credentials are im
 2. Call `list_categories()` and `list_rules()`. If empty, call `seed_starter_rules(dry_run=False)`
    to create the starter category tree and built-in German/EU accounting rules.
 3. Call `run_static_matcher(dry_run=True)` and review stage counts (`transfers`,
-   `paypal_passthrough`, `fx_wires`, `refunds`, `rules`) and sample matches. If clean, run with
-   `dry_run=False`.
+   `paypal_passthrough`, `fx_wires`, `refunds`, `amazon_evidence`, `rules`) and sample matches.
+   If clean, run with `dry_run=False`.
 4. Call `get_unclassified_counterparties(limit=80, min_count=3)` to discover the top recurring
    unclassified merchants (bank PayPal wrappers like `PayPal Europe S.a.r.l.` / `PAYPAL..MERCHANT`
    are automatically unwrapped to their real inner merchant, with `paypal_wrapped_count` indicating
@@ -584,16 +584,28 @@ def build_agent_mcp_server(
         include_starter_rules: bool = False,
         sample_limit: Annotated[int, Field(ge=1, le=100)] = 25,
     ) -> dict[str, Any]:
-        """Preview (dry_run=True) or apply transfers, PayPal dedup, FX wires, refunds & rules."""
+        """Preview (dry_run=True) or apply transfers, PayPal dedup, FX, refunds, Amazon & rules."""
         fx_fn = fx_store.lookup_rate if fx_store is not None else None
         req = StaticMatchRunRequest(
-            stages=stages or ["transfers", "paypal_passthrough", "fx_wires", "refunds", "rules"],
+            stages=stages
+            or [
+                "transfers",
+                "paypal_passthrough",
+                "fx_wires",
+                "refunds",
+                "amazon_evidence",
+                "rules",
+            ],
             days_window=days_window,
             dry_run=dry_run,
             include_starter_rules=include_starter_rules,
             sample_limit=sample_limit,
         )
-        return await repo.run_static_matcher(req, fx_lookup=fx_fn)
+        return await repo.run_static_matcher(
+            req,
+            fx_lookup=fx_fn,
+            evidence_lookup=evidence.get_evidence_items,
+        )
 
     @mcp.tool()
     async def upsert_untracked_account(

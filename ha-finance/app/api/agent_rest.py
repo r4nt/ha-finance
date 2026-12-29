@@ -242,7 +242,11 @@ def create_agent_app(
     @app.post("/api/v1/static-match/run")
     async def run_static_matcher(req: StaticMatchRunRequest) -> dict[str, Any]:
         fx_fn = fx_store.lookup_rate if fx_store is not None else None
-        return await agent_repo.run_static_matcher(req, fx_lookup=fx_fn)
+        return await agent_repo.run_static_matcher(
+            req,
+            fx_lookup=fx_fn,
+            evidence_lookup=evidence_service.get_evidence_items,
+        )
 
     @app.get("/api/v1/trips/analytics")
     async def get_trip_analytics(

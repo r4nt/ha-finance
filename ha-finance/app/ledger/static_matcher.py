@@ -25,6 +25,79 @@ from app.ledger.discovery import extract_effective_counterparty, is_opaque_merch
 FxLookup = Callable[[str, date], tuple[Decimal, date]]
 
 _AMAZON_ORDER_ID_RE = re.compile(r"\b\d{3}-\d{7}-\d{7}\b")
+_AMAZON_TX_RE = re.compile(r"(?:\bamazon\b|\bamzn\b)", re.IGNORECASE)
+_AMAZON_SHIP_SUBJ_RE = re.compile(
+    r"(?:Versendet|Shipped|Dispatched|Zugestellt|Delivered):\s*"
+    r"(?:\d+\s*)?[„\"“](.+?)[“\"”](.*)$",
+    re.IGNORECASE,
+)
+_AMAZON_ORDER_SUBJ_RE = re.compile(
+    r"(?:Bestellt|Ordered):\s*(?:\d+\s*)?[„\"“](.+?)[“\"”](.*)$",
+    re.IGNORECASE,
+)
+_AMAZON_MULTI_ITEM_RE = re.compile(
+    r"(?:und\s+\d+\s+(?:mehr|weitere[rn]?)\s+Artikel|and\s+\d+\s+more\s+item)",
+    re.IGNORECASE,
+)
+_AMAZON_DIGITAL_SUBJ_RE = re.compile(
+    r"(?:prime\s+video|amazon\s+prime|kindle|audible|amazon\s+music)",
+    re.IGNORECASE,
+)
+_AMAZON_ITEM_RULES: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "subscriptions_digital",
+        re.compile(
+            r"(?:prime\s+video|amazon\s+prime|kindle|audible|amazon\s+music|mitgliedschaft)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "groceries_household",
+        re.compile(
+            r"(?:espresso|kaffee|coffee|\btee\b|bio\s+gute\s+nacht|babynahrung|"
+            r"feuchtnahrung|trockenfutter|katzenfutter|hundefutter|h(?:ae|ä)hnchenfilet|"
+            r"regeneriersalz|hygienemittel|waschmittel|sp(?:ue|ü)lmaschinen|reiniger|"
+            r"toilettenpapier|\b\d+\s+rollen\b|k(?:ue|ü)chenrolle|m(?:ue|ü)llbeutel|"
+            r"bodenwischer|kehrt(?:ue|ü)cher|trockenkehrt(?:ue|ü)cher|rohrfrei|abfluss|"
+            r"aufbewahrungsbox|gl(?:ue|ü)hbirne|batterien|windeln|feuchtt(?:ue|ü)cher|"
+            r"wasserfilter|kaffeefilter|streusel)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "health_medical",
+        re.compile(
+            r"(?:apotheke|vitamin|magnesium|omega[\-\s]?3|pflaster|verband|desinfektion|"
+            r"fieberthermometer|blutdruck|nasenspray|hustensaft|medizin|sonnencreme|"
+            r"gesichtscreme|feuchtigkeitspflege|zahnb(?:ue|ü)rste|zahnpasta|"
+            r"nahrungserg(?:ae|ä)nzung)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "shopping",
+        re.compile(
+            r"(?:usb[\-\s]?c|\busb\b|ladeger(?:ae|ä)t|netzteil|\bkabel\b|\badapter\b|"
+            r"\bhdmi\b|\bssd\b|kopfh(?:oe|ö)rer|tastatur|mikrofon|\blego\b|playmobil|"
+            r"ravensburger|brettspiel|\bgames\b|spielzeug|live\s+pets|sporttasche|"
+            r"powergeschirr|hundegeschirr|hundeleine|rucksack|koffer|\bschuhe\b|"
+            r"\bjacke\b|\bhose\b|t[\-\s]?shirt|h(?:oe|ö)rspiel|taschenbuch|hardcover|"
+            r"gebundene\s+ausgabe|\bbuch\b|stifte|l(?:oe|ö)schbaren|puzzle|\blogic\b)",
+            re.IGNORECASE,
+        ),
+    ),
+]
+_PKV_REIMBURSEMENT_RE = re.compile(
+    r"(?:leistun\s*gsabrechnung|kv[\-\s]?teilerstattung|"
+    r"erstattung\s+der\s+eingereichten\s+belege|krankenversicherung|"
+    r"krankenkasse|beihilfe|privatkranken)",
+    re.IGNORECASE,
+)
+_PKV_EXCLUDE_OUTFLOW_RE = re.compile(
+    r"(?:bargeld|geldautomat|barauszahlung|\batm\b|\bamazon\b|\bamzn\b|"
+    r"^paypal\b|uebertrag|übertrag|umbuchung)",
+    re.IGNORECASE,
+)
 _BANK_REVERSAL_RE = re.compile(
     r"(?:\bstorno\b|r(?:ue|ü)ckbuchung|r(?:ue|ü)cklastschrift|r(?:ue|ü)ckgabegrund|"
     r"\breversal\b|\bchargeback\b)",
@@ -141,6 +214,7 @@ STARTER_CATEGORIES: list[tuple[str, str, str | None, str]] = [
     ("subscriptions_digital", "Subscriptions & Digital", None, "expense"),
     ("mobility_transport", "Mobility & Transport", None, "expense"),
     ("health_insurance", "Health & Insurance", None, "expense"),
+    ("health_medical", "Doctors, Pharmacy & Medical", "health_insurance", "expense"),
     ("shopping", "Shopping", None, "expense"),
     ("cash_atm", "Cash & ATM", None, "expense"),
 ]
@@ -204,7 +278,9 @@ STARTER_RULES: list[dict[str, Any]] = [
         "full_text_regex": (
             r"(?:wertpapierkauf|wertpapierverkauf|wertpapierabrechnung|"
             r"wertpapiersparplan|wp[\-\s]?abrechnung|ausf(?:ue|ü)hrung\s+sparplan|"
-            r"\bkauforder\b|\bverkaufsorder\b|\bwertpapiere\b)"
+            r"\bkauforder\b|\bverkaufsorder\b|limit[\-\s]?(?:buy|sell)[\-\s]?order|"
+            r"stop[\-\s]?(?:buy|sell)[\-\s]?order|\bipo\s+zuteilung\b|"
+            r"endg(?:ue|ü)ltige\s+f(?:ae|ä)lligkeit|\btilgung\b|\bwertpapiere\b)"
         ),
         "flow_type": "investment_flow",
         "category_slug": "investments_trades",
@@ -333,6 +409,158 @@ STARTER_RULES: list[dict[str, Any]] = [
         "category_slug": "govt_taxes",
         "tags": ["static_rule", "govt_tax"],
         "note": "Tax authority payment",
+    },
+    # --- Generic German/EU Everyday Merchant Starter Rules (Zero PII) ---
+    {
+        "slug": "builtin_de_supermarkets",
+        "name": "Supermarkets & Drugstores (DE/EU)",
+        "priority": 50,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:\brewe\b|rewemarkt\w*|\bedeka\b|\baldi\b|\blidl\b|\bpenny\b|"
+            r"netto\s+marken|\bkaufland\b|\balnatura\b|\bvollcorner\b|basic\s+bio|"
+            r"denn'?s\s+bio|knuspr(?:\.de)?|\bflink\b|\btegut\b|\bglobus\b|"
+            r"v[\-\s]?markt|\bfeneberg\b|\bsimmel\b|dm[\-\s]?drogerie|\brossmann\b|"
+            r"\bbudni\b|m(?:ue|ü)ller\s+drogerie)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "groceries_household",
+        "tags": ["static_rule", "groceries"],
+        "note": "Supermarket / drugstore purchase",
+    },
+    {
+        "slug": "builtin_de_delivery_chains",
+        "name": "Food Delivery & Quick-Service Chains",
+        "priority": 52,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:lieferando|takeaway(?:\.com|com)?|uber\s*eats|\bwolt\b|deliveroo|"
+            r"hellofresh|marley\s+spoon|starbucks|mcdonald'?s|burger\s+king|"
+            r"\bnordsee\b|vapiano|domino'?s)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "dining_delivery",
+        "tags": ["static_rule", "dining"],
+        "note": "Food delivery or dining chain",
+    },
+    {
+        "slug": "builtin_de_fuel_transit",
+        "name": "Fuel, Rail, Urban Transit & Parking",
+        "priority": 54,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:\baral\b|\bshell\b|\besso\b|total\s*energies?|jet\s+tank|\bomv\b|"
+            r"\bagip\b|eni\s+tank|hem\s+tank|tankstelle|db\s+vertrieb|deutsche\s+bahn|"
+            r"\bmvg\b|\bmvv\b|\bbvg\b|\bhvv\b|\bvgn\b|\bvvs\b|"
+            r"\buber(?:\s+payments|\s+technologies|\s+trip|\s+bv)?\b|"
+            r"freenow|free\s+now|\bbolt\b|share\s*now|miles\s+mobility|"
+            r"parkhaus|\bapcoa\b|easypark|parkster)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "mobility_transport",
+        "tags": ["static_rule", "mobility"],
+        "note": "Fuel, rail, transit, or parking",
+    },
+    {
+        "slug": "builtin_de_streaming_digital",
+        "name": "Streaming, News & Digital Subscriptions",
+        "priority": 56,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:netflix(?:\.com)?|spotify|disney\s*\+|disneyplus|sky\s+deutschland|"
+            r"\bdazn\b|\baudible\b|kindle\s+svcs|prime\s+video|amazon\s+prime|amznprime|"
+            r"headspace|nytimes|new\s+york\s+times|spiegel(?:\s+verlag)?|"
+            r"s(?:ue|ü)ddeutsche|zeit\s+online|dpv\s*deutsche|rtl\s*interact|"
+            r"\bwaipu\b|\bjoyn\b|crunchyroll|\bgithub\b|cloudflare|\bopenai\b|"
+            r"\banthropic\b|1password|\bproton\b|\bdropbox\b|\badobe\b|"
+            r"playstation|nintendo|\bsteam\b|blizzard|patreon|substack|nabu\s+casa)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "subscriptions_digital",
+        "tags": ["static_rule", "subscription"],
+        "note": "Streaming or digital subscription",
+    },
+    {
+        "slug": "builtin_de_telecom_utilities",
+        "name": "Telecom, Utilities & Broadcast Fee",
+        "priority": 58,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:\btelekom\b|vodafone|telefonica|\bo2\b|1&1|congstar|\bfraenk\b|"
+            r"m[\-\s]?net|\bpyur\b|stadtwerke|\bswm\b|vattenfall|\be\.?on\b|"
+            r"lichtblick|\benvia\b|rundfunk|ard\s+zdf|beitragsservice)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "housing_utilities",
+        "tags": ["static_rule", "utilities"],
+        "note": "Telecom, utility, or broadcast fee",
+    },
+    {
+        "slug": "builtin_de_health_medical",
+        "name": "Pharmacies, Doctors & Medical Billing",
+        "priority": 60,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:apotheke|onlineapo|shop[\-\s]?apotheke|docmorris|"
+            r"\bmedas\b|\bmediserv\b|\bpvs\b|abz[\-\s]?zr|\bunimed\b|bfs\s+health|"
+            r"\bdr\.?\s*med\.?|zahnarzt|kinder(?:ae|ä)rzt\w*|klinikum?|krankenhaus|"
+            r"radiolog\w*|orthop(?:ae|ä)d\w*|physiotherap\w*|heilprakt\w*|"
+            r"sanit(?:ae|ä)tshaus)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "health_medical",
+        "tags": ["static_rule", "medical"],
+        "note": "Pharmacy, doctor, or medical bill",
+    },
+    {
+        "slug": "builtin_de_insurance",
+        "name": "Health & Personal Insurance Premiums",
+        "priority": 62,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:krankenversicherung|krankenkasse|haftpflicht|hausratversicherung|"
+            r"rechtsschutz|kfz[\-\s]?versicherung|berufsunf(?:ae|ä)higkeit|"
+            r"unfallversicherung|lebensversicherung|huk[\-\s]?coburg|"
+            r"allianz\s+(?:vers|privat|lebens)|\bdebeka\b|\bdkv\b|barmenia|"
+            r"signal\s+iduna|ergo\s+vers|axa\s+vers|generali|\bdevk\b|"
+            r"techniker\s+kranken|\bbarmer\b|\baok\b)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "health_insurance",
+        "tags": ["static_rule", "insurance"],
+        "note": "Insurance premium",
+    },
+    {
+        "slug": "builtin_de_retail_chains",
+        "name": "Major Retail, Home, Books & Electronics Chains",
+        "priority": 64,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:\bikea\b|\bobi\b|hornbach|bauhaus|\btoom\b|hagebau|"
+            r"mediamarkt|\bsaturn\b|cyberport|zalando|\bh&m\b|\bzara\b|uniqlo|"
+            r"decathlon|sportscheck|globetrotter|\btchibo\b|\bthalia\b|hugendubel|"
+            r"galeria|\bdouglas\b|sephora|about\s+you|breuninger|otto\s+gmbh)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "shopping",
+        "tags": ["static_rule", "retail"],
+        "note": "Retail / home / electronics chain",
+    },
+    {
+        "slug": "builtin_de_dining_keywords",
+        "name": "Bakeries, Cafes & Restaurants",
+        "priority": 68,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:b(?:ae|ä)ckerei|konditorei|\bcaf(?:e|é)\b|coffee\s+shop|"
+            r"espresso\s+bar|restaurant|trattoria|pizzeria|osteria|wirtshaus|"
+            r"biergarten|brauhaus|gasthof|\bsushi\b|\bramen\b|\bimbiss\b|"
+            r"eisdiele|gelateria|\bbistro\b)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "dining_delivery",
+        "tags": ["static_rule", "dining"],
+        "note": "Bakery, cafe, or restaurant",
     },
 ]
 
@@ -565,6 +793,88 @@ def _refund_pair_signal(
     return None
 
 
+def _extract_single_amazon_item(
+    tx: dict[str, Any],
+    emails: list[dict[str, Any]],
+) -> tuple[str, list[str], str | None] | None:
+    """Return (item_title, evidence_keys, order_id) for unambiguous single-item Amazon emails."""
+    if not emails:
+        return None
+    tx_full = _full_text(tx)
+    order_m = _AMAZON_ORDER_ID_RE.search(tx_full)
+    order_id = order_m.group(0) if order_m else None
+
+    scoped = emails
+    if order_id:
+        by_order = [
+            e
+            for e in emails
+            if order_id
+            in f"{e.get('subject') or ''} {e.get('snippet') or ''} {e.get('text_body') or ''}"
+        ]
+        if by_order:
+            scoped = by_order
+
+    # 1. Digital single-item subscriptions / Prime Video / Kindle / Audible emails
+    for e in scoped:
+        subj = re.sub(r"\s+", " ", str(e.get("subject") or "").strip())
+        if subj and _AMAZON_DIGITAL_SUBJ_RE.search(subj) and not _AMAZON_MULTI_ITEM_RE.search(subj):
+            key = str(e.get("evidence_key") or "").strip()
+            return subj[:120], ([key] if key else []), order_id
+
+    # 2. Single-item shipment emails ('Versendet:' / 'Shipped:' / 'Delivered:') take priority
+    ship_single: dict[str, tuple[str, list[str]]] = {}
+    has_multi_ship = False
+    order_single: dict[str, tuple[str, list[str]]] = {}
+    has_multi_order = False
+
+    for e in scoped:
+        subj = re.sub(r"\s+", " ", str(e.get("subject") or "").strip())
+        key = str(e.get("evidence_key") or "").strip()
+        if not subj:
+            continue
+        ms = _AMAZON_SHIP_SUBJ_RE.search(subj)
+        if ms:
+            if _AMAZON_MULTI_ITEM_RE.search(ms.group(2)):
+                has_multi_ship = True
+                continue
+            title = re.sub(r"\s+", " ", ms.group(1)).strip(" .…")
+            if title:
+                norm = title.lower()
+                entry = ship_single.setdefault(norm, (title, []))
+                if key and key not in entry[1]:
+                    entry[1].append(key)
+            continue
+        mo = _AMAZON_ORDER_SUBJ_RE.search(subj)
+        if mo:
+            if _AMAZON_MULTI_ITEM_RE.search(mo.group(2)):
+                has_multi_order = True
+                continue
+            title = re.sub(r"\s+", " ", mo.group(1)).strip(" .…")
+            if title:
+                norm = title.lower()
+                entry = order_single.setdefault(norm, (title, []))
+                if key and key not in entry[1]:
+                    entry[1].append(key)
+
+    if len(ship_single) == 1:
+        title, keys = next(iter(ship_single.values()))
+        return title, keys, order_id
+    if len(ship_single) > 1 or has_multi_ship:
+        return None
+    if len(order_single) == 1 and not has_multi_order:
+        title, keys = next(iter(order_single.values()))
+        return title, keys, order_id
+    return None
+
+
+def _classify_amazon_item(item_title: str) -> str | None:
+    for cat_slug, pattern in _AMAZON_ITEM_RULES:
+        if pattern.search(item_title):
+            return cat_slug
+    return None
+
+
 def build_static_match_plan(
     *,
     unclassified_txs: list[dict[str, Any]],
@@ -574,7 +884,10 @@ def build_static_match_plan(
     stages: list[StaticStage],
     days_window: int = 5,
     refund_window_days: int = 60,
+    pkv_window_days: int = 90,
     fx_lookup: FxLookup | None = None,
+    category_ids_by_slug: dict[str, UUID] | None = None,
+    evidence_by_tx_id: dict[str, list[dict[str, Any]]] | None = None,
     sample_limit: int = 25,
 ) -> StaticMatchPlan:
     """Build a deterministic, conflict-free classification plan across enabled stages."""
@@ -677,12 +990,12 @@ def build_static_match_plan(
                     _sample_entry(ot, reason=note, flow_type="transfer_internal")
                 )
 
-    # --- Stage 2: PayPal Pass-Through Bank Funding Deduplication ---
+    # --- Stage 2: Bidirectional PayPal Pass-Through Bank/Card Deduplication ---
     if "paypal_passthrough" in stages and paypal_acct_ids:
         pp_by_key: dict[tuple[str, Decimal], list[dict[str, Any]]] = {}
         for pt in all_paypal_outflows:
             p_amt = Decimal(str(pt["amount"]))
-            if p_amt < 0 and str(pt["account_id"]) in paypal_acct_ids:
+            if p_amt != 0 and str(pt["account_id"]) in paypal_acct_ids:
                 p_ccy = str(pt.get("currency") or "EUR").strip().upper()
                 pp_by_key.setdefault((p_ccy, p_amt), []).append(pt)
 
@@ -698,7 +1011,7 @@ def build_static_match_plan(
             if b_acct.get("account_type") not in {"checking", "savings", "credit_card"}:
                 continue
             b_amt = Decimal(str(bt["amount"]))
-            if b_amt >= 0:
+            if b_amt == 0:
                 continue
             b_full = _full_text(bt)
             has_pp_mention = bool(_PAYPAL_RE.search(b_full))
@@ -712,6 +1025,7 @@ def build_static_match_plan(
                 for w in re.findall(r"[a-z0-9]{4,}", b_full.lower())
                 if w not in {"paypal", "europe", "sarl", "visa", "debitkartenumsatz", "lastschrift"}
             }
+            max_fwd = days_window + 2 if b_amt > 0 else days_window + 1
             for pt in pp_by_key.get((b_ccy, b_amt), []):
                 p_eff_d = _effective_tx_date(pt)
                 diff_days = (b_eff_d - p_eff_d).days
@@ -722,10 +1036,10 @@ def build_static_match_plan(
                 }
                 token_overlap = bool(b_toks & p_toks)
                 if has_pp_mention:
-                    if not (-1 <= diff_days <= days_window + 1):
+                    if not (-1 <= diff_days <= max_fwd):
                         continue
                 else:
-                    # Credit card funding leg without 'PAYPAL' text: require tight +-3d window AND
+                    # Credit card leg without 'PAYPAL' text: require tight +-3d window AND
                     # explicit merchant token overlap (e.g. Visa 'LUFTHANSA' <-> PayPal 'Lufthansa')
                     if not (-3 <= diff_days <= 3 and token_overlap):
                         continue
@@ -740,17 +1054,23 @@ def build_static_match_plan(
                 continue
             claimed_ids.add(bid)
             used_pp_ids.add(pid)
+            b_amt = Decimal(str(bt["amount"]))
             pp_merchant = str(pt.get("counterparty_name") or pt.get("description") or "PayPal")[:50]
-            note = f"PayPal pass-through funding for {pp_merchant} (tracked on PayPal account)"
+            if b_amt > 0:
+                note = f"PayPal pass-through refund from {pp_merchant} (tracked on PayPal account)"
+                tags = ["static_matcher", "paypal_passthrough", "paypal_refund_passthrough"]
+            else:
+                note = f"PayPal pass-through funding for {pp_merchant} (tracked on PayPal account)"
+                tags = ["static_matcher", "paypal_passthrough"]
             plan.items.append(
                 ClassifyItemInput(
                     tx_id=UUID(bid),
                     allocations=[
                         AllocationInput(
-                            amount=Decimal(str(bt["amount"])),
+                            amount=b_amt,
                             flow_type=FlowType.TRANSFER_INTERNAL,
                             counterparty_account_id=UUID(str(pt["account_id"])),
-                            tags=["static_matcher", "paypal_passthrough"],
+                            tags=tags,
                             note=note,
                         )
                     ],
@@ -998,7 +1318,128 @@ def build_static_match_plan(
                         _sample_entry(ot, reason=reason, flow_type="refund_offset")
                     )
 
-    # --- Stage 4: Priority-Ordered Static Classification Rules ---
+        # Pass C (Option 4A): Exact 1-to-1 Medical Bill -> Health Insurance (PKV) Reimbursement
+        # Books outflow as expense under health_medical + inflow as refund_offset under same
+        # category (gross medical spend preserved, net out-of-pocket €0.00).
+        cats_map = category_ids_by_slug or {}
+        health_cat_id = cats_map.get("health_medical") or cats_map.get("health_insurance")
+        pkv_candidates: list[tuple[int, Decimal, dict[str, Any], dict[str, Any]]] = []
+        for (aid, ccy), outs in ref_outs_by_acct.items():
+            for ot in outs:
+                if str(ot["id"]) in claimed_ids:
+                    continue
+                if _PKV_EXCLUDE_OUTFLOW_RE.search(_full_text(ot)):
+                    continue
+                o_amt = Decimal(str(ot["amount"]))
+                o_date = _effective_tx_date(ot)
+                for it in ref_ins_by_acct_amt.get((aid, ccy, -o_amt), []):
+                    if str(it["id"]) in claimed_ids:
+                        continue
+                    diff_days = (_effective_tx_date(it) - o_date).days
+                    if not (0 <= diff_days <= pkv_window_days):
+                        continue
+                    if not _PKV_REIMBURSEMENT_RE.search(_full_text(it)):
+                        continue
+                    pkv_candidates.append((diff_days, -abs(o_amt), ot, it))
+
+        pkv_candidates.sort(key=lambda c: (c[0], c[1], str(c[2]["id"]), str(c[3]["id"])))
+        for diff_days, _, ot, it in pkv_candidates:
+            oid, iid = str(ot["id"]), str(it["id"])
+            if oid in claimed_ids or iid in claimed_ids:
+                continue
+            claimed_ids.add(oid)
+            claimed_ids.add(iid)
+            grp = uuid4()
+            out_cp, _ = extract_effective_counterparty(
+                ot.get("counterparty_name"), ot.get("merchant_raw"), ot.get("description")
+            )
+            label = out_cp[:40] or "medical bill"
+            out_note = f"Medical bill reimbursed by health insurance ({label}, {diff_days}d)"
+            in_note = f"Health insurance reimbursement ({label}, {diff_days}d)"
+            plan.items.append(
+                ClassifyItemInput(
+                    tx_id=UUID(oid),
+                    allocations=[
+                        AllocationInput(
+                            amount=Decimal(str(ot["amount"])),
+                            flow_type=FlowType.EXPENSE,
+                            category_id=health_cat_id,
+                            transfer_group_id=grp,
+                            tags=["static_matcher", "pkv_reimbursement", "medical_expense"],
+                            note=out_note,
+                        )
+                    ],
+                )
+            )
+            plan.items.append(
+                ClassifyItemInput(
+                    tx_id=UUID(iid),
+                    allocations=[
+                        AllocationInput(
+                            amount=Decimal(str(it["amount"])),
+                            flow_type=FlowType.REFUND_OFFSET,
+                            category_id=health_cat_id,
+                            transfer_group_id=grp,
+                            tags=["static_matcher", "pkv_reimbursement"],
+                            note=in_note,
+                        )
+                    ],
+                )
+            )
+            plan.stage_counts["refunds"] += 2
+            if len(plan.samples_by_stage["refunds"]) < sample_limit:
+                plan.samples_by_stage["refunds"].append(
+                    _sample_entry(ot, reason=out_note, flow_type="expense")
+                )
+
+    # --- Stage 4.5: Deterministic Single-Item Amazon Receipt Classification ---
+    if "amazon_evidence" in stages and evidence_by_tx_id:
+        cats_map = category_ids_by_slug or {}
+        for tx in unclassified_txs:
+            tid = str(tx["id"])
+            if tid in claimed_ids:
+                continue
+            amt = Decimal(str(tx["amount"]))
+            if amt >= 0:
+                continue
+            if not _AMAZON_TX_RE.search(_full_text(tx)):
+                continue
+            emails = evidence_by_tx_id.get(tid)
+            if not emails:
+                continue
+            extracted = _extract_single_amazon_item(tx, emails)
+            if extracted is None:
+                continue
+            item_title, ev_keys, order_id = extracted
+            cat_slug = _classify_amazon_item(item_title)
+            if cat_slug is None:
+                continue
+            claimed_ids.add(tid)
+            cat_uuid = cats_map.get(cat_slug)
+            order_suffix = f" [{order_id}]" if order_id else ""
+            note = f"Amazon receipt: {item_title[:110]}{order_suffix}"
+            plan.items.append(
+                ClassifyItemInput(
+                    tx_id=UUID(tid),
+                    allocations=[
+                        AllocationInput(
+                            amount=amt,
+                            flow_type=FlowType.EXPENSE,
+                            category_id=cat_uuid,
+                            evidence_keys=ev_keys[:10],
+                            tags=["static_matcher", "amazon_receipt"],
+                            note=note,
+                        )
+                    ],
+                )
+            )
+            plan.stage_counts["amazon_evidence"] += 1
+            if len(plan.samples_by_stage["amazon_evidence"]) < sample_limit:
+                plan.samples_by_stage["amazon_evidence"].append(
+                    _sample_entry(tx, reason=f"{cat_slug}: {item_title[:55]}", flow_type="expense")
+                )
+
+    # --- Stage 5: Priority-Ordered Static Classification Rules ---
     if "rules" in stages and rules:
         compiled: list[
             tuple[
@@ -1037,9 +1478,14 @@ def build_static_match_plan(
             ccy = str(tx.get("currency") or "EUR").strip().upper()
             aid = str(tx["account_id"])
             acct = acct_by_id.get(aid, {})
-            cp_txt = f"{tx.get('counterparty_name') or ''} {tx.get('merchant_raw') or ''}".strip()
+            eff_cp, unwrapped = extract_effective_counterparty(
+                tx.get("counterparty_name"), tx.get("merchant_raw"), tx.get("description")
+            )
+            raw_cp = f"{tx.get('counterparty_name') or ''} {tx.get('merchant_raw') or ''}".strip()
+            cp_txt = f"{eff_cp} {raw_cp}".strip() if unwrapped else raw_cp
             desc_txt = str(tx.get("description") or "")
-            full_txt = _full_text(tx)
+            raw_full = _full_text(tx)
+            full_txt = f"{eff_cp} {raw_full}".strip() if unwrapped else raw_full
 
             for r, cp_re, desc_re, full_re in compiled:
                 if r.get("account_id") and str(r["account_id"]) != aid:

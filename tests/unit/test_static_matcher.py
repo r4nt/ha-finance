@@ -223,14 +223,14 @@ def test_static_matcher_all_four_stages_and_false_positive_guard() -> None:
         "transfers": 2,
         "paypal_passthrough": 1,
         "fx_wires": 2,
-        "rules": 2,
+        "rules": 3,
     }
     # Visa pair linked via shared transfer_group_id
     assert by_id[tx_visa_out].flow_type == FlowType.TRANSFER_INTERNAL
     assert by_id[tx_visa_out].transfer_group_id == by_id[tx_visa_in].transfer_group_id
-    # PayPal bank leg marked transfer_internal; real PayPal tx stays unclassified for rules
+    # PayPal bank leg -> transfer_internal; real PayPal tx -> expense via starter rule
     assert by_id[tx_pp_bank].flow_type == FlowType.TRANSFER_INTERNAL
-    assert tx_pp_real not in by_id
+    assert by_id[tx_pp_real].flow_type == FlowType.EXPENSE
     # FX wire pair linked
     assert by_id[tx_wire_usd].flow_type == FlowType.TRANSFER_INTERNAL
     assert by_id[tx_wire_usd].transfer_group_id == by_id[tx_wire_eur].transfer_group_id
@@ -737,7 +737,7 @@ def test_static_matcher_same_account_refunds_and_false_positive_guards() -> None
             "counterparty_name": "AMAZON PAYMENTS EUROPE S.C.A.",
             "description": "301-9999999-8888888 AMZN Mktp DE",
         },
-        # 8. FP: Doctor bill vs Health Insurance reimbursement
+        # 8. Option 4A: Medical bill -> Private Health Insurance (PKV) reimbursement (SEPA-wrapped)
         {
             "id": tx_fp_doc_out,
             "account_id": acct_giro,
@@ -755,8 +755,8 @@ def test_static_matcher_same_account_refunds_and_false_positive_guards() -> None
             "booked_at": datetime(2026, 8, 10, tzinfo=UTC),
             "amount": Decimal("337.30"),
             "currency": "EUR",
-            "counterparty_name": "Private Health Insurance AG",
-            "description": "Leistungsabrechnung vom 09.08.2026",
+            "counterparty_name": "PRIVATE KRANKEN 12.345/999 LEISTUN",
+            "description": "GSABRECHNUNG VOM 09.08.2026",
         },
         # 9. FP: Credit booked BEFORE debit
         {
@@ -802,17 +802,19 @@ def test_static_matcher_same_account_refunds_and_false_positive_guards() -> None
         },
     ]
 
+    cat_health_med = uuid4()
     plan = build_static_match_plan(
         unclassified_txs=unclassified,
         all_paypal_outflows=[],
         accounts=accounts,
         rules=[],
         stages=["refunds"],
+        category_ids_by_slug={"health_medical": cat_health_med},
     )
     by_id = {str(item.tx_id): item.allocations[0] for item in plan.items}
 
-    # 4 exact 1-to-1 pairs (8 txs) + 1 split 2-to-1 pair (3 txs) = 11 txs
-    assert plan.stage_counts == {"refunds": 11}
+    # 4 exact 1-to-1 refunds (8) + 1 split 2-to-1 (3) + 1 PKV 4A pair (2) = 13 txs
+    assert plan.stage_counts == {"refunds": 13}
     for out_id, in_id in [
         (tx_pp_out, tx_pp_in),
         (tx_amz_out, tx_amz_in),
@@ -830,17 +832,262 @@ def test_static_matcher_same_account_refunds_and_false_positive_guards() -> None
         == by_id[tx_split_in2].transfer_group_id
     )
 
+    # Option 4A: Medical bill = EXPENSE, PKV reimbursement = REFUND_OFFSET, same category & group
+    assert by_id[tx_fp_doc_out].flow_type == FlowType.EXPENSE
+    assert by_id[tx_fp_ins_in].flow_type == FlowType.REFUND_OFFSET
+    assert by_id[tx_fp_doc_out].category_id == cat_health_med
+    assert by_id[tx_fp_ins_in].category_id == cat_health_med
+    assert by_id[tx_fp_doc_out].transfer_group_id == by_id[tx_fp_ins_in].transfer_group_id
+
     # All false positives MUST remain unclassified!
     for fp_id in [
         tx_fp_pp_out,
         tx_fp_pp_in,
         tx_fp_amz_out,
         tx_fp_amz_in,
-        tx_fp_doc_out,
-        tx_fp_ins_in,
         tx_fp_rev_in,
         tx_fp_rev_out,
         tx_fp_fam_out,
         tx_fp_fam_in,
     ]:
         assert fp_id not in by_id
+
+
+def test_bidirectional_paypal_passthrough_amazon_evidence_and_sepa_healed_rules() -> None:
+    acct_giro = str(uuid4())
+    acct_visa = str(uuid4())
+    acct_pp = str(uuid4())
+    accounts = [
+        {
+            "id": acct_giro,
+            "alias": "Main Giro",
+            "provider": "enable_banking",
+            "institution_name": "Main Bank",
+            "account_type": "checking",
+            "currency": "EUR",
+        },
+        {
+            "id": acct_visa,
+            "alias": "Main Visa",
+            "provider": "comdirect",
+            "institution_name": "comdirect",
+            "account_type": "credit_card",
+            "currency": "EUR",
+        },
+        {
+            "id": acct_pp,
+            "alias": "PayPal",
+            "provider": "enable_banking",
+            "institution_name": "PayPal",
+            "account_type": "checking",
+            "currency": "EUR",
+        },
+    ]
+
+    cat_groceries = uuid4()
+    cat_shopping = uuid4()
+    cat_subs = uuid4()
+    cat_trades = uuid4()
+    cats = {
+        "groceries_household": cat_groceries,
+        "shopping": cat_shopping,
+        "subscriptions_digital": cat_subs,
+        "investments_trades": cat_trades,
+    }
+
+    # 1. Bidirectional PayPal refund pass-through (+250 on PayPal AND +250 on Visa)
+    tx_pp_refund = str(uuid4())
+    tx_visa_refund = str(uuid4())
+    # 2. Amazon single-item shipment email (plus multi-item order email -> must pick shipment!)
+    tx_amz_single = str(uuid4())
+    # 3. Amazon multi-item shipment ONLY -> MUST stay unclassified for LLM!
+    tx_amz_multi = str(uuid4())
+    # 4. Amazon digital Prime Video email -> subscriptions_digital
+    tx_amz_prime = str(uuid4())
+    # 5. Amazon Order-ID disambiguation across 2 conflicting single-item emails
+    tx_amz_disambig = str(uuid4())
+    # 6. SEPA-wrapped PayPal debit with 27-char wrap split ('Knuspr .de') -> everyday starter rule
+    tx_sepa_groceries = str(uuid4())
+    # 7. Trade Republic Limit-Buy-Order & IPO Zuteilung -> securities trades starter rule
+    tx_tr_limit = str(uuid4())
+    tx_tr_ipo = str(uuid4())
+
+    unclassified = [
+        {
+            "id": tx_pp_refund,
+            "account_id": acct_pp,
+            "account_alias": "PayPal",
+            "booked_at": datetime(2026, 3, 8, tzinfo=UTC),
+            "amount": Decimal("250.00"),
+            "currency": "EUR",
+            "counterparty_name": "TRAVELPORT.DE",
+            "description": "Refund",
+        },
+        {
+            "id": tx_visa_refund,
+            "account_id": acct_visa,
+            "account_alias": "Main Visa",
+            "booked_at": datetime(2026, 3, 9, tzinfo=UTC),
+            "amount": Decimal("250.00"),
+            "currency": "EUR",
+            "counterparty_name": "PAYPAL TRAVELPORT.COM",
+            "description": "PAYPAL TRAVELPORT.COM",
+        },
+        {
+            "id": tx_amz_single,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 11, 24, tzinfo=UTC),
+            "amount": Decimal("-14.33"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON EU S.A R.L.",
+            "description": "304-1111111-2222222 Amazon.de",
+        },
+        {
+            "id": tx_amz_multi,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 11, 24, tzinfo=UTC),
+            "amount": Decimal("-42.49"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON EU S.A R.L.",
+            "description": "304-3333333-4444444 Amazon.de",
+        },
+        {
+            "id": tx_amz_prime,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 10, 27, tzinfo=UTC),
+            "amount": Decimal("-6.99"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON DIGITAL",
+            "description": "AMZN Digital DE",
+        },
+        {
+            "id": tx_amz_disambig,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 11, 6, tzinfo=UTC),
+            "amount": Decimal("-10.99"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON PAYMENTS EUROPE S.C.A.",
+            "description": "304-5555555-6666666 AMZN Mktp DE",
+        },
+        {
+            "id": tx_sepa_groceries,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 5, 1, tzinfo=UTC),
+            "amount": Decimal("-89.40"),
+            "currency": "EUR",
+            "counterparty_name": "PayPal Europe S.a.r.l. et Cie S.C.A",
+            "description": (
+                "1012345678/PP.8268.PP/. Knuspr .; de, Ihr Einkauf bei Knuspr .de End-to-End-Ref."
+            ),
+        },
+        {
+            "id": tx_tr_limit,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 5, 2, tzinfo=UTC),
+            "amount": Decimal("-5000.00"),
+            "currency": "EUR",
+            "counterparty_name": "Global ETF EUR",
+            "description": "Global ETF EUR — Limit-Buy-Order",
+        },
+        {
+            "id": tx_tr_ipo,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 5, 3, tzinfo=UTC),
+            "amount": Decimal("-300.00"),
+            "currency": "EUR",
+            "counterparty_name": "Tech Corp",
+            "description": "Tech Corp — IPO Zuteilung",
+        },
+    ]
+
+    evidence_by_tx_id = {
+        tx_amz_single: [
+            {
+                "evidence_key": "gmail:ev1",
+                "subject": "Bestellt: „USB-C Ladegerät“ und 1 mehr Artikel",
+                "snippet": "",
+                "text_body": "",
+            },
+            {
+                "evidence_key": "gmail:ev2",
+                "subject": "Versendet: „Bio Espresso Crema Bohnen 1kg...“",
+                "snippet": "",
+                "text_body": "",
+            },
+        ],
+        tx_amz_multi: [
+            {
+                "evidence_key": "gmail:ev3",
+                "subject": "Versendet: „Vitamin D3 Tropfen...“ und 2 weitere Artikel",
+                "snippet": "",
+                "text_body": "",
+            },
+        ],
+        tx_amz_prime: [
+            {
+                "evidence_key": "gmail:ev4",
+                "subject": "Du hast Beispiel-Kanal bei Prime Video gebucht",
+                "snippet": "",
+                "text_body": "",
+            },
+        ],
+        tx_amz_disambig: [
+            {
+                "evidence_key": "gmail:ev5",
+                "subject": "Versendet: „Trockenkehrtücher 50er Pack...“",
+                "snippet": "Bestellung 304-5555555-6666666",
+                "text_body": "",
+            },
+            {
+                "evidence_key": "gmail:ev6",
+                "subject": "Versendet: „LEGO Stadt Feuerwehr...“",
+                "snippet": "Bestellung 304-9999999-0000000",
+                "text_body": "",
+            },
+        ],
+    }
+
+    rules = [
+        {
+            **r,
+            "enabled": True,
+            "category_id": cats.get(str(r.get("category_slug") or "")),
+        }
+        for r in STARTER_RULES
+    ]
+    plan = build_static_match_plan(
+        unclassified_txs=unclassified,
+        all_paypal_outflows=[unclassified[0]],
+        accounts=accounts,
+        rules=rules,
+        stages=["paypal_passthrough", "amazon_evidence", "rules"],
+        category_ids_by_slug=cats,
+        evidence_by_tx_id=evidence_by_tx_id,
+    )
+    by_id = {str(item.tx_id): item.allocations[0] for item in plan.items}
+
+    # 1. Bidirectional PayPal refund pass-through deduplicated on Visa, preserved on PayPal
+    assert by_id[tx_visa_refund].flow_type == FlowType.TRANSFER_INTERNAL
+    assert "paypal_refund_passthrough" in by_id[tx_visa_refund].tags
+    assert tx_pp_refund not in by_id
+
+    # 2-5. Amazon single-item receipts matched, multi-item rejected, Order-ID disambiguated
+    assert by_id[tx_amz_single].category_id == cat_groceries
+    assert by_id[tx_amz_single].evidence_keys == ["gmail:ev2"]
+    assert "Bio Espresso Crema" in (by_id[tx_amz_single].note or "")
+    assert tx_amz_multi not in by_id  # multi-item shipment stays unclassified!
+    assert by_id[tx_amz_prime].category_id == cat_subs
+    assert by_id[tx_amz_disambig].category_id == cat_groceries
+    assert by_id[tx_amz_disambig].evidence_keys == ["gmail:ev5"]
+
+    # 6-7. SEPA-wrapped PayPal groceries & TR Limit-Buy/IPO matched by starter rules
+    assert by_id[tx_sepa_groceries].category_id == cat_groceries
+    assert by_id[tx_tr_limit].category_id == cat_trades
+    assert by_id[tx_tr_ipo].category_id == cat_trades

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -51,6 +52,29 @@ from app.ledger.static_matcher import (
     FxLookup,
     build_static_match_plan,
 )
+
+EvidenceLookup = Callable[[list[str]], list[dict[str, Any]]]
+
+
+def _resolve_evidence_by_tx_id(
+    ev_links: list[dict[str, Any]],
+    evidence_lookup: EvidenceLookup | None,
+) -> dict[str, list[dict[str, Any]]]:
+    if not ev_links or evidence_lookup is None:
+        return {}
+    all_keys = list(
+        dict.fromkeys(str(r["evidence_key"]) for r in ev_links if r.get("evidence_key"))
+    )
+    if not all_keys:
+        return {}
+    items = evidence_lookup(all_keys)
+    by_key = {str(it["evidence_key"]): it for it in items if it.get("evidence_key")}
+    by_tx: dict[str, list[dict[str, Any]]] = {}
+    for link in ev_links:
+        item = by_key.get(str(link["evidence_key"]))
+        if item is not None:
+            by_tx.setdefault(str(link["transaction_id"]), []).append(item)
+    return by_tx
 
 
 def _serialize_value(val: Any) -> Any:
@@ -1417,7 +1441,11 @@ class IngestorRepository:
             return row is not None
 
     async def run_static_matcher_ui(
-        self, req: StaticMatchRunRequest, *, fx_lookup: FxLookup | None = None
+        self,
+        req: StaticMatchRunRequest,
+        *,
+        fx_lookup: FxLookup | None = None,
+        evidence_lookup: EvidenceLookup | None = None,
     ) -> dict[str, Any]:
         """Preview or atomically apply deterministic static matching with full audit rollback."""
         async with self._pools.ingestor_conn() as conn:
@@ -1454,7 +1482,7 @@ class IngestorRepository:
                        t.description, t.merchant_raw
                 FROM finance.transactions t
                 JOIN finance.accounts a ON a.id = t.account_id
-                WHERE a.is_tracked = true AND t.amount < 0
+                WHERE a.is_tracked = true AND t.amount <> 0
                   AND (a.institution_name ILIKE '%paypal%' OR a.alias ILIKE '%paypal%')
                 """,
             )
@@ -1470,13 +1498,43 @@ class IngestorRepository:
                 ORDER BY priority ASC, slug ASC
                 """,
             )
+            cat_rows = await _fetchall(
+                conn,
+                "SELECT id, slug FROM finance.categories WHERE is_archived = false",
+            )
+            ev_links = (
+                await _fetchall(
+                    conn,
+                    """
+                    SELECT el.transaction_id, el.evidence_key
+                    FROM finance.evidence_links el
+                    JOIN finance.transactions t ON t.id = el.transaction_id
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND NOT EXISTS (
+                          SELECT 1 FROM finance.transaction_allocations al
+                          WHERE al.transaction_id = t.id
+                      )
+                    """,
+                )
+                if "amazon_evidence" in req.stages and evidence_lookup is not None
+                else []
+            )
+
+        category_ids_by_slug = {str(r["slug"]): UUID(str(r["id"])) for r in cat_rows}
+        evidence_by_tx_id = _resolve_evidence_by_tx_id([dict(r) for r in ev_links], evidence_lookup)
 
         effective_rules = [dict(r) for r in rules]
         if req.dry_run and req.include_starter_rules:
             existing_slugs = {str(r["slug"]) for r in effective_rules}
             for sr in STARTER_RULES:
                 if sr["slug"] not in existing_slugs:
-                    effective_rules.append({**sr, "enabled": True, "category_id": None})
+                    sr_cat = (
+                        category_ids_by_slug.get(str(sr["category_slug"]))
+                        if sr.get("category_slug")
+                        else None
+                    )
+                    effective_rules.append({**sr, "enabled": True, "category_id": sr_cat})
             effective_rules.sort(key=lambda r: (int(r.get("priority", 100)), str(r["slug"])))
 
         plan = build_static_match_plan(
@@ -1487,6 +1545,8 @@ class IngestorRepository:
             stages=req.stages,
             days_window=req.days_window,
             fx_lookup=fx_lookup,
+            category_ids_by_slug=category_ids_by_slug,
+            evidence_by_tx_id=evidence_by_tx_id,
             sample_limit=req.sample_limit,
         )
         summary = plan.to_summary_dict()
@@ -3093,6 +3153,7 @@ class AgentRepository:
         req: StaticMatchRunRequest,
         *,
         fx_lookup: FxLookup | None = None,
+        evidence_lookup: EvidenceLookup | None = None,
         actor: str = "agent_static_matcher",
     ) -> dict[str, Any]:
         """Run deterministic static matching using restricted agent_conn with full audit trail."""
@@ -3129,7 +3190,7 @@ class AgentRepository:
                        t.description, t.merchant_raw
                 FROM finance.transactions t
                 JOIN finance.accounts a ON a.id = t.account_id
-                WHERE a.is_tracked = true AND t.amount < 0
+                WHERE a.is_tracked = true AND t.amount <> 0
                   AND (a.institution_name ILIKE '%paypal%' OR a.alias ILIKE '%paypal%')
                 """,
             )
@@ -3145,13 +3206,43 @@ class AgentRepository:
                 ORDER BY priority ASC, slug ASC
                 """,
             )
+            cat_rows = await _fetchall(
+                conn,
+                "SELECT id, slug FROM finance.categories WHERE is_archived = false",
+            )
+            ev_links = (
+                await _fetchall(
+                    conn,
+                    """
+                    SELECT el.transaction_id, el.evidence_key
+                    FROM finance.evidence_links el
+                    JOIN finance.transactions t ON t.id = el.transaction_id
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND NOT EXISTS (
+                          SELECT 1 FROM finance.transaction_allocations al
+                          WHERE al.transaction_id = t.id
+                      )
+                    """,
+                )
+                if "amazon_evidence" in req.stages and evidence_lookup is not None
+                else []
+            )
+
+        category_ids_by_slug = {str(r["slug"]): UUID(str(r["id"])) for r in cat_rows}
+        evidence_by_tx_id = _resolve_evidence_by_tx_id([dict(r) for r in ev_links], evidence_lookup)
 
         effective_rules = [dict(r) for r in rules]
         if req.dry_run and req.include_starter_rules:
             existing_slugs = {str(r["slug"]) for r in effective_rules}
             for sr in STARTER_RULES:
                 if sr["slug"] not in existing_slugs:
-                    effective_rules.append({**sr, "enabled": True, "category_id": None})
+                    sr_cat = (
+                        category_ids_by_slug.get(str(sr["category_slug"]))
+                        if sr.get("category_slug")
+                        else None
+                    )
+                    effective_rules.append({**sr, "enabled": True, "category_id": sr_cat})
             effective_rules.sort(key=lambda r: (int(r.get("priority", 100)), str(r["slug"])))
 
         plan = build_static_match_plan(
@@ -3162,6 +3253,8 @@ class AgentRepository:
             stages=req.stages,
             days_window=req.days_window,
             fx_lookup=fx_lookup,
+            category_ids_by_slug=category_ids_by_slug,
+            evidence_by_tx_id=evidence_by_tx_id,
             sample_limit=req.sample_limit,
         )
         summary = plan.to_summary_dict()

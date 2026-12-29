@@ -19,10 +19,11 @@ Always run deterministic accounting matching before classifying individual rows:
 2. `seed_starter_rules(dry_run=False)` — idempotently creates the starter category tree (including `Vacation & Travel` subcategories) and built-in German/EU + brokerage accounting rules.
 3. `run_static_matcher(dry_run=True)` → review stage counts & samples → `run_static_matcher(dry_run=False)`:
    - **Stage 1 (`transfers`):** 1-to-1 opposite-sign internal transfers & monthly Visa settlements.
-   - **Stage 2 (`paypal_passthrough`):** Deduplicates bank PayPal funding legs against tracked PayPal merchant purchases so nothing is double-counted.
+   - **Stage 2 (`paypal_passthrough`):** Bidirectionally deduplicates bank/card PayPal funding debits and PayPal refund pass-through credits against tracked PayPal transactions so nothing is double-counted.
    - **Stage 3 (`fx_wires`):** Pairs non-EUR brokerage wire outflows (e.g. Schwab USD) with EUR checking inflows using ECB daily FX.
-   - **Stage 4 (`refunds`):** Pairs same-account exact 1-to-1 and unambiguous 2-to-1 split refunds, Amazon order-ID returns, PayPal inner-merchant refunds, and same-day bank `Storno` reversals as `refund_offset` (net €0.00).
-   - **Stage 5 (`rules`):** Priority-ordered static rules for salary, Kindergeld/Elterngeld, tax refunds, dividends/interest, securities trades, capital gains tax, bank fees, and user/agent-promoted recurring merchants.
+   - **Stage 4 (`refunds`):** Pairs same-account exact 1-to-1 and unambiguous 2-to-1 split refunds, Amazon order-ID returns, PayPal inner-merchant refunds, same-day bank `Storno` reversals, and exact 1-to-1 medical bill → health insurance (PKV) reimbursements (expense + `refund_offset` under `Doctors, Pharmacy & Medical`).
+   - **Stage 5 (`amazon_evidence`):** Classifies single-item Amazon orders deterministically using already-linked Gmail shipment/order receipts (multi-item orders stay unclassified for receipt splitting).
+   - **Stage 6 (`rules`):** Priority-ordered static rules (matched against PayPal-unwrapped, SEPA-healed merchant names) for salary, Kindergeld/Elterngeld, tax refunds, dividends/interest, securities trades, capital gains tax, bank fees, generic German/EU everyday merchants, and custom rules.
 
 Every run logs a single atomic batch in `finance.classification_audit` with one-click rollback in the Ingress UI (`/agent`).
 

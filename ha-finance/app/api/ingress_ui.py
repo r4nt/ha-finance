@@ -1070,6 +1070,9 @@ def create_ingress_app(
             dry_run_report = await ingestor_repo.run_static_matcher_ui(
                 StaticMatchRunRequest(dry_run=True, sample_limit=20),
                 fx_lookup=active_fx_store.lookup_rate,
+                evidence_lookup=lambda keys: kv_store.get_many(
+                    [k for k in keys if k.startswith("gmail:")], source_type="gmail_receipt"
+                ),
             )
         return templates.TemplateResponse(
             request,
@@ -1109,6 +1112,7 @@ def create_ingress_app(
         stage_paypal: str | None = Form(default=None),
         stage_fx_wires: str | None = Form(default=None),
         stage_refunds: str | None = Form(default=None),
+        stage_amazon_evidence: str | None = Form(default=None),
         stage_rules: str | None = Form(default=None),
     ) -> RedirectResponse:
         stages: list[StaticStage] = []
@@ -1120,10 +1124,19 @@ def create_ingress_app(
             stages.append("fx_wires")
         if stage_refunds:
             stages.append("refunds")
+        if stage_amazon_evidence:
+            stages.append("amazon_evidence")
         if stage_rules:
             stages.append("rules")
         if not stages:
-            stages = ["transfers", "paypal_passthrough", "fx_wires", "refunds", "rules"]
+            stages = [
+                "transfers",
+                "paypal_passthrough",
+                "fx_wires",
+                "refunds",
+                "amazon_evidence",
+                "rules",
+            ]
         if mode == "preview":
             return ingress_redirect(request, "/rules?preview=1")
         with contextlib.suppress(FxRateError):
@@ -1135,6 +1148,9 @@ def create_ingress_app(
                 dry_run=False,
             ),
             fx_lookup=active_fx_store.lookup_rate,
+            evidence_lookup=lambda keys: kv_store.get_many(
+                [k for k in keys if k.startswith("gmail:")], source_type="gmail_receipt"
+            ),
         )
         matched = int(res["matched_transactions"])
         if matched == 0:
