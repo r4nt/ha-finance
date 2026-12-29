@@ -62,6 +62,7 @@ from app.evidence.kv_store import EvidenceKVStore
 from app.fx.bundesbank import SUPPORTED_FX_CURRENCIES, BundesbankFxStore, FxRateError
 from app.ledger.fifo import FifoLedgerReport, compute_fifo_ledger
 from app.ledger.irr import IrrVsFifoReport, IrrVsFifoRow, compute_irr_vs_fifo
+from app.ledger.spending import compute_spending_analytics
 from app.ledger.tax_pdf import render_anlage_kap_pdf
 from app.ledger.trips import ClusterBy, YearMode, compute_trip_analytics
 from app.scheduler.runner import SyncOrchestrator
@@ -604,6 +605,35 @@ def create_ingress_app(
             else:
                 cash_accounts.append(a)
 
+        def _acct_val_eur(acct: dict[str, Any], *, use_portfolio: bool = False) -> Decimal:
+            raw = (
+                acct.get("portfolio_value")
+                if use_portfolio and acct.get("portfolio_value") is not None
+                else acct.get("latest_balance")
+            )
+            if raw is None:
+                return Decimal("-999999999")
+            val = Decimal(str(raw))
+            ccy = str(
+                (acct.get("portfolio_currency") if use_portfolio else acct.get("balance_currency"))
+                or acct.get("currency")
+                or "EUR"
+            ).upper()
+            if (
+                ccy != "EUR"
+                and ccy in SUPPORTED_FX_CURRENCIES
+                and active_fx_store.get_cache_info(ccy)
+            ):
+                with contextlib.suppress(FxRateError):
+                    rate, _ = active_fx_store.lookup_rate(ccy, date.today())
+                    if rate > 0:
+                        val = val / rate
+            return val
+
+        cash_accounts.sort(key=lambda a: _acct_val_eur(a), reverse=True)
+        card_accounts.sort(key=lambda a: abs(_acct_val_eur(a)), reverse=True)
+        brokerage_accounts.sort(key=lambda a: _acct_val_eur(a, use_portfolio=True), reverse=True)
+
         needs_attention_count = sum(
             1 for st in auth_statuses if st.state not in {AuthState.OK, AuthState.NOT_CONFIGURED}
         )
@@ -790,6 +820,7 @@ def create_ingress_app(
                     has_all_eur = False
             if mv is not None and has_all_eur:
                 mv_eur = mv / rate
+                p["_sort_mv_eur"] = mv_eur
                 total_mv_eur += mv_eur
                 if cb is not None and cb > 0:
                     total_cb_eur += cb / rate
@@ -801,6 +832,13 @@ def create_ingress_app(
                         "value_eur": mv_eur,
                     }
                 )
+            else:
+                p["_sort_mv_eur"] = mv if mv is not None else Decimal("-1")
+
+        positions.sort(
+            key=lambda p: (Decimal(str(p.get("_sort_mv_eur") or "-1")), str(p.get("name") or "")),
+            reverse=True,
+        )
 
         allocation_bar: list[dict[str, Any]] = []
         if has_all_eur and total_mv_eur > 0 and alloc_items:
@@ -943,6 +981,41 @@ def create_ingress_app(
             },
         )
 
+    @app.get("/spending", response_class=HTMLResponse)
+    async def spending_page(
+        request: Request,
+        year: str | None = None,
+        msg: str | None = None,
+        err: str | None = None,
+    ) -> HTMLResponse:
+        sel_year: int | None = None
+        if year and year.strip().isdigit():
+            y_val = int(year.strip())
+            if 1990 <= y_val <= 2100:
+                sel_year = y_val
+        with contextlib.suppress(FxRateError):
+            await active_fx_store.ensure_loaded("USD", max_needed_date=date.today())
+        inputs = await ingestor_repo.get_spending_analytics_inputs()
+        analytics = compute_spending_analytics(
+            categories=inputs["categories"],
+            allocations=inputs["allocations"],
+            unclassified=inputs["unclassified"],
+            fx_lookup=active_fx_store.lookup_rate,
+            filter_year=sel_year,
+            top_unclassified_limit=100,
+        )
+        return templates.TemplateResponse(
+            request,
+            "spending.html",
+            {
+                "base": _base_path(request),
+                "page": "spending",
+                "analytics": analytics,
+                "msg": clean_banner(msg),
+                "err": clean_banner(err),
+            },
+        )
+
     @app.get("/vacations", response_class=HTMLResponse)
     async def vacations_page(
         request: Request,
@@ -1070,7 +1143,20 @@ def create_ingress_app(
         rules = await ingestor_repo.list_rules_ui()
         categories = await ingestor_repo.list_categories_ui()
         unclassified_count = await ingestor_repo.get_unclassified_count()
-        unlinked_amazon_count = len(await ingestor_repo.get_unlinked_amazon_order_txs(limit=2000))
+
+        def _lookup_all_evidence(keys: list[str]) -> list[dict[str, Any]]:
+            g_keys = [k for k in keys if k.startswith("gmail:")]
+            a_keys = [k for k in keys if k.startswith("amazon_csv:")]
+            items_out: list[dict[str, Any]] = []
+            if g_keys:
+                items_out.extend(kv_store.get_many(g_keys, source_type="gmail_receipt"))
+            if a_keys:
+                items_out.extend(kv_store.get_many(a_keys, source_type="amazon_order_csv"))
+            return items_out
+
+        unlinked_amazon_count = len(
+            await ingestor_repo.get_unlinked_amazon_order_txs(limit=2000)
+        ) + len(await ingestor_repo.get_unlinked_amazon_card_txs(limit=2000))
         accounts = (await ingestor_repo.get_dashboard_summary()).get("accounts") or []
         dry_run_report: dict[str, Any] | None = None
         if preview in {"1", "true", "yes"}:
@@ -1079,9 +1165,7 @@ def create_ingress_app(
             dry_run_report = await ingestor_repo.run_static_matcher_ui(
                 StaticMatchRunRequest(dry_run=True, sample_limit=20),
                 fx_lookup=active_fx_store.lookup_rate,
-                evidence_lookup=lambda keys: kv_store.get_many(
-                    [k for k in keys if k.startswith("gmail:")], source_type="gmail_receipt"
-                ),
+                evidence_lookup=_lookup_all_evidence,
             )
         return templates.TemplateResponse(
             request,
@@ -1094,6 +1178,8 @@ def create_ingress_app(
                 "accounts": accounts,
                 "unclassified_count": unclassified_count,
                 "unlinked_amazon_count": unlinked_amazon_count,
+                "bg_job": orchestrator.get_background_job_status(),
+                "auto_refresh": orchestrator.is_sync_running,
                 "dry_run_report": dry_run_report,
                 "flow_types": [ft.value for ft in FlowType],
                 "msg": clean_banner(msg),
@@ -1115,7 +1201,9 @@ def create_ingress_app(
 
     @app.post("/rules/backfill-amazon-receipts")
     async def backfill_amazon_receipts_route(request: Request) -> RedirectResponse:
-        started = orchestrator.trigger_amazon_receipt_backfill(max_orders=640)
+        started = orchestrator.trigger_amazon_receipt_backfill(
+            max_orders=640, include_date_amount=True
+        )
         if not started:
             return ingress_redirect(
                 request,
@@ -1126,8 +1214,39 @@ def create_ingress_app(
             request,
             "/rules",
             msg=(
-                "Started batched Gmail Amazon Order-ID receipt backfill in the background. "
-                "Refresh Preview Matches in ~20s to classify newly linked single-item orders."
+                "Started paced Gmail Amazon receipt backfill (Order IDs + card date/amount) "
+                "in the background. Refresh Preview Matches shortly."
+            ),
+        )
+
+    @app.post("/rules/import-amazon-csv")
+    async def import_amazon_csv_route(
+        request: Request,
+        amazon_file: Annotated[UploadFile, File()],
+        account_alias: str = Form(default="amazon_gdpr"),
+    ) -> RedirectResponse:
+        max_bytes = 25 * 1024 * 1024
+        raw = await amazon_file.read(max_bytes + 1)
+        if not raw or len(raw) > max_bytes:
+            return ingress_redirect(
+                request, "/rules", err="Amazon CSV/ZIP file must be between 1B and 25MiB."
+            )
+        try:
+            res = await orchestrator.import_amazon_gdpr_orders(
+                raw,
+                filename=amazon_file.filename or "Retail.OrderHistory.1.csv",
+                account_alias=account_alias,
+            )
+        except Exception as exc:
+            return ingress_redirect(request, "/rules", err=f"Amazon GDPR import failed: {exc}")
+        return ingress_redirect(
+            request,
+            "/rules",
+            msg=(
+                f"Imported {res['orders_parsed']:,} Amazon orders ({res['items_parsed']:,} items): "
+                f"matched {res['transactions_matched']:,} txs "
+                f"(Order-ID={res['matched_by_order_id']}, "
+                f"Amount+Date={res['matched_by_amount_date']})."
             ),
         )
 
@@ -1176,8 +1295,14 @@ def create_ingress_app(
                 dry_run=False,
             ),
             fx_lookup=active_fx_store.lookup_rate,
-            evidence_lookup=lambda keys: kv_store.get_many(
-                [k for k in keys if k.startswith("gmail:")], source_type="gmail_receipt"
+            evidence_lookup=lambda keys: (
+                kv_store.get_many(
+                    [k for k in keys if k.startswith("gmail:")], source_type="gmail_receipt"
+                )
+                + kv_store.get_many(
+                    [k for k in keys if k.startswith("amazon_csv:")],
+                    source_type="amazon_order_csv",
+                )
             ),
         )
         matched = int(res["matched_transactions"])
@@ -1298,7 +1423,10 @@ def create_ingress_app(
         if tx is None:
             raise HTTPException(status_code=404, detail="Transaction not found")
         gmail_keys = [k for k in tx["evidence_keys"] if k.startswith("gmail:")]
-        raw_items = kv_store.get_many(gmail_keys, source_type="gmail_receipt")
+        amz_keys = [k for k in tx["evidence_keys"] if k.startswith("amazon_csv:")]
+        raw_items = kv_store.get_many(gmail_keys, source_type="gmail_receipt") + kv_store.get_many(
+            amz_keys, source_type="amazon_order_csv"
+        )
         evidence_items = []
         for item in raw_items:
             msg_id = str(item.get("gmail_message_id") or "")
@@ -1753,19 +1881,31 @@ def create_ingress_app(
             if sel_year is None and not expand_all and total_matching_entries > 100:
                 filtered_entries = filtered_entries[:100]
                 entries_truncated = True
-            filtered_open = [
-                p
-                for p in report.open_positions
-                if (not sel_acct or p.account_id == sel_acct)
-                and (not sel_sec or p.security_key == sel_sec)
-            ]
-            filtered_annual = [
-                a
-                for a in report.annual_summary
-                if (not sel_acct or a.account_id == sel_acct)
-                and (sel_year is None or a.tax_year == sel_year)
-                and (not sel_sec or a.security_key == sel_sec)
-            ]
+            filtered_open = sorted(
+                [
+                    p
+                    for p in report.open_positions
+                    if (not sel_acct or p.account_id == sel_acct)
+                    and (not sel_sec or p.security_key == sel_sec)
+                ],
+                key=lambda p: (
+                    p.cost_basis_eur,
+                    p.broker_market_value or Decimal("0"),
+                    p.security_key,
+                ),
+                reverse=True,
+            )
+            filtered_annual = sorted(
+                [
+                    a
+                    for a in report.annual_summary
+                    if (not sel_acct or a.account_id == sel_acct)
+                    and (sel_year is None or a.tax_year == sel_year)
+                    and (not sel_sec or a.security_key == sel_sec)
+                ],
+                key=lambda a: (a.tax_year, abs(a.gain_loss_eur)),
+                reverse=True,
+            )
             filtered_totals = [
                 t
                 for t in report.annual_totals_eur
@@ -1790,17 +1930,25 @@ def create_ingress_app(
         irr_rows: list[IrrVsFifoRow] = []
         if report is not None:
             irr_report = compute_irr_vs_fifo(report, fx_lookup=active_fx_store.lookup_rate)
-            sec_filtered = [
-                r
-                for r in irr_report.by_security
-                if (not sel_acct or r.account_id == sel_acct)
-                and (not sel_sec or r.security_key == sel_sec)
-            ]
-            acct_filtered = [
-                r
-                for r in irr_report.by_account
-                if (not sel_acct or r.account_id == sel_acct) and not sel_sec
-            ]
+            sec_filtered = sorted(
+                [
+                    r
+                    for r in irr_report.by_security
+                    if (not sel_acct or r.account_id == sel_acct)
+                    and (not sel_sec or r.security_key == sel_sec)
+                ],
+                key=lambda r: (r.current_value_eur, r.total_invested_eur),
+                reverse=True,
+            )
+            acct_filtered = sorted(
+                [
+                    r
+                    for r in irr_report.by_account
+                    if (not sel_acct or r.account_id == sel_acct) and not sel_sec
+                ],
+                key=lambda r: (r.current_value_eur, r.total_invested_eur),
+                reverse=True,
+            )
             irr_rows = sec_filtered + acct_filtered
             if irr_report.portfolio is not None and not sel_acct and not sel_sec:
                 irr_rows.append(irr_report.portfolio)

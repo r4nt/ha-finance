@@ -643,7 +643,7 @@ class IngestorRepository:
             rows = await _fetchall(
                 conn,
                 """
-                SELECT t.id, t.booked_at, t.amount, t.currency,
+                SELECT t.id, t.booked_at, t.value_date, t.amount, t.currency,
                        t.counterparty_name, t.description
                 FROM finance.transactions t
                 JOIN finance.accounts a ON a.id = t.account_id
@@ -656,14 +656,122 @@ class IngestorRepository:
                       SELECT 1 FROM finance.evidence_links el
                       WHERE el.transaction_id = t.id
                   )
-                  AND (t.description ~ '\\d{3}-\\d{7}-\\d{7}'
-                       OR t.counterparty_name ~ '\\d{3}-\\d{7}-\\d{7}')
+                  AND (t.description ~* '(?:\\d{3}|D\\d{2})-\\d{7}-\\d{7}'
+                       OR t.counterparty_name ~* '(?:\\d{3}|D\\d{2})-\\d{7}-\\d{7}')
                 ORDER BY t.booked_at DESC, t.id ASC
                 LIMIT %s
                 """,
                 (capped,),
             )
         return [dict(r) for r in rows]
+
+    async def get_unlinked_amazon_card_txs(self, *, limit: int = 600) -> list[dict[str, Any]]:
+        """Return unclassified Amazon outflows without Order ID and without linked evidence."""
+        capped = max(1, min(limit, 3000))
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.booked_at, t.value_date, t.amount, t.currency,
+                       t.counterparty_name, t.description
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND t.amount < 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.evidence_links el
+                      WHERE el.transaction_id = t.id
+                  )
+                  AND (t.counterparty_name ~* '(amazon|amzn)'
+                       OR t.description ~* '(amazon|amzn)')
+                  AND NOT (t.description ~* '(?:\\d{3}|D\\d{2})-\\d{7}-\\d{7}'
+                           OR t.counterparty_name ~* '(?:\\d{3}|D\\d{2})-\\d{7}-\\d{7}')
+                ORDER BY t.booked_at DESC, t.id ASC
+                LIMIT %s
+                """,
+                (capped,),
+            )
+        return [dict(r) for r in rows]
+
+    async def get_all_amazon_transactions(self, *, limit: int = 5000) -> list[dict[str, Any]]:
+        """Return tracked Amazon transactions for Amazon GDPR CSV/ZIP evidence matching."""
+        capped = max(1, min(limit, 10000))
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.booked_at, t.value_date, t.amount, t.currency,
+                       t.counterparty_name, t.merchant_raw, t.description
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND (t.counterparty_name ~* '(amazon|amzn)'
+                       OR t.description ~* '(amazon|amzn)')
+                ORDER BY t.booked_at DESC, t.id ASC
+                LIMIT %s
+                """,
+                (capped,),
+            )
+        return [dict(r) for r in rows]
+
+    async def get_spending_analytics_inputs(self) -> dict[str, Any]:
+        """Fetch tracked transactions, allocations, and categories for /spending analytics."""
+        async with self._pools.ingestor_conn() as conn:
+            categories = await _fetchall(
+                conn,
+                """
+                WITH RECURSIVE cat_paths AS (
+                    SELECT id, slug, name, parent_id, id AS root_id, name AS root_name,
+                           slug AS root_slug, 0 AS depth
+                    FROM finance.categories
+                    WHERE parent_id IS NULL
+                    UNION ALL
+                    SELECT c.id, c.slug, c.name, c.parent_id, cp.root_id, cp.root_name,
+                           cp.root_slug, cp.depth + 1
+                    FROM finance.categories c
+                    JOIN cat_paths cp ON c.parent_id = cp.id
+                )
+                SELECT id, slug, name, parent_id, root_id, root_name, root_slug, depth
+                FROM cat_paths
+                """,
+            )
+            allocations = await _fetchall(
+                conn,
+                """
+                SELECT al.transaction_id, al.amount, al.flow_type, al.category_id,
+                       t.booked_at, t.value_date, t.currency
+                FROM finance.transaction_allocations al
+                JOIN finance.transactions t ON t.id = al.transaction_id
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                """,
+            )
+            unclassified = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.booked_at, t.value_date, t.amount, t.currency,
+                       t.counterparty_name, t.merchant_raw, t.description,
+                       a.alias AS account_alias,
+                       (SELECT COUNT(*) FROM finance.evidence_links el
+                        WHERE el.transaction_id = t.id) AS evidence_count
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                  )
+                """,
+            )
+        return {
+            "categories": [dict(r) for r in categories],
+            "allocations": [dict(r) for r in allocations],
+            "unclassified": [dict(r) for r in unclassified],
+        }
 
     async def list_accounts_by_provider(
         self, provider: str | None = None

@@ -24,10 +24,10 @@ from app.ledger.discovery import extract_effective_counterparty, is_opaque_merch
 
 FxLookup = Callable[[str, date], tuple[Decimal, date]]
 
-_AMAZON_ORDER_ID_RE = re.compile(r"\b\d{3}-\d{7}-\d{7}\b")
+_AMAZON_ORDER_ID_RE = re.compile(r"\b(?:(?:\d{3}|D\d{2})-\d{7}-\d{7})\b", re.IGNORECASE)
 _AMAZON_TX_RE = re.compile(r"(?:\bamazon\b|\bamzn\b)", re.IGNORECASE)
 _AMAZON_SHIP_SUBJ_RE = re.compile(
-    r"(?:Versendet|Shipped|Dispatched|Zugestellt|Delivered|In\s+Zustellung):\s*"
+    r"(?:Versendet|Shipped|Dispatched|Zugestellt|Delivered|In\s+Zustellung|Amazon\s+Order\s+CSV):\s*"
     r"(?:\d+\s*)?[„\"“](.+?)[“\"”](.*)$",
     re.IGNORECASE,
 )
@@ -472,7 +472,7 @@ STARTER_RULES: list[dict[str, Any]] = [
         "direction": "out",
         "full_text_regex": (
             r"(?:netflix(?:\.com)?|spotify|disney\s*\+|disneyplus|sky\s+deutschland|"
-            r"\bdazn\b|\baudible\b|kindle\s+svcs|prime\s+video|amazon\s+prime|amznprime|"
+            r"\bdazn\b|\baudible\b|kindle\s+svcs|pri\s*me\s*video|amazon\s+prime|amznprime|"
             r"headspace|nytimes|new\s+york\s+times|spiegel(?:\s+verlag)?|"
             r"s(?:ue|ü)ddeutsche|zeit\s+online|dpv\s*deutsche|rtl\s*interact|"
             r"\bwaipu\b|\bjoyn\b|crunchyroll|\bgithub\b|cloudflare|\bopenai\b|"

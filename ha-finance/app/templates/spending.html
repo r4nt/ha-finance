@@ -1,0 +1,317 @@
+{% extends "base.html" %}
+{% block title %}Spending &amp; Cashflow{% endblock %}
+{% block content %}
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Spending &amp; Cashflow</h1>
+    <p class="page-subtitle">
+      True income, net spending (after refunds &amp; PKV reimbursements), savings rate, and biggest unclassified items — internal transfers and investments excluded.
+    </p>
+  </div>
+  <div class="page-actions">
+    <form method="get" action="{{ base }}/spending" style="display:flex; gap:0.5rem; align-items:center; margin:0;">
+      <select name="year" onchange="this.form.submit()" aria-label="Filter year" style="width:auto; min-width:130px;">
+        <option value="all" {% if not analytics.selected_year %}selected{% endif %}>All Years</option>
+        {% for yr in analytics.available_years %}
+          <option value="{{ yr }}" {% if analytics.selected_year == yr %}selected{% endif %}>{{ yr }}</option>
+        {% endfor %}
+      </select>
+    </form>
+    <a class="btn btn-secondary btn-flat" href="{{ base }}/transactions?flow_type=real">Real Transactions</a>
+  </div>
+</div>
+
+{# KPI Strip #}
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Income{% if analytics.selected_year %} ({{ analytics.selected_year }}){% endif %}</div>
+    <div class="kpi-value pos">+€{{ analytics.total_income_eur | money }}</div>
+    <div class="kpi-sub">Salary, dividends, interest, benefits</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Net Spending{% if analytics.selected_year %} ({{ analytics.selected_year }}){% endif %}</div>
+    <div class="kpi-value neg">€{{ analytics.total_net_spending_eur | money }}</div>
+    <div class="kpi-sub">
+      Gross €{{ analytics.total_gross_expense_eur | money }} + fees €{{ analytics.total_fees_taxes_eur | money }}
+      {% if analytics.total_refunds_eur != 0 %} − refunds €{{ analytics.total_refunds_eur | money }}{% endif %}
+    </div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Net Savings &amp; Rate</div>
+    <div class="kpi-value {% if analytics.total_savings_eur >= 0 %}pos{% else %}neg{% endif %}">
+      {{ analytics.total_savings_eur | signed_money }} EUR
+    </div>
+    <div class="kpi-sub">
+      {% if analytics.savings_rate_pct is not none %}
+        <strong>{{ analytics.savings_rate_pct }}%</strong> savings rate
+      {% else %}
+        No classified income in range
+      {% endif %}
+      {% if analytics.total_investments_net_eur != 0 %}
+        · Inv: {{ analytics.total_investments_net_eur | signed_money }} EUR
+      {% endif %}
+    </div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Unclassified{% if analytics.selected_year %} ({{ analytics.selected_year }}){% endif %}</div>
+    <div class="kpi-value">{{ "{:,}".format(analytics.unclassified_count) }}</div>
+    <div class="kpi-sub">€{{ analytics.unclassified_abs_eur | money }} gross volume not yet classified</div>
+  </div>
+</div>
+
+<div data-tabs data-default-tab="categories">
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" role="tab" data-tab-target="categories">
+      Categories &amp; Monthly <span class="tab-count">{{ analytics.categories | length }}</span>
+    </button>
+    <button type="button" class="tab-btn" role="tab" data-tab-target="annual">
+      By Year <span class="tab-count">{{ analytics.by_year | length }}</span>
+    </button>
+    <button type="button" class="tab-btn" role="tab" data-tab-target="unclassified">
+      Biggest Unclassified <span class="tab-count">{{ "{:,}".format(analytics.unclassified_count) }}</span>
+    </button>
+  </div>
+
+  {# Tab 1: Categories (sorted highest spend first) & Monthly Trend #}
+  <div data-tab-panel="categories" id="categories">
+    <div class="grid">
+      <div class="card card-flush">
+        <div class="card-head">
+          <h2>Spending by Category (Highest First)</h2>
+          <span class="muted" style="font-size:0.78rem;">EUR equiv., net of refunds</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table-compact">
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th class="num">Txs</th>
+                <th class="num">Share</th>
+                <th class="num">Net Spend</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for cat in analytics.categories %}
+              <tr>
+                <td>
+                  <strong>{{ cat.name }}</strong>
+                  {% if cat.share_pct > 0 %}
+                  <div style="height:5px; border-radius:4px; background:var(--bg-subtle); margin-top:0.25rem; overflow:hidden;">
+                    <div style="height:100%; width:{{ [cat.share_pct, 100] | min }}%; background:var(--accent);"></div>
+                  </div>
+                  {% endif %}
+                </td>
+                <td class="num muted">{{ "{:,}".format(cat.tx_count) }}</td>
+                <td class="num muted">{{ cat.share_pct }}%</td>
+                <td class="num"><strong>€{{ cat.net_spending_eur | money }}</strong></td>
+              </tr>
+              {% for ch in cat.children %}
+              <tr>
+                <td style="padding-left:1.6rem;" class="muted">&rdsh; {{ ch.name }}</td>
+                <td class="num muted">{{ "{:,}".format(ch.tx_count) }}</td>
+                <td class="num muted"></td>
+                <td class="num muted">€{{ ch.net_spending_eur | money }}</td>
+              </tr>
+              {% endfor %}
+              {% else %}
+              <tr>
+                <td colspan="4" class="empty-state">
+                  <strong>No classified spending in this period</strong>
+                  Run Static Rules or classify transactions to see category breakdowns.
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card card-flush">
+        <div class="card-head">
+          <h2>Monthly Income vs. Spending</h2>
+          <span class="muted" style="font-size:0.78rem;">{% if analytics.selected_year %}{{ analytics.selected_year }}{% else %}Latest 24 months{% endif %}</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table-compact">
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th class="num">Income</th>
+                <th class="num">Net Spend</th>
+                <th class="num">Saved</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for m in analytics.by_month %}
+              <tr>
+                <td>
+                  <a href="{{ base }}/transactions?flow_type=real&amp;date_from={{ m.month }}-01&amp;date_to={{ m.month }}-31"><strong>{{ m.month }}</strong></a>
+                  <div style="display:flex; flex-direction:column; gap:2px; margin-top:0.2rem; min-width:80px;">
+                    <div style="height:4px; border-radius:2px; background:var(--ok); width:{{ m.income_bar_pct }}%;"></div>
+                    <div style="height:4px; border-radius:2px; background:var(--err); width:{{ m.spend_bar_pct }}%;"></div>
+                  </div>
+                </td>
+                <td class="num pos">+€{{ m.income_eur | money }}</td>
+                <td class="num neg">€{{ m.net_spending_eur | money }}</td>
+                <td class="num">
+                  <strong class="{% if m.net_savings_eur >= 0 %}pos{% else %}neg{% endif %}">{{ m.net_savings_eur | signed_money }}</strong>
+                  {% if m.savings_rate_pct is not none %}
+                    <div class="muted" style="font-size:0.72rem;">{{ m.savings_rate_pct }}%</div>
+                  {% endif %}
+                </td>
+              </tr>
+              {% else %}
+              <tr>
+                <td colspan="4" class="empty-state"><strong>No monthly data yet</strong></td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  {# Tab 2: Annual Summary #}
+  <div data-tab-panel="annual" id="annual" hidden>
+    <div class="card card-flush">
+      <div class="card-head">
+        <h2>Annual Income, Spending &amp; Savings</h2>
+        <span class="muted" style="font-size:0.78rem;">Click a year to drill in</span>
+      </div>
+      <div class="table-wrap">
+        <table class="table-compact">
+          <thead>
+            <tr>
+              <th>Year</th>
+              <th class="num">Income</th>
+              <th class="num">Net Spend</th>
+              <th class="num">Net Savings</th>
+              <th class="num">Savings Rate</th>
+              <th class="num">Investments (Net)</th>
+              <th class="num">Unclassified</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for y in analytics.by_year %}
+            <tr>
+              <td><a href="{{ base }}/spending?year={{ y.year }}"><strong>{{ y.year }}</strong></a></td>
+              <td class="num pos">+€{{ y.income_eur | money }}</td>
+              <td class="num neg">€{{ y.net_spending_eur | money }}</td>
+              <td class="num"><strong class="{% if y.net_savings_eur >= 0 %}pos{% else %}neg{% endif %}">{{ y.net_savings_eur | signed_money }} EUR</strong></td>
+              <td class="num">{% if y.savings_rate_pct is not none %}<span class="pill {% if y.savings_rate_pct >= 20 %}pill-ok{% elif y.savings_rate_pct >= 0 %}pill-accent{% else %}pill-err{% endif %}">{{ y.savings_rate_pct }}%</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+              <td class="num muted">{{ y.investments_net_eur | signed_money }} EUR</td>
+              <td class="num">
+                {% if y.unclassified_count > 0 %}
+                  <a href="{{ base }}/spending?year={{ y.year }}#unclassified">{{ "{:,}".format(y.unclassified_count) }} (€{{ y.unclassified_abs_eur | money }})</a>
+                {% else %}
+                  <span class="pill pill-ok">0</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  {# Tab 3: Unclassified by Year — Sorted by Biggest Amount First #}
+  <div data-tab-panel="unclassified" id="unclassified" hidden>
+    {% if analytics.unclassified_by_year %}
+    <div class="card card-flush" style="margin-bottom:1rem;">
+      <div class="card-head">
+        <h2>Unclassified Volume by Year</h2>
+        <span class="muted" style="font-size:0.78rem;">Select a year to focus on its largest items</span>
+      </div>
+      <div class="table-wrap">
+        <table class="table-compact">
+          <thead>
+            <tr>
+              <th>Year</th>
+              <th class="num">Unclassified Txs</th>
+              <th class="num">Unclassified Outflows</th>
+              <th class="num">Unclassified Inflows</th>
+              <th class="num">Gross Volume</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for uy in analytics.unclassified_by_year %}
+            <tr {% if analytics.selected_year == uy.year %}style="background:var(--accent-soft);"{% endif %}>
+              <td><a href="{{ base }}/spending?year={{ uy.year }}#unclassified"><strong>{{ uy.year }}</strong></a></td>
+              <td class="num">{{ "{:,}".format(uy.count) }}</td>
+              <td class="num neg">{{ uy.outflows_eur | signed_money }} EUR</td>
+              <td class="num pos">{{ uy.inflows_eur | signed_money }} EUR</td>
+              <td class="num"><strong>€{{ uy.abs_volume_eur | money }}</strong></td>
+              <td>
+                <a class="btn btn-secondary btn-sm" href="{{ base }}/transactions?classified=no&amp;date_from={{ uy.year }}-01-01&amp;date_to={{ uy.year }}-12-31">Filter Txs</a>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+
+    <div class="card card-flush">
+      <div class="card-head">
+        <h2>
+          Biggest Unclassified Transactions{% if analytics.selected_year %} ({{ analytics.selected_year }}){% else %} (All Years){% endif %}
+        </h2>
+        <span class="muted" style="font-size:0.78rem;">Top {{ analytics.top_unclassified | length }} sorted by largest amount first</span>
+      </div>
+      <div class="table-wrap">
+        <table class="table-compact">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Counterparty &amp; Description</th>
+              <th>Account</th>
+              <th>Receipts</th>
+              <th class="num">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for u in analytics.top_unclassified %}
+            <tr>
+              <td class="muted" style="white-space:nowrap;">{{ u.date }}</td>
+              <td style="max-width:320px;">
+                <strong>{{ u.counterparty }}</strong>
+                {% if u.description %}
+                  <div class="muted" style="font-size:0.75rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="{{ u.description }}">{{ u.description }}</div>
+                {% endif %}
+              </td>
+              <td><span class="pill pill-muted">{{ u.account_alias }}</span></td>
+              <td style="white-space:nowrap;">
+                {% if u.evidence_count > 0 %}
+                  <a class="pill pill-ok" href="{{ base }}/inspector/tx/{{ u.id }}">{{ u.evidence_count }} receipt{% if u.evidence_count != 1 %}s{% endif %}</a>
+                {% else %}
+                  <span class="muted">—</span>
+                {% endif %}
+              </td>
+              <td class="num" style="white-space:nowrap;">
+                <strong class="{% if u.amount >= 0 %}pos{% else %}neg{% endif %}">{{ u.amount | signed_money }} {{ u.currency }}</strong>
+                {% if u.currency != 'EUR' %}
+                  <div class="muted" style="font-size:0.72rem;">≈ {{ u.amount_eur | signed_money }} EUR</div>
+                {% endif %}
+              </td>
+            </tr>
+            {% else %}
+            <tr>
+              <td colspan="5" class="empty-state">
+                <strong>Zero unclassified transactions{% if analytics.selected_year %} in {{ analytics.selected_year }}{% endif %}!</strong>
+                Everything in this period is classified.
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+{% endblock %}

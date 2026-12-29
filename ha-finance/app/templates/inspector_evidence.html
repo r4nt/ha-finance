@@ -26,13 +26,15 @@
 <div class="card">
   <div class="card-head" style="margin-bottom:0.5rem;">
     <h2 style="margin:0;">{{ item.subject or '(No subject)' }}</h2>
-    {% if item.gmail_url %}
+    {% if item.source_type == 'amazon_order_csv' %}
+      <span class="pill pill-accent">Amazon GDPR CSV</span>
+    {% elif item.gmail_url %}
       <a class="btn btn-secondary btn-sm" href="{{ item.gmail_url }}" target="_blank" rel="noopener noreferrer">Open in Gmail &#8599;</a>
     {% endif %}
   </div>
   <p class="muted" style="margin:0 0 0.85rem;">
-    Inbox: <code>{{ item.account_alias }}</code>
-    {% if item.from %} · From: {{ item.from }}{% endif %}
+    Source: <code>{{ item.account_alias }}</code>
+    {% if item.from %} · {{ item.from }}{% endif %}
     {% if item.date %} · {{ item.date }}{% endif %}
   </p>
   <pre style="white-space:pre-wrap; word-break:break-word; max-height:28rem; overflow:auto; margin:0; padding:0.9rem; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; font-size:0.82rem; font-family:var(--font-mono);">{{ item.text_body or item.snippet or '(Empty body)' }}</pre>

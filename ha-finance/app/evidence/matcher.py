@@ -19,8 +19,9 @@ from app.evidence.kv_store import EvidenceKVStore
 logger = logging.getLogger(__name__)
 
 _GMAIL_RESERVED_OPERATORS = frozenset({"or", "and", "not", "around"})
-_AMAZON_ORDER_ID_RE = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
-_STRICT_AMAZON_ORDER_ID_RE = re.compile(r"^\d{3}-\d{7}-\d{7}$")
+_AMAZON_ORDER_ID_RE = re.compile(r"\b((?:\d{3}|D\d{2})-\d{7}-\d{7})\b", re.IGNORECASE)
+_STRICT_AMAZON_ORDER_ID_RE = re.compile(r"^(?:\d{3}|D\d{2})-\d{7}-\d{7}$", re.IGNORECASE)
+_CARD_DATE_VOM_RE = re.compile(r"\bvom\s+(\d{2})\.(\d{2})\.(\d{4})\b", re.IGNORECASE)
 _MERCHANT_NOISE_TOKENS = frozenset(
     {
         "gmbh",
@@ -363,7 +364,175 @@ class EvidenceService:
 
     def get_evidence_items(self, evidence_keys: list[str]) -> list[dict[str, Any]]:
         gmail_keys = [k for k in evidence_keys if k.startswith("gmail:")]
-        return self._kv.get_many(gmail_keys, source_type="gmail_receipt")
+        amz_keys = [k for k in evidence_keys if k.startswith("amazon_csv:")]
+        out: list[dict[str, Any]] = []
+        if gmail_keys:
+            out.extend(self._kv.get_many(gmail_keys, source_type="gmail_receipt"))
+        if amz_keys:
+            out.extend(self._kv.get_many(amz_keys, source_type="amazon_order_csv"))
+        return out
+
+    async def backfill_amazon_by_date_amount(
+        self,
+        transactions: list[dict[str, Any]],
+        *,
+        max_txs: int = 200,
+        pause_seconds: float = 1.2,
+        per_msg_pause: float = 0.06,
+        on_tx_links: Any = None,
+    ) -> dict[str, Any]:
+        """Fallback Gmail backfill matching card/Visa Amazon debits by purchase date + exact amount.
+
+        First checks locally cached Gmail items (zero API calls), then queries Gmail politely
+        for remaining transactions using strict date-bounded amount queries.
+        """
+        import asyncio
+
+        if not transactions:
+            return {
+                "txs_scanned": 0,
+                "local_matches": 0,
+                "gmail_queries": 0,
+                "emails_cached": 0,
+                "matched_txs": 0,
+                "matched_links": [],
+                "errors": 0,
+            }
+
+        def _tx_eff_date(t: dict[str, Any]) -> date:
+            desc = str(t.get("description") or "")
+            m = _CARD_DATE_VOM_RE.search(desc)
+            if m:
+                try:
+                    return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+                except ValueError:
+                    pass
+            vd = t.get("value_date")
+            if isinstance(vd, date) and not isinstance(vd, datetime):
+                return vd
+            if isinstance(vd, str) and len(vd) >= 10:
+                try:
+                    return date.fromisoformat(vd[:10])
+                except ValueError:
+                    pass
+            ba = t["booked_at"]
+            return ba.date() if isinstance(ba, datetime) else date.fromisoformat(str(ba)[:10])
+
+        scoped = transactions[: max(1, max_txs)]
+        known_keys: set[str] = set()
+        cached_amz: list[tuple[str, str, date | None, str]] = []
+        for item in self._kv.iter_items(source_type="gmail_receipt"):
+            key = str(item.get("evidence_key") or "").strip()
+            if not key:
+                continue
+            known_keys.add(key)
+            hay = (
+                f"{item.get('from') or ''} {item.get('subject') or ''} "
+                f"{item.get('snippet') or ''} {item.get('text_body') or ''}"
+            )
+            if "amazon" in hay.lower():
+                cached_amz.append(
+                    (key, str(item.get("account_alias") or "gmail"), parse_evidence_date(item), hay)
+                )
+
+        matched_links: list[tuple[UUID, str, str]] = []
+        matched_tx_ids: set[UUID] = set()
+        seen_pairs: set[tuple[UUID, str]] = set()
+        local_matches = 0
+
+        # Pass 1: Zero-cost local KV match by exact amount + date window
+        unmatched_for_gmail: list[tuple[UUID, date, Decimal, dict[str, Any]]] = []
+        local_batch: list[tuple[UUID, str, str]] = []
+        for tx in scoped:
+            tx_id = UUID(str(tx["id"]))
+            amt = Decimal(str(tx["amount"]))
+            if amt >= 0:
+                continue
+            eff_d = _tx_eff_date(tx)
+            variants = format_amount_variants(amt)
+            found_local = False
+            for key, alias, ev_d, hay in cached_amz:
+                if ev_d is not None and not (-3 <= (eff_d - ev_d).days <= 9):
+                    continue
+                if any(v in hay for v in variants):
+                    if (tx_id, key) not in seen_pairs:
+                        seen_pairs.add((tx_id, key))
+                        link = (tx_id, key, alias)
+                        matched_links.append(link)
+                        local_batch.append(link)
+                    matched_tx_ids.add(tx_id)
+                    found_local = True
+            if found_local:
+                local_matches += 1
+            else:
+                unmatched_for_gmail.append((tx_id, eff_d, amt, tx))
+
+        if local_batch and on_tx_links is not None:
+            await on_tx_links(local_batch)
+
+        # Pass 2: Polite Gmail date + exact amount search for remaining Amazon card debits
+        aliases = self._gmail.list_account_aliases()
+        gmail_queries = 0
+        emails_cached = 0
+        errors = 0
+
+        if aliases and unmatched_for_gmail:
+            for idx, (tx_id, eff_d, amt, tx) in enumerate(unmatched_for_gmail):
+                if idx > 0 and pause_seconds > 0:
+                    await asyncio.sleep(pause_seconds)
+                query = build_deterministic_gmail_query(
+                    booked_date=eff_d,
+                    amount=amt,
+                    merchant_text="amazon",
+                    description=str(tx.get("description") or ""),
+                    days_before=7,
+                    days_after=3,
+                )
+                tx_batch: list[tuple[UUID, str, str]] = []
+                for alias in aliases:
+                    gmail_queries += 1
+                    try:
+                        messages = await self._gmail.search_and_fetch(
+                            account_alias=alias,
+                            query=query,
+                            max_results=5,
+                            skip_keys=known_keys,
+                            per_msg_pause=per_msg_pause,
+                        )
+                    except GmailConnectorError as exc:
+                        errors += 1
+                        logger.warning(
+                            "Amazon date+amount Gmail fallback failed for tx %s (%s): %s",
+                            tx_id,
+                            alias,
+                            exc,
+                        )
+                        continue
+                    for msg in messages:
+                        key = str(msg.get("evidence_key") or "").strip()
+                        if not key:
+                            continue
+                        self._kv.put(key, msg)
+                        known_keys.add(key)
+                        emails_cached += 1
+                        if (tx_id, key) not in seen_pairs:
+                            seen_pairs.add((tx_id, key))
+                            link = (tx_id, key, alias)
+                            matched_links.append(link)
+                            tx_batch.append(link)
+                        matched_tx_ids.add(tx_id)
+                if tx_batch and on_tx_links is not None:
+                    await on_tx_links(tx_batch)
+
+        return {
+            "txs_scanned": len(scoped),
+            "local_matches": local_matches,
+            "gmail_queries": gmail_queries,
+            "emails_cached": emails_cached,
+            "matched_txs": len(matched_tx_ids),
+            "matched_links": matched_links,
+            "errors": errors,
+        }
 
     async def backfill_amazon_orders(
         self,

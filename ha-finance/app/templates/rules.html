@@ -15,14 +15,30 @@
     </form>
     {% if unlinked_amazon_count %}
     <form method="post" action="{{ base }}/rules/backfill-amazon-receipts" style="margin:0;">
-      <button type="submit" class="btn-secondary btn-flat">Backfill Amazon Emails ({{ unlinked_amazon_count }})</button>
+      <button type="submit" class="btn-secondary btn-flat" title="Batched Gmail Order-ID + Date/Amount backfill">Backfill Amazon Emails ({{ unlinked_amazon_count }})</button>
     </form>
     {% endif %}
+    <button type="button" class="btn-secondary btn-flat" data-open-modal="amazon-csv-modal">Import Amazon CSV/ZIP</button>
     <a class="btn btn-secondary btn-flat" href="{{ base }}/rules/export.json" download="ha_finance_rules_and_trips.json">Export Config</a>
     <button type="button" class="btn-secondary btn-flat" data-open-modal="import-modal">Import Config</button>
     <button type="button" class="btn-flat" data-open-modal="rule-modal">+ New Rule</button>
   </div>
 </div>
+
+{# Live Background Job Status Banner (e.g. Amazon Gmail Receipt Backfill) #}
+{% if bg_job %}
+<div class="alert {% if bg_job.state == 'running' %}alert-warn{% elif bg_job.state == 'error' %}alert-err{% else %}alert-ok{% endif %}" role="status">
+  <div style="flex:1;">
+    <strong>
+      {% if bg_job.state == 'running' %}Backfill in progress (auto-refreshing every 5s){% elif bg_job.state == 'error' %}Backfill failed{% else %}Last backfill finished{% endif %}
+    </strong>
+    <div style="margin-top:0.15rem;">{{ bg_job.message }}</div>
+  </div>
+  {% if bg_job.state == 'done' %}
+    <a class="btn btn-secondary btn-sm" href="{{ base }}/rules?preview=1">Preview Matches</a>
+  {% endif %}
+</div>
+{% endif %}
 
 {# KPI Strip #}
 <div class="kpi-grid">
@@ -320,6 +336,29 @@
       <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
         <button type="button" class="btn-secondary btn-flat" data-close-modal>Cancel</button>
         <button type="submit" class="btn-flat">Save Rule</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+{# Import Amazon GDPR Order History CSV / ZIP Modal #}
+<div class="modal-backdrop" id="amazon-csv-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="amazon-csv-modal-title">
+    <div class="modal-head">
+      <h2 id="amazon-csv-modal-title">Import Amazon Order History (GDPR CSV / ZIP)</h2>
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+    </div>
+    <p class="muted" style="margin-top:0;">
+      Upload <code>Retail.OrderHistory.1.csv</code>, <code>Digital Orders.csv</code>, or the full <code>Your Orders</code> GDPR ZIP from Amazon. Matches both Order-ID rows (<code>304-...</code>, <code>D01-...</code>) and Visa/DKB card charges by exact amount &amp; date, storing line items locally for static rules &amp; LLM cross-checking.
+    </p>
+    <form method="post" action="{{ base }}/rules/import-amazon-csv" enctype="multipart/form-data">
+      <label for="amz_file">Amazon Order History (.csv or .zip)</label>
+      <input id="amz_file" name="amazon_file" type="file" accept=".csv,.zip,text/csv,application/zip" required>
+      <label for="amz_alias">Account Label (optional, e.g. amazon_main or amazon_partner)</label>
+      <input id="amz_alias" name="account_alias" value="amazon_gdpr" maxlength="48">
+      <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
+        <button type="button" class="btn-secondary btn-flat" data-close-modal>Cancel</button>
+        <button type="submit" class="btn-flat">Import &amp; Match Orders</button>
       </div>
     </form>
   </div>
