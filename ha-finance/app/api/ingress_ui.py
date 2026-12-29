@@ -1062,6 +1062,7 @@ def create_ingress_app(
         rules = await ingestor_repo.list_rules_ui()
         categories = await ingestor_repo.list_categories_ui()
         unclassified_count = await ingestor_repo.get_unclassified_count()
+        unlinked_amazon_count = len(await ingestor_repo.get_unlinked_amazon_order_txs(limit=2000))
         accounts = (await ingestor_repo.get_dashboard_summary()).get("accounts") or []
         dry_run_report: dict[str, Any] | None = None
         if preview in {"1", "true", "yes"}:
@@ -1084,6 +1085,7 @@ def create_ingress_app(
                 "categories": categories,
                 "accounts": accounts,
                 "unclassified_count": unclassified_count,
+                "unlinked_amazon_count": unlinked_amazon_count,
                 "dry_run_report": dry_run_report,
                 "flow_types": [ft.value for ft in FlowType],
                 "msg": clean_banner(msg),
@@ -1100,6 +1102,24 @@ def create_ingress_app(
             msg=(
                 f"Starter catalog ready: +{res['categories_created']} categories, "
                 f"+{res['rules_created']} built-in rules."
+            ),
+        )
+
+    @app.post("/rules/backfill-amazon-receipts")
+    async def backfill_amazon_receipts_route(request: Request) -> RedirectResponse:
+        started = orchestrator.trigger_amazon_receipt_backfill(max_orders=640)
+        if not started:
+            return ingress_redirect(
+                request,
+                "/rules",
+                err="Another sync or backfill job is already running. Please wait a moment.",
+            )
+        return ingress_redirect(
+            request,
+            "/rules",
+            msg=(
+                "Started batched Gmail Amazon Order-ID receipt backfill in the background. "
+                "Refresh Preview Matches in ~20s to classify newly linked single-item orders."
             ),
         )
 

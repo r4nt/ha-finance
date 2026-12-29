@@ -410,16 +410,23 @@ class GmailReadOnlyConnector:
         return statuses
 
     async def search_and_fetch(
-        self, *, account_alias: str, query: str, max_results: int = 6
+        self,
+        *,
+        account_alias: str,
+        query: str,
+        max_results: int = 6,
+        skip_keys: set[str] | None = None,
+        per_msg_pause: float = 0.0,
     ) -> list[dict[str, Any]]:
         """Run a read-only Gmail search query and fetch cleaned message payloads."""
         token = await self._get_access_token(account_alias)
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-        clamped = max(1, min(max_results, 15))
+        clamped = max(1, min(max_results, 25))
+        known = skip_keys or set()
 
         async with self._http() as client:
             list_resp: httpx.Response | None = None
-            for delay in (0.0, 1.0, 2.5):
+            for delay in (0.0, 1.5, 4.0, 8.0):
                 if delay:
                     await asyncio.sleep(delay)
                 list_resp = await client.get(
@@ -443,15 +450,29 @@ class GmailReadOnlyConnector:
             msg_refs = list_resp.json().get("messages") or []
 
             fetched: list[dict[str, Any]] = []
-            for ref in msg_refs[:clamped]:
+            for idx, ref in enumerate(msg_refs[:clamped]):
                 msg_id = str(ref["id"])
+                ev_key = f"gmail:{account_alias}:{msg_id}"
+                if ev_key in known:
+                    continue
+                if idx > 0 and per_msg_pause > 0:
+                    await asyncio.sleep(per_msg_pause)
                 safe_id = quote(msg_id, safe="")
-                msg_resp = await client.get(
-                    f"{GMAIL_API_BASE}/messages/{safe_id}",
-                    headers=headers,
-                    params={"format": "full"},
-                )
-                if msg_resp.status_code >= 400:
+                msg_resp: httpx.Response | None = None
+                for delay in (0.0, 1.5, 4.0):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    msg_resp = await client.get(
+                        f"{GMAIL_API_BASE}/messages/{safe_id}",
+                        headers=headers,
+                        params={"format": "full"},
+                    )
+                    is_rl = msg_resp.status_code == 429 or (
+                        msg_resp.status_code == 403 and "ratelimitexceeded" in msg_resp.text.lower()
+                    )
+                    if not is_rl:
+                        break
+                if msg_resp is None or msg_resp.status_code >= 400:
                     continue
                 raw_msg = msg_resp.json()
                 pdf_texts = await self._fetch_pdf_attachments(

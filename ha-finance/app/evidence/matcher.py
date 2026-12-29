@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import Any
+from uuid import UUID
 
 from app.connectors.gmail import GmailConnectorError, GmailReadOnlyConnector
 from app.domain.models import EvidenceSearchRequest
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 _GMAIL_RESERVED_OPERATORS = frozenset({"or", "and", "not", "around"})
 _AMAZON_ORDER_ID_RE = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
+_STRICT_AMAZON_ORDER_ID_RE = re.compile(r"^\d{3}-\d{7}-\d{7}$")
 _MERCHANT_NOISE_TOKENS = frozenset(
     {
         "gmbh",
@@ -156,6 +158,19 @@ def _extract_merchant_brand_token(merchant_text: str) -> str | None:
             continue
         return _sanitize_keyword_phrase(low)
     return None
+
+
+def build_amazon_order_batch_query(order_ids: list[str]) -> str:
+    """Build a safe, strictly validated OR-batch Gmail query for Amazon Order IDs."""
+    valid: list[str] = []
+    for oid in order_ids:
+        cleaned = oid.strip()
+        if _STRICT_AMAZON_ORDER_ID_RE.fullmatch(cleaned) and cleaned not in valid:
+            valid.append(cleaned)
+    if not valid:
+        raise ValueError("At least one valid Amazon Order ID (NNN-NNNNNNN-NNNNNNN) is required")
+    terms = " OR ".join(f'"{oid}"' for oid in valid)
+    return f"({terms}) -category:promotions -category:social"
 
 
 def build_deterministic_gmail_query(
@@ -349,3 +364,148 @@ class EvidenceService:
     def get_evidence_items(self, evidence_keys: list[str]) -> list[dict[str, Any]]:
         gmail_keys = [k for k in evidence_keys if k.startswith("gmail:")]
         return self._kv.get_many(gmail_keys, source_type="gmail_receipt")
+
+    async def backfill_amazon_orders(
+        self,
+        order_id_to_tx_ids: dict[str, list[UUID]],
+        *,
+        chunk_size: int = 8,
+        max_chunks: int = 80,
+        pause_seconds: float = 1.5,
+        per_msg_pause: float = 0.06,
+        on_chunk_links: Any = None,
+    ) -> dict[str, Any]:
+        """Batch-fetch Gmail receipts for historical Amazon Order IDs and cache them in KV.
+
+        1. First matches against already-cached KV receipts (zero Gmail calls).
+        2. Queries Gmail politely in small OR chunks for remaining Order IDs, skipping
+           already-cached message IDs and committing links incrementally via ``on_chunk_links``.
+        """
+        import asyncio
+
+        if not order_id_to_tx_ids:
+            return {
+                "orders_scanned": 0,
+                "chunks_queried": 0,
+                "emails_cached": 0,
+                "matched_orders": 0,
+                "matched_links": [],
+                "errors": 0,
+            }
+
+        valid_ids = [
+            oid for oid in order_id_to_tx_ids if _STRICT_AMAZON_ORDER_ID_RE.fullmatch(oid.strip())
+        ]
+        target_set = set(valid_ids)
+        seen_links: set[tuple[UUID, str]] = set()
+        matched_links: list[tuple[UUID, str, str]] = []
+        matched_order_ids: set[str] = set()
+
+        # Pass 1: Zero-cost match against already-cached KV receipts
+        local_chunk_links: list[tuple[UUID, str, str]] = []
+        known_keys: set[str] = set()
+        for cached in self._kv.iter_items(source_type="gmail_receipt"):
+            key = str(cached.get("evidence_key") or "").strip()
+            if key:
+                known_keys.add(key)
+            haystack = (
+                f"{cached.get('subject') or ''} "
+                f"{cached.get('snippet') or ''} "
+                f"{cached.get('text_body') or ''}"
+            )
+            found_oids = set(_AMAZON_ORDER_ID_RE.findall(haystack)) & target_set
+            if not found_oids or not key:
+                continue
+            alias = str(cached.get("account_alias") or "gmail")
+            for oid in found_oids:
+                matched_order_ids.add(oid)
+                for tx_id in order_id_to_tx_ids.get(oid, []):
+                    pair = (tx_id, key)
+                    if pair not in seen_links:
+                        seen_links.add(pair)
+                        link = (tx_id, key, alias)
+                        matched_links.append(link)
+                        local_chunk_links.append(link)
+
+        if local_chunk_links and on_chunk_links is not None:
+            await on_chunk_links(local_chunk_links)
+        local_matched_count = len(matched_order_ids)
+
+        # Pass 2: Query Gmail only for Order IDs not yet found in KV
+        aliases = self._gmail.list_account_aliases()
+        remaining_ids = [oid for oid in valid_ids if oid not in matched_order_ids]
+        if not aliases or not remaining_ids:
+            return {
+                "orders_scanned": len(valid_ids),
+                "chunks_queried": 0,
+                "emails_cached": 0,
+                "matched_orders": len(matched_order_ids),
+                "matched_links": matched_links,
+                "errors": 0,
+            }
+
+        safe_chunk = max(1, min(chunk_size, 10))
+        chunks = [
+            remaining_ids[i : i + safe_chunk] for i in range(0, len(remaining_ids), safe_chunk)
+        ][: max(1, max_chunks)]
+
+        emails_cached = 0
+        chunks_queried = 0
+        errors = 0
+
+        for idx, chunk in enumerate(chunks):
+            if idx > 0 and pause_seconds > 0:
+                await asyncio.sleep(pause_seconds)
+            query = build_amazon_order_batch_query(chunk)
+            chunk_set = set(chunk)
+            chunks_queried += 1
+            chunk_links: list[tuple[UUID, str, str]] = []
+            for alias in aliases:
+                try:
+                    messages = await self._gmail.search_and_fetch(
+                        account_alias=alias,
+                        query=query,
+                        max_results=min(25, len(chunk) * 3),
+                        skip_keys=known_keys,
+                        per_msg_pause=per_msg_pause,
+                    )
+                except GmailConnectorError as exc:
+                    errors += 1
+                    logger.warning(
+                        "Amazon order backfill chunk %d failed (%s): %s", idx, alias, exc
+                    )
+                    continue
+
+                for msg in messages:
+                    key = str(msg.get("evidence_key") or "").strip()
+                    if not key:
+                        continue
+                    self._kv.put(key, msg)
+                    known_keys.add(key)
+                    emails_cached += 1
+                    haystack = (
+                        f"{msg.get('subject') or ''} "
+                        f"{msg.get('snippet') or ''} "
+                        f"{msg.get('text_body') or ''}"
+                    )
+                    found_oids = set(_AMAZON_ORDER_ID_RE.findall(haystack)) & chunk_set
+                    for oid in found_oids:
+                        matched_order_ids.add(oid)
+                        for tx_id in order_id_to_tx_ids.get(oid, []):
+                            pair = (tx_id, key)
+                            if pair not in seen_links:
+                                seen_links.add(pair)
+                                link = (tx_id, key, alias)
+                                matched_links.append(link)
+                                chunk_links.append(link)
+            if chunk_links and on_chunk_links is not None:
+                await on_chunk_links(chunk_links)
+
+        return {
+            "orders_scanned": local_matched_count + sum(len(c) for c in chunks),
+            "chunks_queried": chunks_queried,
+            "emails_cached": emails_cached,
+            "matched_orders": len(matched_order_ids),
+            "matched_links": matched_links,
+            "errors": errors,
+        }

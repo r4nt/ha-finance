@@ -636,6 +636,35 @@ class IngestorRepository:
             )
             return int(row["cnt"]) if row else 0
 
+    async def get_unlinked_amazon_order_txs(self, *, limit: int = 1200) -> list[dict[str, Any]]:
+        """Return unclassified Amazon transactions carrying an Order ID without Gmail evidence."""
+        capped = max(1, min(limit, 5000))
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.booked_at, t.amount, t.currency,
+                       t.counterparty_name, t.description
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.evidence_links el
+                      WHERE el.transaction_id = t.id
+                  )
+                  AND (t.description ~ '\\d{3}-\\d{7}-\\d{7}'
+                       OR t.counterparty_name ~ '\\d{3}-\\d{7}-\\d{7}')
+                ORDER BY t.booked_at DESC, t.id ASC
+                LIMIT %s
+                """,
+                (capped,),
+            )
+        return [dict(r) for r in rows]
+
     async def list_accounts_by_provider(
         self, provider: str | None = None
     ) -> dict[str, list[dict[str, Any]]]:

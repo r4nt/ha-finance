@@ -13,6 +13,11 @@
     <form method="post" action="{{ base }}/rules/seed-starter" style="margin:0;">
       <button type="submit" class="btn-secondary btn-flat">Seed Starter Rules</button>
     </form>
+    {% if unlinked_amazon_count %}
+    <form method="post" action="{{ base }}/rules/backfill-amazon-receipts" style="margin:0;">
+      <button type="submit" class="btn-secondary btn-flat">Backfill Amazon Emails ({{ unlinked_amazon_count }})</button>
+    </form>
+    {% endif %}
     <a class="btn btn-secondary btn-flat" href="{{ base }}/rules/export.json" download="ha_finance_rules_and_trips.json">Export Config</a>
     <button type="button" class="btn-secondary btn-flat" data-open-modal="import-modal">Import Config</button>
     <button type="button" class="btn-flat" data-open-modal="rule-modal">+ New Rule</button>

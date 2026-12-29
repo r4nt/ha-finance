@@ -27,7 +27,7 @@ FxLookup = Callable[[str, date], tuple[Decimal, date]]
 _AMAZON_ORDER_ID_RE = re.compile(r"\b\d{3}-\d{7}-\d{7}\b")
 _AMAZON_TX_RE = re.compile(r"(?:\bamazon\b|\bamzn\b)", re.IGNORECASE)
 _AMAZON_SHIP_SUBJ_RE = re.compile(
-    r"(?:Versendet|Shipped|Dispatched|Zugestellt|Delivered):\s*"
+    r"(?:Versendet|Shipped|Dispatched|Zugestellt|Delivered|In\s+Zustellung):\s*"
     r"(?:\d+\s*)?[„\"“](.+?)[“\"”](.*)$",
     re.IGNORECASE,
 )
@@ -215,6 +215,8 @@ STARTER_CATEGORIES: list[tuple[str, str, str | None, str]] = [
     ("mobility_transport", "Mobility & Transport", None, "expense"),
     ("health_insurance", "Health & Insurance", None, "expense"),
     ("health_medical", "Doctors, Pharmacy & Medical", "health_insurance", "expense"),
+    ("pets", "Pets & Vet", None, "expense"),
+    ("entertainment_culture", "Culture, Cinema & Leisure", None, "expense"),
     ("shopping", "Shopping", None, "expense"),
     ("cash_atm", "Cash & ATM", None, "expense"),
 ]
@@ -454,7 +456,9 @@ STARTER_RULES: list[dict[str, Any]] = [
             r"\bmvg\b|\bmvv\b|\bbvg\b|\bhvv\b|\bvgn\b|\bvvs\b|"
             r"\buber(?:\s+payments|\s+technologies|\s+trip|\s+bv)?\b|"
             r"freenow|free\s+now|\bbolt\b|share\s*now|miles\s+mobility|"
-            r"parkhaus|\bapcoa\b|easypark|parkster)"
+            r"parkhaus|parkplatz|tiefgarage|\bapcoa\b|easypark|parkster|"
+            r"\bph\s+(?:[a-zäöü]{3,}\s+)?(?:zentrum|mitte|nord|sued|ost|west|"
+            r"bahnhof|flughafen|arcaden|galerie|hof)\b)"
         ),
         "flow_type": "expense",
         "category_slug": "mobility_transport",
@@ -482,18 +486,21 @@ STARTER_RULES: list[dict[str, Any]] = [
     },
     {
         "slug": "builtin_de_telecom_utilities",
-        "name": "Telecom, Utilities & Broadcast Fee",
+        "name": "Telecom, Utilities, Energy & Waste",
         "priority": 58,
         "direction": "out",
         "full_text_regex": (
             r"(?:\btelekom\b|vodafone|telefonica|\bo2\b|1&1|congstar|\bfraenk\b|"
             r"m[\-\s]?net|\bpyur\b|stadtwerke|\bswm\b|vattenfall|\be\.?on\b|"
-            r"lichtblick|\benvia\b|rundfunk|ard\s+zdf|beitragsservice)"
+            r"lichtblick|\benvia\b|octopus\s+energy|\benergie\s+gmbh\b|"
+            r"abfallwirtschaft|entsorgungsbetrieb|stadtreinigung|"
+            r"stadtentw(?:ae|ä)sserung|wasserversorgung|"
+            r"fernw(?:ae|ä)rme|rundfunk|ard\s+zdf|beitragsservice)"
         ),
         "flow_type": "expense",
         "category_slug": "housing_utilities",
         "tags": ["static_rule", "utilities"],
-        "note": "Telecom, utility, or broadcast fee",
+        "note": "Telecom, utility, energy, waste, or broadcast fee",
     },
     {
         "slug": "builtin_de_health_medical",
@@ -511,6 +518,21 @@ STARTER_RULES: list[dict[str, Any]] = [
         "category_slug": "health_medical",
         "tags": ["static_rule", "medical"],
         "note": "Pharmacy, doctor, or medical bill",
+    },
+    {
+        "slug": "builtin_de_pkv_reimbursement_in",
+        "name": "Health Insurance (PKV) Reimbursements",
+        "priority": 61,
+        "direction": "in",
+        "full_text_regex": (
+            r"(?:leistun\s*gsabrechnung|kv[\-\s]?teilerstattung|"
+            r"erstattung\s+der\s+eingereichten\s+belege|beihilfe\s+festsetzung|"
+            r"krankenversicherung)"
+        ),
+        "flow_type": "refund_offset",
+        "category_slug": "health_medical",
+        "tags": ["static_rule", "pkv_reimbursement"],
+        "note": "Private health insurance / Beihilfe reimbursement",
     },
     {
         "slug": "builtin_de_insurance",
@@ -545,6 +567,35 @@ STARTER_RULES: list[dict[str, Any]] = [
         "category_slug": "shopping",
         "tags": ["static_rule", "retail"],
         "note": "Retail / home / electronics chain",
+    },
+    {
+        "slug": "builtin_de_pets",
+        "name": "Pets, Pet Supplies & Veterinarians",
+        "priority": 65,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:zooplus(?:\.[a-z]{2})?|fressnapf|futterhaus|tierarzt\w*|tierklinik\w*|"
+            r"hundeschule|hundesalon)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "pets",
+        "tags": ["static_rule", "pets"],
+        "note": "Pet supplies or veterinarian",
+    },
+    {
+        "slug": "builtin_de_culture_leisure",
+        "name": "Books, Cinema, Tickets & Leisure",
+        "priority": 66,
+        "direction": "out",
+        "full_text_regex": (
+            r"(?:buchhandlung|\bb(?:ue|ü)cher\b|\bkino\b|cinemaxx|cineplex|"
+            r"eventim|ticketmaster|\bmuseum\b|tierpark|\bzoo\b|schwimm(?:bad|halle)|"
+            r"\btherme\b|lotto24|westlotto|tipp24)"
+        ),
+        "flow_type": "expense",
+        "category_slug": "entertainment_culture",
+        "tags": ["static_rule", "leisure"],
+        "note": "Books, cinema, tickets, or leisure",
     },
     {
         "slug": "builtin_de_dining_keywords",
@@ -857,7 +908,7 @@ def _extract_single_amazon_item(
                 if key and key not in entry[1]:
                     entry[1].append(key)
 
-    if len(ship_single) == 1:
+    if len(ship_single) == 1 and not has_multi_ship:
         title, keys = next(iter(ship_single.values()))
         return title, keys, order_id
     if len(ship_single) > 1 or has_multi_ship:
@@ -1391,6 +1442,111 @@ def build_static_match_plan(
                 plan.samples_by_stage["refunds"].append(
                     _sample_entry(ot, reason=out_note, flow_type="expense")
                 )
+
+        # Pass C2 (Option 4A): Unambiguous 2-Bill PKV Reimbursement Sum
+        # Matches 1 PKV inflow == exact sum of 2 unclassified medical bills within pkv_window_days
+        for (aid, ccy), outs in ref_outs_by_acct.items():
+            rem_pkv_ins = [
+                it
+                for it in ref_ins_by_acct.get((aid, ccy), [])
+                if str(it["id"]) not in claimed_ids and _PKV_REIMBURSEMENT_RE.search(_full_text(it))
+            ]
+            if not rem_pkv_ins:
+                continue
+            rem_outs = [
+                ot
+                for ot in outs
+                if str(ot["id"]) not in claimed_ids
+                and not _PKV_EXCLUDE_OUTFLOW_RE.search(_full_text(ot))
+            ]
+            if len(rem_outs) < 2:
+                continue
+            for it in sorted(
+                rem_pkv_ins, key=lambda x: (-abs(Decimal(str(x["amount"]))), str(x["id"]))
+            ):
+                iid = str(it["id"])
+                if iid in claimed_ids:
+                    continue
+                i_amt = Decimal(str(it["amount"]))
+                i_date = _effective_tx_date(it)
+                elig_outs = [
+                    ot
+                    for ot in rem_outs
+                    if str(ot["id"]) not in claimed_ids
+                    and Decimal("0") < abs(Decimal(str(ot["amount"]))) < i_amt
+                    and 0 <= (i_date - _effective_tx_date(ot)).days <= pkv_window_days
+                ]
+                if len(elig_outs) < 2:
+                    continue
+                valid_2bills: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                for idx1 in range(len(elig_outs)):
+                    o1 = elig_outs[idx1]
+                    a1 = abs(Decimal(str(o1["amount"])))
+                    for idx2 in range(idx1 + 1, len(elig_outs)):
+                        o2 = elig_outs[idx2]
+                        if a1 + abs(Decimal(str(o2["amount"]))) == i_amt:
+                            valid_2bills.append((o1, o2))
+                if len(valid_2bills) != 1:
+                    continue
+                o1, o2 = valid_2bills[0]
+                o1_id, o2_id = str(o1["id"]), str(o2["id"])
+                if o1_id in claimed_ids or o2_id in claimed_ids:
+                    continue
+                claimed_ids.add(iid)
+                claimed_ids.add(o1_id)
+                claimed_ids.add(o2_id)
+                grp = uuid4()
+                in_note = f"Health insurance reimbursement (2-bill bundle, {i_amt:.2f} {ccy})"
+                for ot in (o1, o2):
+                    ocp, _ = extract_effective_counterparty(
+                        ot.get("counterparty_name"), ot.get("merchant_raw"), ot.get("description")
+                    )
+                    plan.items.append(
+                        ClassifyItemInput(
+                            tx_id=UUID(str(ot["id"])),
+                            allocations=[
+                                AllocationInput(
+                                    amount=Decimal(str(ot["amount"])),
+                                    flow_type=FlowType.EXPENSE,
+                                    category_id=health_cat_id,
+                                    transfer_group_id=grp,
+                                    tags=[
+                                        "static_matcher",
+                                        "pkv_reimbursement",
+                                        "pkv_reimbursement_2bill",
+                                        "medical_expense",
+                                    ],
+                                    note=(
+                                        f"Medical bill reimbursed in 2-bill PKV bundle ({ocp[:38]})"
+                                    ),
+                                )
+                            ],
+                        )
+                    )
+                plan.items.append(
+                    ClassifyItemInput(
+                        tx_id=UUID(iid),
+                        allocations=[
+                            AllocationInput(
+                                amount=i_amt,
+                                flow_type=FlowType.REFUND_OFFSET,
+                                category_id=health_cat_id,
+                                transfer_group_id=grp,
+                                tags=[
+                                    "static_matcher",
+                                    "pkv_reimbursement",
+                                    "pkv_reimbursement_2bill",
+                                ],
+                                note=in_note,
+                            )
+                        ],
+                    )
+                )
+                plan.stage_counts["refunds"] += 3
+                if len(plan.samples_by_stage["refunds"]) < sample_limit:
+                    plan.samples_by_stage["refunds"].append(
+                        _sample_entry(it, reason=in_note, flow_type="refund_offset")
+                    )
 
     # --- Stage 4.5: Deterministic Single-Item Amazon Receipt Classification ---
     if "amazon_evidence" in stages and evidence_by_tx_id:

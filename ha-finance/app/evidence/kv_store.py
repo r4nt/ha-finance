@@ -108,3 +108,19 @@ class EvidenceKVStore:
         with contextlib.closing(self._connect()) as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM evidence_items").fetchone()
         return int(row["cnt"]) if row else 0
+
+    def list_keys(self, *, source_type: str = "gmail_receipt") -> set[str]:
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT evidence_key FROM evidence_items WHERE source_type = ?",
+                (source_type,),
+            ).fetchall()
+        return {str(r["evidence_key"]) for r in rows}
+
+    def iter_items(self, *, source_type: str = "gmail_receipt") -> list[dict[str, Any]]:
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM evidence_items WHERE source_type = ?",
+                (source_type,),
+            ).fetchall()
+        return [json.loads(r["payload_json"]) for r in rows]

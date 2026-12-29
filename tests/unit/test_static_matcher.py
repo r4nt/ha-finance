@@ -1091,3 +1091,210 @@ def test_bidirectional_paypal_passthrough_amazon_evidence_and_sepa_healed_rules(
     assert by_id[tx_sepa_groceries].category_id == cat_groceries
     assert by_id[tx_tr_limit].category_id == cat_trades
     assert by_id[tx_tr_ipo].category_id == cat_trades
+
+
+def test_pkv_two_bill_bundle_catchall_rule_and_starter_roundout() -> None:
+    acct_giro = str(uuid4())
+    accounts = [
+        {
+            "id": acct_giro,
+            "alias": "Main Giro",
+            "provider": "enable_banking",
+            "institution_name": "Main Bank",
+            "account_type": "checking",
+            "currency": "EUR",
+        }
+    ]
+    cat_med = uuid4()
+    cat_pets = uuid4()
+    cat_cult = uuid4()
+    cat_util = uuid4()
+    cats = {
+        "health_medical": cat_med,
+        "pets": cat_pets,
+        "entertainment_culture": cat_cult,
+        "housing_utilities": cat_util,
+    }
+
+    tx_b1 = str(uuid4())
+    tx_b2 = str(uuid4())
+    tx_pkv_bundle = str(uuid4())
+    tx_pkv_partial = str(uuid4())
+    tx_zooplus = str(uuid4())
+    tx_books = str(uuid4())
+    tx_energy = str(uuid4())
+
+    unclassified = [
+        # 2-bill PKV bundle: 120.50 + 84.30 == 204.80
+        {
+            "id": tx_b1,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 2, 1, tzinfo=UTC),
+            "amount": Decimal("-120.50"),
+            "currency": "EUR",
+            "counterparty_name": "Dr. Example One",
+            "description": "ReNr 101",
+        },
+        {
+            "id": tx_b2,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 2, 5, tzinfo=UTC),
+            "amount": Decimal("-84.30"),
+            "currency": "EUR",
+            "counterparty_name": "Labor Example",
+            "description": "ReNr 202",
+        },
+        {
+            "id": tx_pkv_bundle,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 2, 20, tzinfo=UTC),
+            "amount": Decimal("204.80"),
+            "currency": "EUR",
+            "counterparty_name": "PRIVATE KRANKEN LEISTUN",
+            "description": "GSABRECHNUNG VOM 19.02.2026",
+        },
+        # Partial 80% PKV reimbursement (no matching outflow sum) -> catch-all rule
+        {
+            "id": tx_pkv_partial,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 3, 15, tzinfo=UTC),
+            "amount": Decimal("76.12"),
+            "currency": "EUR",
+            "counterparty_name": "PRIVATE KRANKEN LEISTUN",
+            "description": "GSABRECHNUNG VOM 14.03.2026",
+        },
+        # Starter round-out: Pets, Books/Culture, Energy
+        {
+            "id": tx_zooplus,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 3, 1, tzinfo=UTC),
+            "amount": Decimal("-59.90"),
+            "currency": "EUR",
+            "counterparty_name": "PAYPAL..ZOOPLUS.SE/35314369001",
+            "description": "VISA Debitkartenumsatz",
+        },
+        {
+            "id": tx_books,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 3, 2, tzinfo=UTC),
+            "amount": Decimal("-24.50"),
+            "currency": "EUR",
+            "counterparty_name": "Buchhandlung Mitte GmbH",
+            "description": "Books",
+        },
+        {
+            "id": tx_energy,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 3, 3, tzinfo=UTC),
+            "amount": Decimal("-145.00"),
+            "currency": "EUR",
+            "counterparty_name": "Octopus Energy Germany GmbH",
+            "description": "Abschlag Strom",
+        },
+    ]
+
+    rules = [
+        {**r, "enabled": True, "category_id": cats.get(str(r.get("category_slug") or ""))}
+        for r in STARTER_RULES
+    ]
+    plan = build_static_match_plan(
+        unclassified_txs=unclassified,
+        all_paypal_outflows=[],
+        accounts=accounts,
+        rules=rules,
+        stages=["refunds", "rules"],
+        category_ids_by_slug=cats,
+    )
+    by_id = {str(item.tx_id): item.allocations[0] for item in plan.items}
+
+    # 2-bill PKV bundle linked under health_medical
+    assert by_id[tx_b1].flow_type == FlowType.EXPENSE
+    assert by_id[tx_b2].flow_type == FlowType.EXPENSE
+    assert by_id[tx_pkv_bundle].flow_type == FlowType.REFUND_OFFSET
+    assert (
+        by_id[tx_b1].transfer_group_id
+        == by_id[tx_b2].transfer_group_id
+        == by_id[tx_pkv_bundle].transfer_group_id
+    )
+    assert by_id[tx_pkv_bundle].category_id == cat_med
+
+    # Unmatched partial PKV reimbursement -> refund_offset under health_medical
+    assert by_id[tx_pkv_partial].flow_type == FlowType.REFUND_OFFSET
+    assert by_id[tx_pkv_partial].category_id == cat_med
+
+    # Starter round-out categories
+    assert by_id[tx_zooplus].category_id == cat_pets
+    assert by_id[tx_books].category_id == cat_cult
+    assert by_id[tx_energy].category_id == cat_util
+
+
+@pytest.mark.asyncio
+async def test_amazon_order_id_batch_query_and_backfill(tmp_path) -> None:
+    from app.evidence.kv_store import EvidenceKVStore
+    from app.evidence.matcher import EvidenceService, build_amazon_order_batch_query
+
+    q = build_amazon_order_batch_query(
+        ["304-1111111-2222222", "bad-injection; OR from:boss", "304-1111111-2222222"]
+    )
+    assert q == '("304-1111111-2222222") -category:promotions -category:social'
+    with pytest.raises(ValueError, match="valid Amazon Order ID"):
+        build_amazon_order_batch_query(["not-an-order-id"])
+
+    class _StubGmail:
+        def list_account_aliases(self) -> list[str]:
+            return ["primary"]
+
+        async def search_and_fetch(
+            self,
+            *,
+            account_alias: str,
+            query: str,
+            max_results: int = 6,
+            skip_keys: set[str] | None = None,
+            per_msg_pause: float = 0.0,
+        ) -> list[dict[str, object]]:
+            return [
+                {
+                    "evidence_key": "gmail:primary:m1",
+                    "source_type": "gmail_receipt",
+                    "account_alias": account_alias,
+                    "subject": "Versendet: „Bio Espresso Crema“",
+                    "snippet": "Bestellung 304-1111111-2222222",
+                    "text_body": "Order 304-1111111-2222222",
+                },
+                {
+                    "evidence_key": "gmail:primary:m2",
+                    "source_type": "gmail_receipt",
+                    "account_alias": account_alias,
+                    "subject": "Unrelated email",
+                    "snippet": "Order 999-9999999-9999999",
+                    "text_body": "",
+                },
+            ]
+
+    kv = EvidenceKVStore(tmp_path / "ev.sqlite")
+    svc = EvidenceService(_StubGmail(), kv)  # type: ignore[arg-type]
+    tx1, tx2, tx3 = uuid4(), uuid4(), uuid4()
+    res = await svc.backfill_amazon_orders(
+        {
+            "304-1111111-2222222": [tx1, tx2],  # split shipment sharing 1 order ID
+            "305-3333333-4444444": [tx3],
+        },
+        chunk_size=8,
+        pause_seconds=0.0,
+    )
+    assert res["orders_scanned"] == 2
+    assert res["matched_orders"] == 1
+    assert len(res["matched_links"]) == 2
+    assert {(tid, k) for tid, k, _ in res["matched_links"]} == {
+        (tx1, "gmail:primary:m1"),
+        (tx2, "gmail:primary:m1"),
+    }
+    assert len(svc.get_evidence_items(["gmail:primary:m1"])) == 1

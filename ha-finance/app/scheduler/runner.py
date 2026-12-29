@@ -138,6 +138,71 @@ class SyncOrchestrator:
         self._bg_task = asyncio.create_task(_runner())
         return True
 
+    async def backfill_amazon_receipts(self, *, max_orders: int = 640) -> dict[str, Any]:
+        """Batch-fetch & link historical Gmail receipts for unclassified Amazon Order IDs."""
+        import re
+
+        order_re = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
+        txs = await self._repo.get_unlinked_amazon_order_txs(limit=max_orders * 2)
+        order_to_txs: dict[str, list[UUID]] = {}
+        for tx in txs:
+            txt = f"{tx.get('counterparty_name') or ''} {tx.get('description') or ''}"
+            m = order_re.search(txt)
+            if not m:
+                continue
+            oid = m.group(1)
+            if oid not in order_to_txs and len(order_to_txs) >= max_orders:
+                continue
+            order_to_txs.setdefault(oid, []).append(UUID(str(tx["id"])))
+
+        if not order_to_txs:
+            return {
+                "orders_scanned": 0,
+                "chunks_queried": 0,
+                "emails_cached": 0,
+                "matched_orders": 0,
+                "links_created": 0,
+                "errors": 0,
+            }
+
+        links_created = 0
+
+        async def _persist_links(chunk_links: list[tuple[UUID, str, str]]) -> None:
+            nonlocal links_created
+            for tx_id, ev_key, alias in chunk_links:
+                if await self._repo.link_evidence(
+                    transaction_id=tx_id,
+                    evidence_key=ev_key,
+                    source_account=alias,
+                    match_method="deterministic",
+                    evidence_date=None,
+                ):
+                    links_created += 1
+
+        res = await self._evidence.backfill_amazon_orders(
+            order_to_txs,
+            chunk_size=8,
+            max_chunks=max(1, (max_orders + 7) // 8),
+            on_chunk_links=_persist_links,
+        )
+
+        summary = {
+            "orders_scanned": int(res["orders_scanned"]),
+            "chunks_queried": int(res["chunks_queried"]),
+            "emails_cached": int(res["emails_cached"]),
+            "matched_orders": int(res["matched_orders"]),
+            "links_created": links_created,
+            "errors": int(res["errors"]),
+        }
+        logger.info("Amazon receipt backfill complete: %s", summary)
+        return summary
+
+    def trigger_amazon_receipt_backfill(self, *, max_orders: int = 640) -> bool:
+        """Start historical Amazon Order-ID Gmail backfill in the background."""
+        return self.start_background_job(
+            lambda: self.backfill_amazon_receipts(max_orders=max_orders)
+        )
+
     async def shutdown(self, *, timeout: float = 10.0) -> None:
         """Cancel and await any running background sync before DB pools are closed."""
         task = self._bg_task
