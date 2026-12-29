@@ -775,8 +775,14 @@ h3 {
   margin-bottom: 1.25rem;
 }
 
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 1.15rem;
+}
+
 @media (max-width: 560px) {
-  .acct-groups { grid-template-columns: 1fr; }
+  .acct-groups, .grid-2 { grid-template-columns: 1fr; }
 }
 
 .acct-group-card {

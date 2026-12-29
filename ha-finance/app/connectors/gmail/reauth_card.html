@@ -3,7 +3,7 @@
 {% set gmail_client_id = g.client_id %}
 {% set gmail_redirect_url = g.redirect_url %}
 {% set gmail_accounts = g.accounts %}
-<details class="provider-card" {% if g.pending_auth %}open{% endif %}>
+<details id="conn-gmail" class="provider-card" {% if g.pending_auth %}open{% endif %}>
   <summary>
     <div class="provider-card-left">
       <div class="acct-avatar" data-prov="gmail">GM</div>

@@ -246,5 +246,35 @@
       tooltip.style.left = x + "px";
       tooltip.style.top = y + "px";
     }
+
+    /* 9. Deep-Link Auto-Open (<details> cards & modals via URL #hash) */
+    function openHashTarget() {
+      const rawHash = (window.location.hash || "").replace(/^#/, "");
+      if (!rawHash) return;
+      const target = document.getElementById(rawHash);
+      if (!target) return;
+      if (target.tagName === "DETAILS") {
+        target.open = true;
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      } else if (target.classList.contains("modal-backdrop")) {
+        target.hidden = false;
+        const params = new URLSearchParams(window.location.search);
+        const prov = params.get("provider");
+        if (prov) {
+          const sel = target.querySelector('select[name="provider"]');
+          if (sel && Array.from(sel.options).some((o) => o.value === prov)) {
+            sel.value = prov;
+          }
+        }
+        const focusable = target.querySelector("input:not([type=hidden]), select, button");
+        if (focusable) focusable.focus();
+      } else {
+        const parentDetails = target.closest("details");
+        if (parentDetails) parentDetails.open = true;
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }
+    openHashTarget();
+    window.addEventListener("hashchange", openHashTarget);
   });
 })();

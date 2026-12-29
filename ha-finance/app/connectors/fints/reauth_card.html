@@ -35,7 +35,7 @@
 </div>
 {% endif %}
 
-<details class="provider-card" {% if fints_pending_tan or (fints_connections | selectattr('needs_sca') | list | length > 0) %}open{% endif %}>
+<details id="conn-fints" class="provider-card" {% if fints_pending_tan or (fints_connections | selectattr('needs_sca') | list | length > 0) %}open{% endif %}>
   <summary>
     <div class="provider-card-left">
       <div class="acct-avatar" data-prov="fints">FT</div>

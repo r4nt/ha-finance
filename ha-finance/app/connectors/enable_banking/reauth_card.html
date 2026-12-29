@@ -1,6 +1,6 @@
 {% set eb = plugins.enable_banking %}
 {% set eb_open = (eb.pending_auth is not none) or (eb.sessions | selectattr('needs_reauth') | list | length > 0) %}
-<details class="provider-card" {% if eb_open %}open{% endif %}>
+<details id="conn-enable_banking" class="provider-card" {% if eb_open %}open{% endif %}>
   <summary>
     <div class="provider-card-left">
       <div class="acct-avatar" data-prov="enable_banking">EB</div>

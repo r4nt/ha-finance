@@ -820,7 +820,7 @@ async def test_ingress_ui_all_routes_fints_oauth_and_hardening(
         base_url="http://ingress.local",
         headers={"Origin": "http://ingress.local"},
     ) as client:
-        for path in ("/", "/reauth", "/inspector", "/transactions", "/agent"):
+        for path in ("/", "/reauth", "/inspector", "/transactions", "/agent", "/info"):
             r = await client.get(path, headers={"X-Ingress-Path": "/api/hassio_ingress/xyz"})
             assert r.status_code == 200
             assert r.headers["cache-control"] == "no-store, private"

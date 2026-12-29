@@ -10,13 +10,7 @@
     </p>
   </div>
   <div class="page-actions">
-    {% if counts_by_provider.get('comdirect', 0) > 0 %}
-    <form method="post" action="{{ base }}/reauth/comdirect/finanzreport/preview" style="margin:0;">
-      <input type="hidden" name="next_path" value="/vault">
-      <button type="submit" class="btn-secondary btn-flat">Finanzreport Cash Backfill</button>
-    </form>
-    {% endif %}
-    <button type="button" class="btn-secondary btn-flat" data-open-modal="reanalyze-modal">Re-Analyze</button>
+    <button type="button" class="btn-secondary btn-flat" data-open-modal="reanalyze-modal">Parse &amp; Backfill</button>
     <button type="button" class="btn-flat" data-open-modal="upload-modal">Upload Files</button>
   </div>
 </div>
@@ -149,22 +143,36 @@
   </div>
 </div>
 
-{# Re-Analyze Modal #}
+{# Parse & Backfill Modal #}
 <div class="modal-backdrop" id="reanalyze-modal" hidden>
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="reanalyze-modal-title">
     <div class="modal-head">
-      <h2 id="reanalyze-modal-title">Re-Analyze Archived Documents</h2>
+      <h2 id="reanalyze-modal-title">Parse &amp; Backfill Archived Documents</h2>
       <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
     </div>
-    <p class="muted" style="margin-top:0;">
-      Re-runs deterministic parsers on archived files and updates brokerage events &amp; tax lines in place with clean deduplication (no re-download or 2FA needed).
+
+    <h3 style="margin-top:0;">Brokerage Events &amp; Tax Lines</h3>
+    <p class="muted" style="margin-top:0.15rem;">
+      Re-runs deterministic brokerage parsers on archived files and updates trades, dividends, and tax lines in place (no re-download or 2FA needed).
     </p>
     <form method="post" action="{{ base }}/vault/reanalyze" style="display:grid; gap:0.55rem;">
-      <button type="submit" name="provider" value="all" class="btn-flat">Re-Analyze All Supported Documents</button>
+      <button type="submit" name="provider" value="all" class="btn-flat">Re-Analyze All Supported Brokers</button>
       <button type="submit" name="provider" value="trade_republic" class="btn-secondary btn-flat">Re-Analyze Trade Republic PDFs</button>
-      <button type="submit" name="provider" value="comdirect" class="btn-secondary btn-flat">Re-Analyze comdirect PDFs</button>
+      <button type="submit" name="provider" value="comdirect" class="btn-secondary btn-flat">Re-Analyze comdirect Depot PDFs</button>
       <button type="submit" name="provider" value="schwab" class="btn-secondary btn-flat">Re-Analyze Schwab Exports</button>
     </form>
+
+    {% if counts_by_provider.get('comdirect', 0) > 0 %}
+    <hr style="border:none; border-top:1px solid var(--border); margin:1.1rem 0;">
+    <h3 style="margin-top:0;">Historical Cash &amp; Card Backfill (comdirect)</h3>
+    <p class="muted" style="margin-top:0.15rem;">
+      Parses archived comdirect monthly <em>Finanzreport</em> PDFs to backfill historical Giro, Tagesgeld, and Visa cash transactions. Opens a dry-run preview before importing.
+    </p>
+    <form method="post" action="{{ base }}/reauth/comdirect/finanzreport/preview" style="display:grid; margin:0;">
+      <input type="hidden" name="next_path" value="/vault">
+      <button type="submit" class="btn-secondary btn-flat">Preview comdirect Finanzreport Backfill</button>
+    </form>
+    {% endif %}
   </div>
 </div>
 {% endblock %}

@@ -1133,6 +1133,21 @@ def create_ingress_app(
             ),
         )
 
+    @app.get("/info", response_class=HTMLResponse)
+    async def info_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request,
+            "info.html",
+            {
+                "base": _base_path(request),
+                "page": "info",
+                "sync_interval_hours": settings.sync_interval_hours,
+                "auto_refresh": False,
+                "msg": None,
+                "err": None,
+            },
+        )
+
     @app.get("/rules", response_class=HTMLResponse)
     async def rules_page(
         request: Request,

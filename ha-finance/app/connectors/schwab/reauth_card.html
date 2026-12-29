@@ -1,6 +1,6 @@
 {% set s = plugins.schwab %}
 {% set schwab_accounts = (accounts_by_provider.get('schwab', []) if accounts_by_provider is defined else []) %}
-<details class="provider-card" {% if s.pending_auth_url %}open{% endif %}>
+<details id="conn-schwab" class="provider-card" {% if s.pending_auth_url %}open{% endif %}>
   <summary>
     <div class="provider-card-left">
       <div class="acct-avatar" data-prov="schwab">CS</div>

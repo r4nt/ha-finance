@@ -1,0 +1,215 @@
+{% extends "base.html" %}
+{% block title %}Info &amp; Guide{% endblock %}
+{% block content %}
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">How ha-finance Works</h1>
+    <p class="page-subtitle">
+      What runs automatically in the background, what needs periodic approval, how FinTS &amp; brokerage connectors fit together, and how classification stays safe.
+    </p>
+  </div>
+  <div class="page-actions">
+    <a class="btn btn-secondary btn-flat" href="{{ base }}/reauth">Connections</a>
+    <a class="btn btn-secondary btn-flat" href="{{ base }}/vault">Document Vault</a>
+    <a class="btn btn-secondary btn-flat" href="{{ base }}/rules">Static Rules</a>
+  </div>
+</div>
+
+{# Section 1: Operating Rhythm — Automatic vs. Periodic Manual #}
+<div class="card card-flush">
+  <div class="card-head">
+    <div>
+      <h2>Operating Rhythm: Automatic vs. Manual</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
+        Background sync runs automatically every <strong>{{ sync_interval_hours }}h</strong>. Only 2FA-gated brokerages, 90-day PSD2 consents, and one-time historical backfills need your interaction.
+      </p>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="table-compact">
+      <thead>
+        <tr>
+          <th style="width:165px;">Cadence</th>
+          <th style="width:210px;">Component</th>
+          <th>What Happens</th>
+          <th style="width:140px;">Where</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="pill pill-ok">Automatic ({{ sync_interval_hours }}h)</span></td>
+          <td><strong>Enable Banking (PSD2)</strong></td>
+          <td>Pulls daily checking, savings, PayPal, and supported card transactions &amp; balances automatically.</td>
+          <td><a href="{{ base }}/reauth#conn-enable_banking">Enable Banking &rarr;</a></td>
+        </tr>
+        <tr>
+          <td><span class="pill pill-ok">Automatic ({{ sync_interval_hours }}h)</span></td>
+          <td><strong>FinTS / HBCI</strong></td>
+          <td>Once registered &amp; connected, pulls German bank accounts, Depot holdings, and credit-card/Visa statements directly in the background until your bank's SCA window expires.</td>
+          <td><a href="{{ base }}/reauth#conn-fints">FinTS / HBCI &rarr;</a></td>
+        </tr>
+        <tr>
+          <td><span class="pill pill-ok">Automatic ({{ sync_interval_hours }}h)</span></td>
+          <td><strong>Gmail Receipts &amp; ECB FX</strong></td>
+          <td>Matches incoming order/booking emails to newly synced transactions (read-only) and caches daily Bundesbank/ECB FX rates for multi-currency EUR conversion.</td>
+          <td><a href="{{ base }}/reauth#conn-gmail">Gmail Setup &rarr;</a></td>
+        </tr>
+        <tr>
+          <td><span class="pill pill-warn">Every ~2–4 Weeks</span></td>
+          <td><strong>Trade Republic</strong></td>
+          <td>Approve one 4-digit app code to sync cash, holdings, timeline trades/dividends, and archive new tax/trade PDFs in the vault.</td>
+          <td><a href="{{ base }}/reauth#conn-trade_republic">Trade Republic &rarr;</a></td>
+        </tr>
+        <tr>
+          <td><span class="pill pill-warn">Every ~2–4 Weeks</span></td>
+          <td><strong>comdirect REST API</strong></td>
+          <td>Approve photoTAN / app push to sync Depot holdings, brokerage trades, and download new PostBox PDFs (<em>Wertpapierabrechnung</em>, <em>Steuermitteilung</em>, <em>Finanzreport</em>).</td>
+          <td><a href="{{ base }}/reauth#conn-comdirect">comdirect &rarr;</a></td>
+        </tr>
+        <tr>
+          <td><span class="pill pill-warn">After Syncs</span></td>
+          <td><strong>Static Rules &rarr; AI Agent</strong></td>
+          <td>Run deterministic static matching first (zero LLM), then let your connected MCP AI agent classify the remaining long tail &amp; tag vacations.</td>
+          <td><a href="{{ base }}/rules">Static Rules &rarr;</a></td>
+        </tr>
+        <tr>
+          <td><span class="pill pill-accent">Every ~90 Days</span></td>
+          <td><strong>PSD2 / SCA Renewals</strong></td>
+          <td>EU banks expire Enable Banking consents (and FinTS SCA sessions) after ~90 days. A badge appears on <strong>Connections</strong> when re-approval is due.</td>
+          <td><a href="{{ base }}/reauth#conn-enable_banking">Renew Consent &rarr;</a></td>
+        </tr>
+        <tr>
+          <td><span class="pill pill-muted">Occasional / Backfill</span></td>
+          <td><strong>Schwab, Finanzreport &amp; Amazon CSV</strong></td>
+          <td>Import Schwab JSON/XLSX exports, backfill comdirect historical <em>Finanzreport</em> PDFs, or upload an Amazon GDPR Order History CSV/ZIP.</td>
+          <td>
+            <a href="{{ base }}/reauth#conn-schwab">Schwab</a> ·
+            <a href="{{ base }}/vault#reanalyze-modal">Finanzreport</a> ·
+            <a href="{{ base }}/rules#amazon-csv-modal">Amazon CSV</a>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{# Section 2: FinTS / HBCI #}
+<div class="card">
+  <div class="card-head">
+    <div>
+      <h2>FinTS / HBCI — Direct German Bank Sync</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
+        Why we use FinTS alongside Enable Banking and how to connect once you receive your FinTS Product ID.
+      </p>
+    </div>
+    <span class="pill pill-accent">German Banking Standard</span>
+  </div>
+  <div class="grid-2" style="gap:1.1rem;">
+    <div>
+      <h3 style="margin-top:0;">What FinTS Solves</h3>
+      <ul style="margin:0.35rem 0 0; padding-left:1.2rem; line-height:1.55;">
+        <li><strong>Credit cards &amp; Visa gaps:</strong> Many German banks (notably DKB) do not expose Visa/credit-card transactions over PSD2 / Enable Banking, or cap history tightly. FinTS talks directly to the bank's HBCI endpoint and retrieves checking, savings, and supported card accounts cleanly.</li>
+        <li><strong>Depot snapshots:</strong> German banks exposing Depot balances over FinTS sync holdings automatically on the regular schedule.</li>
+        <li><strong>No browser scraping or CAPTCHAs:</strong> Official bank-sanctioned protocol — works headless inside Home Assistant once your <code>FinTS Product ID</code> (from Deutsche Kreditwirtschaft) is entered.</li>
+      </ul>
+    </div>
+    <div>
+      <h3 style="margin-top:0;">Setup &amp; Day-to-Day Flow</h3>
+      <ol style="margin:0.35rem 0 0; padding-left:1.2rem; line-height:1.55;">
+        <li>Go to <a href="{{ base }}/reauth#conn-fints">Connections &rarr; FinTS / HBCI</a>, pick your bank preset (or enter BLZ + FinTS URL), and paste your registered <strong>FinTS Product ID</strong> and bank login.</li>
+        <li>Run the initial connect and approve the App-TAN / chipTAN prompt once.</li>
+        <li><strong>Deduplication:</strong> If the same checking account is also connected via Enable Banking, transactions match by account/dedup rules — or disable the overlapping account once FinTS is verified.</li>
+        <li>After setup, background sync runs every <strong>{{ sync_interval_hours }}h</strong> automatically; you only re-approve TAN when your bank's SCA window expires.</li>
+      </ol>
+    </div>
+  </div>
+</div>
+
+{# Section 3: Brokerage Across Accounts #}
+<div class="card card-flush">
+  <div class="card-head">
+    <div>
+      <h2>Brokerage &amp; Investments Across Accounts</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
+        Every broker feeds the unified <a href="{{ base }}/inspector">Portfolio</a> holdings view and the <a href="{{ base }}/fifo">Taxes &amp; Returns</a> (FIFO, IRR, TWR) engine.
+      </p>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="table-compact">
+      <thead>
+        <tr>
+          <th style="width:165px;">Broker</th>
+          <th style="width:170px;">Sync Method</th>
+          <th>Data Captured</th>
+          <th>Vault &amp; Tax Handling</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong><a href="{{ base }}/reauth#conn-trade_republic">Trade Republic</a></strong></td>
+          <td><span class="pill pill-warn">Manual App-TAN</span></td>
+          <td>Cash balance, live positions, timeline buy/sell/savings-plan executions, dividends, and interest.</td>
+          <td>Archives timeline PDFs (<em>Abrechnung</em>, <em>Steuerübersicht</em>) in <a href="{{ base }}/vault?provider=trade_republic">Vault</a> and parses German tax lines (KapESt, Soli, Vorabpauschale).</td>
+        </tr>
+        <tr>
+          <td><strong><a href="{{ base }}/reauth#conn-comdirect">comdirect</a></strong></td>
+          <td><span class="pill pill-warn">Manual photoTAN</span></td>
+          <td>Depot holdings, brokerage transactions, and full PostBox PDF archive.</td>
+          <td>Automatically merges paired <em>Wertpapierabrechnung</em> + <em>Steuermitteilung</em> PDFs into <code>brokerage_events</code>. Historical Giro/Visa cash can be backfilled from archived <em>Finanzreport</em> PDFs via <a href="{{ base }}/vault#reanalyze-modal">Vault &rarr; Parse &amp; Backfill</a>.</td>
+        </tr>
+        <tr>
+          <td><strong><a href="{{ base }}/reauth#conn-schwab">Charles Schwab</a></strong></td>
+          <td><span class="pill pill-muted">JSON / XLSX Import</span></td>
+          <td>USD holdings, equity/RSU/ESPP vests, sales, dividends, and USD wire transfers.</td>
+          <td>Import Transaction History (<code>.json</code>) &amp; Equity Award Center (<code>.xlsx</code>) directly in <a href="{{ base }}/reauth#conn-schwab">Connections &rarr; Charles Schwab</a> (or <a href="{{ base }}/vault?provider=schwab#upload-modal">Upload to Vault</a>). Converts each vest/trade to EUR via Bundesbank daily FX and auto-pairs USD&rarr;EUR wires.</td>
+        </tr>
+        <tr>
+          <td><strong><a href="{{ base }}/reauth#conn-fints">FinTS Depot</a></strong></td>
+          <td><span class="pill pill-ok">Automatic</span></td>
+          <td>Latest holdings snapshots for German banks exposing Depot balances over FinTS.</td>
+          <td>Supplements live portfolio valuation automatically; pair with PostBox PDFs for full trade &amp; tax history.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div style="padding:0.85rem 1.15rem; border-top:1px solid var(--border); font-size:0.84rem;">
+    <strong>Understanding the 3 return metrics on <a href="{{ base }}/fifo">Taxes &amp; Returns</a>:</strong>
+    <span class="muted">
+      <strong>FIFO Realized</strong> computes German tax-lot gain/loss in EUR (strict first-in, first-out cost basis per ISIN);
+      <strong>IRR (XIRR)</strong> measures your personal money-weighted annualized return accounting for when you deposited or withdrew cash (including open positions valued today);
+      <strong>TWR</strong> measures pure time-weighted investment performance independent of deposit timing.
+      Use <strong>Vault &rarr; Parse &amp; Backfill</strong> anytime to re-parse archived brokerage PDFs without re-downloading.
+    </span>
+  </div>
+</div>
+
+{# Section 4: Classification, Vacations & Security #}
+<div class="grid-2" style="gap:1rem;">
+  <div class="card">
+    <div class="card-head">
+      <h2>Classification &amp; Vacations</h2>
+    </div>
+    <ol style="margin:0; padding-left:1.2rem; line-height:1.58; font-size:0.86rem;">
+      <li><strong>Deterministic Static Pipeline first (<a href="{{ base }}/rules">Static Rules</a>):</strong> Eliminates internal transfers, Visa settlements, PayPal pass-through double-counting, USD&rarr;EUR brokerage wires, refunds/PKV reimbursements, single-item Amazon receipts (Gmail + GDPR CSV), and priority merchant rules with zero LLM cost.</li>
+      <li><strong>Upgrading earlier LLM guesses:</strong> Tick <strong>Also overwrite LLM agent matches</strong> on <a href="{{ base }}/rules">Static Rules</a> whenever you add new rules or import new receipts. Dry-run previews exact replacements (<code>[Replaces LLM: ...]</code>), preserves vacation trips, never touches manual UI edits or <code>manual</code>/<code>pinned</code> tags, and writes one atomic audit batch.</li>
+      <li><strong>Scoped AI Agent (<a href="{{ base }}/agent">Agent &amp; Audit</a>):</strong> Connect any MCP/REST agent to port <code>:8080</code>. It inspects linked receipt text on demand, splits multi-item orders, auto-attaches <code>evidence_keys</code>, and discovers cross-year vacations (<code>trip_id</code> orthogonal to categories on <a href="{{ base }}/vacations">Vacations</a>).</li>
+      <li><strong>1-Click Rollback &amp; Portability:</strong> Every static or agent batch can be rolled back in one click on <a href="{{ base }}/agent">Agent &amp; Audit</a>. Export categories, rules, and trips as JSON on <a href="{{ base }}/rules">Static Rules</a> to migrate cleanly into Home Assistant.</li>
+    </ol>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2>Privacy &amp; Security Guarantees</h2>
+    </div>
+    <ul style="margin:0; padding-left:1.2rem; line-height:1.58; font-size:0.86rem;">
+      <li><strong>Strictly read-only upstream:</strong> No payment initiation, no trading, and Gmail is scoped strictly to <code>gmail.readonly</code>.</li>
+      <li><strong>Dual PostgreSQL role isolation:</strong> Raw bank facts are written only by <code>ha_finance_ingestor</code>. The Agent API runs as <code>ha_finance_agent_api</code>, which cannot modify raw transactions/balances and has no <code>SELECT</code> privilege on IBANs or external account IDs.</li>
+      <li><strong>Encrypted local vault:</strong> Bank credentials and archived PDFs stay encrypted on disk in <code>/data</code> and are never exposed over the Agent API.</li>
+      <li><strong>Ingress-only admin UI:</strong> Port <code>:8099</code> is strictly isolated for Home Assistant Ingress (zero external CDNs, CSRF-protected POSTs, local CSS/JS only); port <code>:8080</code> requires a rotatable Bearer token.</li>
+    </ul>
+  </div>
+</div>
+
+{% endblock %}
