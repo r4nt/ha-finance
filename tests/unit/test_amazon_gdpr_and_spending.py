@@ -41,8 +41,10 @@ def test_amazon_gdpr_csv_zip_parsing_matching_and_static_evidence() -> None:
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("Retail.OrderHistory.1/Retail.OrderHistory.1.csv", retail_csv)
-        zf.writestr("Digital-Orders/Digital Orders.csv", digital_csv)
+        zf.writestr("Your Amazon Orders/Order History.csv", retail_csv)
+        zf.writestr("Your Amazon Orders/Digital Content Orders.csv", digital_csv)
+        zf.writestr("Your Amazon Orders/Digital Returns.csv", digital_csv)
+        zf.writestr("Additional Data/Retail.TransactionalInvoicing.1.csv", retail_csv)
         zf.writestr("Unrelated/Addresses.csv", "Name,City\nTest,Berlin\n")
 
     orders = parse_amazon_gdpr_upload(buf.getvalue(), filename="Your_Orders.zip")

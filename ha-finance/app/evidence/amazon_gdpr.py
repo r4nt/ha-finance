@@ -17,8 +17,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
-_MAX_ZIP_FILES = 25
-_MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+_MAX_ZIP_FILES = 50
+_MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
 _AMAZON_ORDER_ID_RE = re.compile(r"\b((?:\d{3}|D\d{2})-\d{7}-\d{7})\b", re.IGNORECASE)
 _AMAZON_TX_RE = re.compile(r"(?:\bamazon\b|\bamzn\b)", re.IGNORECASE)
 _CARD_DATE_VOM_RE = re.compile(r"\bvom\s+(\d{2})\.(\d{2})\.(\d{4})\b", re.IGNORECASE)
@@ -118,6 +118,7 @@ class AmazonOrderRecord:
         return {
             "evidence_key": evidence_key,
             "source_type": "amazon_order_csv",
+            "source_file": self.source_file,
             "account_alias": account_alias,
             "order_id": self.order_id,
             "date": self.order_date.isoformat(),
@@ -169,6 +170,12 @@ def _parse_date(raw: str | None) -> date | None:
             return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
         except ValueError:
             return None
+    m_de = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})", s)
+    if m_de:
+        try:
+            return date(int(m_de.group(3)), int(m_de.group(2)), int(m_de.group(1)))
+        except ValueError:
+            return None
     m_us = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})", s)
     if m_us:
         yr = int(m_us.group(3))
@@ -202,34 +209,82 @@ def parse_amazon_order_csv_text(
     orders_by_id: dict[str, AmazonOrderRecord] = {}
     for raw_row in reader:
         row = {(k or "").strip().lower(): (v or "").strip() for k, v in raw_row.items() if k}
-        oid = _pick_col(row, "order id", "order_id", "bestellnummer")
+        oid = _pick_col(row, "order id", "order_id", "orderid", "bestellnummer")
         if not oid or not _AMAZON_ORDER_ID_RE.fullmatch(oid):
             continue
         status = _pick_col(row, "order status", "status").lower()
         if "cancel" in status or "storn" in status:
             continue
 
-        order_date = _parse_date(_pick_col(row, "order date", "order_date", "bestelldatum"))
+        order_date = _parse_date(
+            _pick_col(row, "order date", "order_date", "orderdate", "bestelldatum")
+        )
         if order_date is None:
             continue
-        ship_date = _parse_date(_pick_col(row, "ship date", "ship_date", "versanddatum"))
-        product = _pick_col(row, "product name", "title", "item name", "produktname", "artikelname")
+        ship_date = _parse_date(
+            _pick_col(row, "ship date", "ship_date", "shipdate", "versanddatum")
+        )
+        product = _pick_col(
+            row,
+            "product name",
+            "productname",
+            "title",
+            "item name",
+            "produktname",
+            "artikelname",
+        )
         if not product:
             product = f"Amazon item ({_pick_col(row, 'asin') or oid})"
         currency = (
-            _pick_col(row, "currency", "our price currency", "währung", "waehrung") or "EUR"
+            _pick_col(
+                row,
+                "currency",
+                "our price currency",
+                "ourpricecurrency",
+                "basecurrencycode",
+                "währung",
+                "waehrung",
+            )
+            or "EUR"
         ).upper()[:3]
         website = _pick_col(row, "website", "marketplace")
         asin = _pick_col(row, "asin")
 
-        qty_raw = _pick_col(row, "quantity", "original quantity", "menge")
+        qty_raw = _pick_col(
+            row, "quantity", "original quantity", "originalquantity", "quantityordered", "menge"
+        )
         try:
             qty = max(1, int(Decimal(qty_raw))) if qty_raw else 1
         except (InvalidOperation, ValueError):
             qty = 1
 
-        unit_price = _parse_money(_pick_col(row, "unit price", "our price", "item subtotal"))
-        total_owed = _parse_money(_pick_col(row, "total owed", "item total", "our price"))
+        unit_price = _parse_money(
+            _pick_col(
+                row,
+                "unit price",
+                "purchase price per unit",
+                "our price",
+                "ourprice",
+                "ourpriceamount",
+                "item subtotal",
+                "price",
+            )
+        )
+        total_owed = _parse_money(
+            _pick_col(
+                row,
+                "total owed",
+                "item total",
+                "total price",
+                "order total",
+                "transactionamount",
+                "componentprice",
+                "our price",
+                "ourprice",
+                "ourpriceamount",
+                "price",
+            )
+        )
         if total_owed is None:
             sub = _parse_money(_pick_col(row, "shipment item subtotal")) or Decimal("0.00")
             tax = _parse_money(_pick_col(row, "shipment item subtotal tax")) or Decimal("0.00")
@@ -250,17 +305,28 @@ def parse_amazon_order_csv_text(
                 source_file=source_file,
             )
             orders_by_id[oid] = rec
-        rec.items.append(
-            AmazonOrderItem(
-                product_name=product[:200],
-                quantity=qty,
-                unit_price=unit_price,
-                total_owed=abs(total_owed),
-                asin=asin,
-                ship_date=ship_date,
-                currency=currency,
-            )
+        new_item = AmazonOrderItem(
+            product_name=product[:200],
+            quantity=qty,
+            unit_price=unit_price,
+            total_owed=abs(total_owed),
+            asin=asin,
+            ship_date=ship_date,
+            currency=currency,
         )
+        # Amazon Digital Content Orders often emit duplicate 0.00 entitlement rows per order+ASIN
+        if (
+            oid.upper().startswith("D")
+            and new_item.total_owed == Decimal("0.00")
+            and any(
+                it.product_name == new_item.product_name
+                and it.asin == new_item.asin
+                and it.total_owed == Decimal("0.00")
+                for it in rec.items
+            )
+        ):
+            continue
+        rec.items.append(new_item)
 
     result = list(orders_by_id.values())
     for r in result:
@@ -286,11 +352,15 @@ def parse_amazon_gdpr_upload(
                 if not name.lower().endswith(".csv"):
                     continue
                 base = name.rsplit("/", 1)[-1].lower()
+                base_norm = re.sub(r"[\s._-]+", "", base)
+                full_norm = re.sub(r"[\s._-]+", "", name.lower())
+                if "return" in base_norm or "invoic" in base_norm:
+                    continue
                 if not (
-                    "orderhistory" in base
-                    or "order_history" in base
-                    or ("digital" in base and "order" in base)
-                    or ("retail" in base and "order" in base)
+                    "orderhistory" in base_norm
+                    or ("digital" in base_norm and ("order" in base_norm or "item" in base_norm))
+                    or ("digitalordering" in full_norm and "item" in base_norm)
+                    or ("retail" in base_norm and "order" in base_norm)
                 ):
                     continue
                 csv_count += 1
@@ -298,7 +368,7 @@ def parse_amazon_gdpr_upload(
                     raise ValueError("ZIP archive contains too many order CSV files")
                 total_uncompressed += info.file_size
                 if total_uncompressed > _MAX_UNCOMPRESSED_BYTES:
-                    raise ValueError("ZIP archive exceeds maximum uncompressed size (50 MiB)")
+                    raise ValueError("ZIP archive exceeds maximum uncompressed size (150 MiB)")
                 data = zf.read(info)
                 text = data.decode("utf-8-sig", errors="replace")
                 for rec in parse_amazon_order_csv_text(text, source_file=base):

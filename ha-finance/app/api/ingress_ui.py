@@ -1249,11 +1249,18 @@ def create_ingress_app(
         amazon_file: Annotated[UploadFile, File()],
         account_alias: str = Form(default="amazon_gdpr"),
     ) -> RedirectResponse:
-        max_bytes = 25 * 1024 * 1024
+        max_bytes = 250 * 1024 * 1024
         raw = await amazon_file.read(max_bytes + 1)
-        if not raw or len(raw) > max_bytes:
+        if not raw:
+            return ingress_redirect(request, "/rules", err="Uploaded Amazon CSV/ZIP file is empty.")
+        if len(raw) > max_bytes:
             return ingress_redirect(
-                request, "/rules", err="Amazon CSV/ZIP file must be between 1B and 25MiB."
+                request,
+                "/rules",
+                err=(
+                    "Amazon CSV/ZIP file exceeds 250 MiB limit. Tip: unzip it and upload "
+                    "just Retail.OrderHistory.*.csv (and Digital Items.csv)."
+                ),
             )
         try:
             res = await orchestrator.import_amazon_gdpr_orders(
