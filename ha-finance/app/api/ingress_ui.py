@@ -12,6 +12,7 @@ import csv
 import io
 import json
 import re
+import zipfile
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -38,6 +39,11 @@ from app.connectors.comdirect.pdf_parser import (
     COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID,
     combine_comdirect_pdf_events,
     parse_comdirect_pdf,
+)
+from app.connectors.flatex.pdf_parser import (
+    FLATEX_DEFAULT_DEPOT_ACCOUNT_ID,
+    combine_flatex_pdf_events,
+    parse_flatex_pdf,
 )
 from app.connectors.schwab.json_import import parse_schwab_json_export
 from app.connectors.trade_republic.pdf_parser import (
@@ -92,7 +98,7 @@ _STATIC_ASSETS: dict[str, str] = {
 _CARD_TEMPLATE_RE = re.compile(r"\A[a-z0-9_]+/reauth_card\.html\Z")
 _GMAIL_ID_RE = re.compile(r"\A[A-Za-z0-9]{1,64}\Z", re.ASCII)
 _VAULT_UPLOAD_PROVIDERS: frozenset[str] = frozenset(
-    {"trade_republic", "schwab", "comdirect", "dkb", "gmail", "manual"}
+    {"trade_republic", "schwab", "comdirect", "flatex", "dkb", "gmail", "manual"}
 )
 _SAFE_DOWNLOAD_MIMES: frozenset[str] = frozenset(
     {
@@ -104,6 +110,9 @@ _SAFE_DOWNLOAD_MIMES: frozenset[str] = frozenset(
     }
 )
 _MAX_VAULT_UPLOAD_FILES = 20
+_MAX_VAULT_ZIP_BYTES = 50 * 1024 * 1024  # 50 MiB compressed bulk ZIP upload
+_MAX_VAULT_ZIP_MEMBERS = 250
+_ALLOWED_ZIP_MEMBER_EXTS: frozenset[str] = frozenset({".pdf", ".json", ".xlsx", ".csv"})
 _INGRESS_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
@@ -331,6 +340,27 @@ async def _reanalyze_vault_document(
         acct_id = await ingestor_repo.upsert_account(acct)
         updated = await ingestor_repo.insert_brokerage_events(
             acct_id, [ev], replace_on_conflict=True
+        )
+        return "parsed", updated
+
+    if provider == "flatex" and raw.startswith(b"%PDF-"):
+        ext_id = (
+            str(meta.get("account_external_id") or "").strip() or FLATEX_DEFAULT_DEPOT_ACCOUNT_ID
+        )
+        evs = await asyncio.to_thread(parse_flatex_pdf, raw, account_external_id=ext_id)
+        evs = [e.model_copy(update={"source_doc_key": doc_key}) for e in evs]
+        acct = CanonicalAccount(
+            provider="flatex",
+            institution_name="flatex",
+            institution_country="DE",
+            external_id=ext_id,
+            alias="flatex_depot",
+            account_type=AccountType.BROKERAGE,
+            currency="EUR",
+        )
+        acct_id = await ingestor_repo.upsert_account(acct)
+        updated = await ingestor_repo.insert_brokerage_events(
+            acct_id, evs, replace_on_conflict=True
         )
         return "parsed", updated
 
@@ -1635,33 +1665,106 @@ def create_ingress_app(
         archived = 0
         parsed_events = 0
         parse_errors = 0
+        uploaded_entries: list[tuple[bytes, str, str | None]] = []
+
         for upload in files:
-            raw = await upload.read(MAX_DOC_BYTES + 1)
+            fname = str(upload.filename or "document.bin")
+            is_zip = fname.lower().endswith(".zip")
+            read_limit = _MAX_VAULT_ZIP_BYTES if is_zip else MAX_DOC_BYTES
+            raw = await upload.read(read_limit + 1)
             if not raw:
                 return ingress_redirect(request, "/vault", err="Uploaded file is empty.")
-            if len(raw) > MAX_DOC_BYTES:
+            if len(raw) > read_limit:
                 return ingress_redirect(
                     request,
                     "/vault",
-                    err=f"Uploaded file exceeds {MAX_DOC_BYTES // (1024 * 1024)} MiB limit.",
+                    err=f"Uploaded file exceeds {read_limit // (1024 * 1024)} MiB limit.",
                 )
-            fname = str(upload.filename or "document.bin")
-            if fname.lower().endswith(".pdf") and not raw.startswith(b"%PDF-"):
-                return ingress_redirect(
-                    request, "/vault", err=f"{sanitize_doc_filename(fname)} is not a valid PDF."
-                )
-            ctype = _infer_upload_content_type(raw, fname, upload.content_type)
-            acct_ext = (
-                schwab_override.external_id
-                if schwab_override is not None
-                else (
-                    TR_DEPOT_ACCOUNT_ID
-                    if clean_provider == "trade_republic"
-                    else (
-                        COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID if clean_provider == "comdirect" else ""
+            if is_zip:
+                try:
+                    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                        member_count = 0
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            norm_name = info.filename.replace("\\", "/")
+                            if (
+                                norm_name.startswith("/")
+                                or ".." in norm_name.split("/")
+                                or "/__MACOSX/" in f"/{norm_name}"
+                                or Path(norm_name).name.startswith("._")
+                            ):
+                                continue
+                            base_name = Path(norm_name).name
+                            if Path(base_name).suffix.lower() not in _ALLOWED_ZIP_MEMBER_EXTS:
+                                continue
+                            member_count += 1
+                            if member_count > _MAX_VAULT_ZIP_MEMBERS:
+                                return ingress_redirect(
+                                    request,
+                                    "/vault",
+                                    err=(
+                                        f"ZIP archive contains more than "
+                                        f"{_MAX_VAULT_ZIP_MEMBERS} supported documents."
+                                    ),
+                                )
+                            if info.file_size > MAX_DOC_BYTES:
+                                return ingress_redirect(
+                                    request,
+                                    "/vault",
+                                    err=(
+                                        f"{sanitize_doc_filename(base_name)} exceeds "
+                                        f"{MAX_DOC_BYTES // (1024 * 1024)} MiB limit."
+                                    ),
+                                )
+                            with zf.open(info) as zmember:
+                                m_bytes = zmember.read(MAX_DOC_BYTES + 1)
+                            if not m_bytes or len(m_bytes) > MAX_DOC_BYTES:
+                                continue
+                            if base_name.lower().endswith(".pdf") and not m_bytes.startswith(
+                                b"%PDF-"
+                            ):
+                                continue
+                            uploaded_entries.append((m_bytes, base_name, None))
+                except (zipfile.BadZipFile, RuntimeError):
+                    return ingress_redirect(
+                        request,
+                        "/vault",
+                        err=(
+                            f"{sanitize_doc_filename(fname)} is not a valid "
+                            "unencrypted ZIP archive."
+                        ),
                     )
+            else:
+                if fname.lower().endswith(".pdf") and not raw.startswith(b"%PDF-"):
+                    return ingress_redirect(
+                        request, "/vault", err=f"{sanitize_doc_filename(fname)} is not a valid PDF."
+                    )
+                uploaded_entries.append((raw, fname, upload.content_type))
+
+        if not uploaded_entries:
+            return ingress_redirect(
+                request,
+                "/vault",
+                err="No supported documents (.pdf, .json, .xlsx, .csv) found in upload.",
+            )
+
+        acct_ext = (
+            schwab_override.external_id
+            if schwab_override is not None
+            else (
+                TR_DEPOT_ACCOUNT_ID
+                if clean_provider == "trade_republic"
+                else (
+                    COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID
+                    if clean_provider == "comdirect"
+                    else (FLATEX_DEFAULT_DEPOT_ACCOUNT_ID if clean_provider == "flatex" else "")
                 )
             )
+        )
+        archived_items: list[tuple[bytes, dict[str, Any]]] = []
+        for raw, fname, decl_ctype in uploaded_entries:
+            ctype = _infer_upload_content_type(raw, fname, decl_ctype)
             extra_meta: dict[str, Any] = {"uploaded_manually": True}
             if schwab_override is not None:
                 extra_meta["account_alias"] = schwab_override.alias
@@ -1677,11 +1780,78 @@ def create_ingress_app(
             if parse_now:
                 found = doc_vault.get(doc_key)
                 if found is not None:
+                    archived_items.append(found)
+
+        if parse_now and archived_items:
+            if clean_provider == "flatex":
+                fl_acct = CanonicalAccount(
+                    provider="flatex",
+                    institution_name="flatex",
+                    institution_country="DE",
+                    external_id=FLATEX_DEFAULT_DEPOT_ACCOUNT_ID,
+                    alias="flatex_depot",
+                    account_type=AccountType.BROKERAGE,
+                    currency="EUR",
+                )
+                fl_acct_id = await ingestor_repo.upsert_account(fl_acct)
+                fl_parsed: list[CanonicalBrokerageEvent] = []
+                for raw_b, meta in archived_items:
+                    if not raw_b.startswith(b"%PDF-"):
+                        continue
+                    try:
+                        evs = await asyncio.to_thread(
+                            parse_flatex_pdf,
+                            raw_b,
+                            account_external_id=FLATEX_DEFAULT_DEPOT_ACCOUNT_ID,
+                        )
+                        dk = str(meta.get("doc_key") or "")
+                        fl_parsed.extend(e.model_copy(update={"source_doc_key": dk}) for e in evs)
+                    except ValueError as exc:
+                        if not str(exc).startswith("Non-transaction flatex document"):
+                            parse_errors += 1
+                if fl_parsed:
+                    merged_fl = combine_flatex_pdf_events(fl_parsed)
+                    parsed_events += await ingestor_repo.insert_brokerage_events(
+                        fl_acct_id, merged_fl, replace_on_conflict=True
+                    )
+            elif clean_provider == "comdirect":
+                cd_acct = CanonicalAccount(
+                    provider="comdirect",
+                    institution_name="comdirect",
+                    institution_country="DE",
+                    external_id=COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID,
+                    alias="comdirect_depot",
+                    account_type=AccountType.BROKERAGE,
+                    currency="EUR",
+                )
+                cd_acct_id = await ingestor_repo.upsert_account(cd_acct)
+                cd_parsed: list[CanonicalBrokerageEvent] = []
+                for raw_b, meta in archived_items:
+                    if not raw_b.startswith(b"%PDF-"):
+                        continue
+                    try:
+                        ev = await asyncio.to_thread(
+                            parse_comdirect_pdf,
+                            raw_b,
+                            account_external_id=COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID,
+                        )
+                        cd_parsed.append(
+                            ev.model_copy(update={"source_doc_key": str(meta.get("doc_key") or "")})
+                        )
+                    except ValueError:
+                        parse_errors += 1
+                if cd_parsed:
+                    merged_cd = combine_comdirect_pdf_events(cd_parsed)
+                    parsed_events += await ingestor_repo.insert_brokerage_events(
+                        cd_acct_id, merged_cd, replace_on_conflict=True
+                    )
+            else:
+                for raw_b, meta in archived_items:
                     try:
                         status, ev_count = await _reanalyze_vault_document(
                             ingestor_repo,
-                            raw=found[0],
-                            meta=found[1],
+                            raw=raw_b,
+                            meta=meta,
                             schwab_accounts_by_ext=schwab_map,
                             schwab_override=schwab_override,
                         )
@@ -1735,6 +1905,7 @@ def create_ingress_app(
         # Geschäftsabrechnung + Steuermitteilung PDFs merge cleanly)
         tr_groups: dict[str, list[tuple[bytes, dict[str, Any]]]] = {}
         cd_groups: dict[str, list[tuple[bytes, dict[str, Any]]]] = {}
+        fl_groups: dict[str, list[tuple[bytes, dict[str, Any]]]] = {}
         standalone: list[tuple[bytes, dict[str, Any]]] = []
         for key in targets:
             found = doc_vault.get(key)
@@ -1752,6 +1923,12 @@ def create_ingress_app(
                     or COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID
                 )
                 cd_groups.setdefault(cd_ext, []).append((raw_b, meta))
+            elif meta.get("provider") == "flatex" and not clean_key:
+                fl_ext = (
+                    str(meta.get("account_external_id") or "").strip()
+                    or FLATEX_DEFAULT_DEPOT_ACCOUNT_ID
+                )
+                fl_groups.setdefault(fl_ext, []).append((raw_b, meta))
             else:
                 standalone.append((raw_b, meta))
 
@@ -1840,6 +2017,40 @@ def create_ingress_app(
                 merged_cd = combine_comdirect_pdf_events(cd_parsed)
                 updated_events += await ingestor_repo.insert_brokerage_events(
                     cd_acct_id, merged_cd, replace_on_conflict=True
+                )
+
+        for fl_ext, fl_docs in fl_groups.items():
+            fl_acct = CanonicalAccount(
+                provider="flatex",
+                institution_name="flatex",
+                institution_country="DE",
+                external_id=fl_ext,
+                alias="flatex_depot",
+                account_type=AccountType.BROKERAGE,
+                currency="EUR",
+            )
+            fl_acct_id = await ingestor_repo.upsert_account(fl_acct)
+            fl_parsed_batch: list[CanonicalBrokerageEvent] = []
+            for raw_b, meta in fl_docs:
+                if not raw_b.startswith(b"%PDF-"):
+                    skipped_docs += 1
+                    continue
+                try:
+                    evs = await asyncio.to_thread(
+                        parse_flatex_pdf, raw_b, account_external_id=fl_ext
+                    )
+                    dk = str(meta.get("doc_key") or "")
+                    fl_parsed_batch.extend(e.model_copy(update={"source_doc_key": dk}) for e in evs)
+                    parsed_docs += 1
+                except ValueError as exc:
+                    if str(exc).startswith("Non-transaction flatex document"):
+                        skipped_docs += 1
+                    else:
+                        failed_docs += 1
+            if fl_parsed_batch:
+                merged_fl_batch = combine_flatex_pdf_events(fl_parsed_batch)
+                updated_events += await ingestor_repo.insert_brokerage_events(
+                    fl_acct_id, merged_fl_batch, replace_on_conflict=True
                 )
 
         for raw_b, meta in standalone:
@@ -2014,6 +2225,8 @@ def create_ingress_app(
             if irr_report.portfolio is not None and not sel_acct and not sel_sec:
                 irr_rows.append(irr_report.portfolio)
 
+        brokerage_accounts = await ingestor_repo.list_brokerage_accounts()
+
         return templates.TemplateResponse(
             request,
             "fifo.html",
@@ -2033,6 +2246,7 @@ def create_ingress_app(
                 "kap_summary": filtered_kap,
                 "income_entries": filtered_income,
                 "accounts_opts": accounts_opts,
+                "brokerage_accounts": brokerage_accounts,
                 "years_opts": years_opts,
                 "sec_opts": sec_opts,
                 "default_report_year": default_report_year,
@@ -2044,6 +2258,56 @@ def create_ingress_app(
                 "msg": clean_banner(msg),
                 "err": clean_banner(err or fx_err),
             },
+        )
+
+    @app.post("/fifo/depot-transfer")
+    async def fifo_depot_transfer(
+        request: Request,
+        source_account_id: str = Form(...),
+        target_account_id: str = Form(...),
+        transfer_date: str = Form(...),
+    ) -> RedirectResponse:
+        try:
+            src_uuid = UUID(source_account_id.strip())
+            tgt_uuid = UUID(target_account_id.strip())
+            tx_dt = date.fromisoformat(transfer_date.strip())
+        except ValueError:
+            return ingress_redirect(
+                request,
+                "/fifo",
+                err="Invalid source depot, target depot, or transfer date (use YYYY-MM-DD).",
+            )
+        try:
+            res = await ingestor_repo.record_depot_transfer(
+                source_account_id=src_uuid,
+                target_account_id=tgt_uuid,
+                transfer_date=tx_dt,
+            )
+        except ValueError as exc:
+            return ingress_redirect(request, "/fifo", err=str(exc))
+        sec_cnt = int(res["transferred_securities"])
+        if sec_cnt == 0:
+            return ingress_redirect(
+                request,
+                "/fifo",
+                err=(
+                    f"No open FIFO positions found on {res['source_alias']} "
+                    f"as of {tx_dt.isoformat()}."
+                ),
+            )
+        paired_note = (
+            f" ({res['paired_existing_ins']} auto-paired with existing broker transfer-in PDF(s))"
+            if res["paired_existing_ins"]
+            else ""
+        )
+        return ingress_redirect(
+            request,
+            "/fifo",
+            msg=(
+                f"Recorded tax-neutral Depotübertrag of {sec_cnt} security position(s) "
+                f"from {res['source_alias']} → {res['target_alias']} on {tx_dt.isoformat()}"
+                f"{paired_note}."
+            ),
         )
 
     @app.get("/fifo/export.csv")

@@ -17,12 +17,50 @@
         </span>
       {% endfor %}
     {% endif %}
+    {% if brokerage_accounts and brokerage_accounts | length >= 2 %}
+    <button type="button" class="btn-secondary btn-flat" data-open-modal="depot-transfer-modal">Depot Transfer</button>
+    {% endif %}
     <form method="post" action="{{ base }}/prices/refresh" style="margin:0;">
       <input type="hidden" name="next_path" value="/fifo">
       <button type="submit" class="btn-secondary btn-flat">Refresh Prices</button>
     </form>
   </div>
 </div>
+
+{% if report and report.depot_transfer_candidates %}
+{% for cand in report.depot_transfer_candidates %}
+<div class="card" style="margin-bottom:1rem; border-left:4px solid var(--accent); padding:0.95rem 1.2rem;">
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:1rem; flex-wrap:wrap;">
+    <div>
+      <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+        <span class="pill pill-info">Detected Depotübertrag</span>
+        <strong>{{ cand.source_alias }} &rarr; {{ cand.target_alias }}</strong>
+        <span class="muted" style="font-size:0.84rem;">
+          {{ cand.matched_securities | length }} of {{ cand.total_source_open_count }} open position(s) matched
+          ({{ cand.total_cost_basis_eur | money }} EUR cost basis)
+        </span>
+      </div>
+      <p class="muted" style="margin:0.35rem 0 0; font-size:0.82rem;">
+        <code>{{ cand.source_alias }}</code> holds exact matching open FIFO lots for shortfalls/holdings on <code>{{ cand.target_alias }}</code>.
+        Confirm to carry over all original acquisition dates &amp; EUR cost bases tax-neutrally (per-depot FIFO is never merged automatically without confirmation).
+      </p>
+      <details class="advanced" style="margin-top:0.35rem;">
+        <summary style="font-size:0.78rem;">Matched securities ({{ cand.matched_securities | length }})</summary>
+        <div class="muted" style="font-size:0.78rem; margin-top:0.25rem;">
+          {% for sec in cand.matched_securities %}<code>{{ sec }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+        </div>
+      </details>
+    </div>
+    <form method="post" action="{{ base }}/fifo/depot-transfer" style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap; margin:0;">
+      <input type="hidden" name="source_account_id" value="{{ cand.source_account_id }}">
+      <input type="hidden" name="target_account_id" value="{{ cand.target_account_id }}">
+      <input type="date" name="transfer_date" value="{{ cand.suggested_date.isoformat() }}" aria-label="Transfer Date" style="width:auto;" required>
+      <button type="submit" class="btn-flat">Confirm &amp; Transfer Lots</button>
+    </form>
+  </div>
+</div>
+{% endfor %}
+{% endif %}
 
 {% if report and report.warnings %}
 <details class="provider-card" style="margin-bottom:1rem;">
@@ -51,7 +89,7 @@
   <form method="get" action="{{ base }}/fifo" class="filter-bar">
     <div class="field">
       <label for="f_acct">Account</label>
-      <select id="f_acct" name="account_id">
+      <select id="f_acct" name="account_id" data-auto-submit>
         <option value="">All accounts</option>
         {% for aid, alias in accounts_opts %}
           <option value="{{ aid }}" {% if sel_acct == aid %}selected{% endif %}>{{ alias }}</option>
@@ -60,7 +98,7 @@
     </div>
     <div class="field">
       <label for="f_sec">Security</label>
-      <select id="f_sec" name="security">
+      <select id="f_sec" name="security" data-auto-submit>
         <option value="">All securities</option>
         {% for sec in sec_opts %}
           <option value="{{ sec }}" {% if sel_sec == sec %}selected{% endif %}>{{ sec }}</option>
@@ -69,7 +107,7 @@
     </div>
     <div class="field" style="max-width:155px;">
       <label for="f_year">Tax Year</label>
-      <select id="f_year" name="tax_year">
+      <select id="f_year" name="tax_year" data-auto-submit>
         <option value="">All years</option>
         {% for y in years_opts %}
           <option value="{{ y }}" {% if sel_year == (y|string) %}selected{% endif %}>{{ y }}</option>
@@ -78,7 +116,7 @@
     </div>
     <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap; padding-bottom:0.2rem;">
       <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0; font-weight:500;">
-        <input type="checkbox" name="only_sales" value="1" {% if only_sales %}checked{% endif %}>
+        <input type="checkbox" name="only_sales" value="1" data-auto-submit {% if only_sales %}checked{% endif %}>
         Sales only
       </label>
       <button type="submit" class="btn-flat">Apply</button>
@@ -586,4 +624,41 @@
     </div>
   </div>
 </div>
+
+{% if brokerage_accounts and brokerage_accounts | length >= 2 %}
+<div class="modal-backdrop" id="depot-transfer-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="depot-transfer-title">
+    <div class="modal-head">
+      <h2 id="depot-transfer-title">Record Tax-Neutral Depot Transfer (Depotübertrag)</h2>
+      <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+    </div>
+    <p class="muted" style="margin-top:0;">
+      Carries all open FIFO lots on the source depot as of the transfer date into the target depot without triggering a taxable sale. Original acquisition dates and EUR cost bases are preserved, and any matching broker <em>Depotübertrag</em> PDF already on the target depot is auto-paired.
+    </p>
+    <form method="post" action="{{ base }}/fifo/depot-transfer">
+      <label for="dt_src">Source Depot (moving out)</label>
+      <select id="dt_src" name="source_account_id" required>
+        {% for a in brokerage_accounts %}
+        <option value="{{ a.id }}">{{ a.alias }} ({{ a.provider }})</option>
+        {% endfor %}
+      </select>
+
+      <label for="dt_tgt">Target Depot (receiving)</label>
+      <select id="dt_tgt" name="target_account_id" required>
+        {% for a in brokerage_accounts %}
+        <option value="{{ a.id }}" {% if loop.index == 2 %}selected{% endif %}>{{ a.alias }} ({{ a.provider }})</option>
+        {% endfor %}
+      </select>
+
+      <label for="dt_date">Transfer Date (YYYY-MM-DD)</label>
+      <input id="dt_date" name="transfer_date" type="date" required>
+
+      <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
+        <button type="button" class="btn-secondary btn-flat" data-close-modal>Cancel</button>
+        <button type="submit" class="btn-flat">Transfer Open Lots</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
 {% endblock %}

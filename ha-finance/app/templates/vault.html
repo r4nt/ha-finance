@@ -69,7 +69,7 @@
           <td class="num muted">{{ "%.1f"|format((d.size_bytes or 0) / 1024) }} KiB</td>
           <td style="white-space:nowrap;">
             <a class="btn btn-secondary btn-sm" href="{{ base }}/vault/download/{{ d.doc_key }}">Download</a>
-            {% if d.provider in ('trade_republic', 'schwab', 'comdirect') %}
+            {% if d.provider in ('trade_republic', 'schwab', 'comdirect', 'flatex') %}
             <form method="post" action="{{ base }}/vault/reanalyze" style="display:inline; margin:0;">
               <input type="hidden" name="doc_key" value="{{ d.doc_key }}">
               <button type="submit" class="btn-ghost btn-sm">Re-Analyze</button>
@@ -105,13 +105,14 @@
       <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
     </div>
     <p class="muted" style="margin-top:0;">
-      Select up to 20 files (15 MiB each). Supported formats: <code>.pdf</code>, <code>.json</code>, <code>.xlsx</code>, <code>.csv</code>.
+      Select up to 20 files (15 MiB each) or a bulk <code>.zip</code> archive (up to 50 MiB / 250 PDFs). Supported formats: <code>.pdf</code>, <code>.zip</code>, <code>.json</code>, <code>.xlsx</code>, <code>.csv</code>.
     </p>
     <form method="post" action="{{ base }}/vault/upload" enctype="multipart/form-data">
       <label for="vault_provider">Provider</label>
       <select id="vault_provider" name="provider">
         <option value="trade_republic">Trade Republic (PDF statement — auto-parsed)</option>
         <option value="comdirect">comdirect (PDF statement — auto-parsed)</option>
+        <option value="flatex">flatex (PostBox PDF / ZIP — auto-parsed)</option>
         <option value="schwab">Charles Schwab (JSON / XLSX export — auto-parsed)</option>
         <option value="dkb">DKB (archive PDF)</option>
         <option value="manual" selected>Manual / Other</option>
@@ -128,7 +129,7 @@
       {% endif %}
 
       <label for="vault_files">Files</label>
-      <input id="vault_files" name="files" type="file" accept=".pdf,.json,.xlsx,.csv,application/pdf,application/json" multiple required>
+      <input id="vault_files" name="files" type="file" accept=".pdf,.zip,.json,.xlsx,.csv,application/pdf,application/zip,application/json" multiple required>
 
       <label style="display:inline-flex; align-items:center; gap:0.45rem; margin-top:0.85rem;">
         <input type="checkbox" name="parse_now" value="true" checked>
@@ -159,6 +160,7 @@
       <button type="submit" name="provider" value="all" class="btn-flat">Re-Analyze All Supported Brokers</button>
       <button type="submit" name="provider" value="trade_republic" class="btn-secondary btn-flat">Re-Analyze Trade Republic PDFs</button>
       <button type="submit" name="provider" value="comdirect" class="btn-secondary btn-flat">Re-Analyze comdirect Depot PDFs</button>
+      <button type="submit" name="provider" value="flatex" class="btn-secondary btn-flat">Re-Analyze flatex Depot PDFs</button>
       <button type="submit" name="provider" value="schwab" class="btn-secondary btn-flat">Re-Analyze Schwab Exports</button>
     </form>
 

@@ -276,5 +276,26 @@
     }
     openHashTarget();
     window.addEventListener("hashchange", openHashTarget);
+
+    /* 10. CSP-Safe Auto-Submit for GET Filter Dropdowns & Checkboxes (preserves active #tab hash) */
+    function preserveTabHash(form) {
+      if (window.location.hash && (form.method || "get").toLowerCase() === "get") {
+        const baseAction = (form.getAttribute("action") || window.location.pathname).split("#")[0];
+        form.setAttribute("action", baseAction + window.location.hash);
+      }
+    }
+
+    document.querySelectorAll('form[method="get"], form[method="GET"]').forEach((form) => {
+      form.addEventListener("submit", () => preserveTabHash(form));
+    });
+
+    document.querySelectorAll("[data-auto-submit]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const form = el.closest("form");
+        if (!form) return;
+        preserveTabHash(form);
+        form.submit();
+      });
+    });
   });
 })();

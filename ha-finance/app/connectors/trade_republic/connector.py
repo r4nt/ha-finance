@@ -107,7 +107,14 @@ _TR_V2_LOGIN_ERRORS: dict[str, str] = {
     "VALIDATION_CODE_ALREADY_USED": "Authenticator code was already used",
 }
 _MAX_UNIT_ABS = Decimal("1000000000000")
-_SKIP_DOC_TITLES = ("kosteninformation", "basisinformationsblatt", "ex-ante", "ex ante")
+_SKIP_DOC_TITLES = (
+    "kosteninformation",
+    "basisinformationsblatt",
+    "ex-ante",
+    "ex ante",
+    "prospekt",
+    "prospectus",
+)
 _PREFER_DOC_TITLES = ("abrechnung", "dividende", "ausschüttung", "vorabpauschale", "steuer")
 
 _TYPE_ONLY = frozenset({"type"})
@@ -178,13 +185,36 @@ _TIMELINE_BROKERAGE_RULES: tuple[tuple[BrokerageEventType, tuple[str, ...]], ...
     (BrokerageEventType.SELL, ("verkauf", "sell", "order_sold")),
     (
         BrokerageEventType.BUY,
-        ("kauf", "buy", "sparplan", "savings_plan", "order_executed", "trade_invoice"),
+        (
+            "kauf",
+            "buy",
+            "sparplan",
+            "savings_plan",
+            "order_executed",
+            "trade_invoice",
+            "ipo_subscription_allocation",
+            "ipo zuteilung",
+            "ipo allocation",
+        ),
     ),
     (BrokerageEventType.TAX_ADJUSTMENT, ("tax", "steuer")),
 )
 _DETAIL_SCALAR_RULES: tuple[tuple[str, tuple[str, ...], bool], ...] = (
-    ("quantity", ("anteile", "shares", "anzahl", "stück"), False),
-    ("unit_price", ("aktienkurs", "anteilspreis", "preis", "kurs", "price"), False),
+    ("quantity", ("anteile", "shares", "anzahl", "stück", "zuteilung", "allocated"), False),
+    (
+        "unit_price",
+        (
+            "aktienkurs",
+            "anteilspreis",
+            "ausgabepreis",
+            "emissionspreis",
+            "zuteilungspreis",
+            "preis",
+            "kurs",
+            "price",
+        ),
+        False,
+    ),
     ("fees", ("gebühr", "fee", "fremdkostenzuschlag"), True),
     ("gross_amount", ("betrag", "kurswert", "brutto", "gross", "orderwert"), False),
 )

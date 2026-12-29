@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -21,6 +21,7 @@ from app.domain.models import (
     AccountType,
     AllocationInput,
     BalanceSnapshot,
+    BrokerageEventType,
     CanonicalAccount,
     CanonicalBrokerageEvent,
     CanonicalTransaction,
@@ -1122,6 +1123,35 @@ class IngestorRepository:
         inserted = 0
         async with self._pools.ingestor_conn() as conn, conn.transaction():
             for snap in snapshots:
+                unit_price = snap.unit_price
+                market_value = snap.market_value
+                if unit_price is None or market_value is None:
+                    # Preserve last known live market price when a broker sync (e.g. Trade Republic
+                    # WebSocket compactPortfolio) omits prices, so v_latest_positions never reverts
+                    # open positions to cost-basis valuation.
+                    prev = await _fetchone(
+                        conn,
+                        """
+                        SELECT unit_price, market_value, quantity
+                        FROM finance.position_snapshots
+                        WHERE account_id = %s
+                          AND security_key = %s
+                          AND currency = %s
+                          AND unit_price IS NOT NULL
+                          AND unit_price > 0
+                        ORDER BY captured_at DESC
+                        LIMIT 1
+                        """,
+                        (account_id, snap.security_key, snap.currency),
+                    )
+                    if prev is not None and prev["unit_price"] is not None:
+                        prev_px = Decimal(str(prev["unit_price"]))
+                        if unit_price is None:
+                            unit_price = prev_px
+                        if market_value is None:
+                            market_value = (snap.quantity * unit_price).quantize(
+                                Decimal("0.0001"), rounding=ROUND_HALF_UP
+                            )
                 cur = await conn.execute(
                     """
                     INSERT INTO finance.position_snapshots (
@@ -1139,8 +1169,8 @@ class IngestorRepository:
                         snap.ticker,
                         snap.name,
                         snap.quantity,
-                        snap.unit_price,
-                        snap.market_value,
+                        unit_price,
+                        market_value,
                         snap.cost_basis,
                         snap.currency,
                         snap.source,
@@ -1793,6 +1823,7 @@ class IngestorRepository:
                        be.isin, be.ticker, be.name,
                        be.gross_amount, be.net_amount, be.fees,
                        be.trade_currency, be.settlement_currency, be.source_doc_key,
+                       rp.payload AS raw_payload,
                        COALESCE(
                            (SELECT jsonb_agg(jsonb_build_object(
                                'tax_type', tl.tax_type,
@@ -1806,6 +1837,7 @@ class IngestorRepository:
                        ) AS tax_lines
                 FROM finance.brokerage_events be
                 JOIN finance.accounts a ON a.id = be.account_id
+                LEFT JOIN finance.raw_payloads rp ON rp.id = be.raw_payload_id
                 WHERE be.event_type IN (
                     'dividend', 'distribution', 'interest', 'vorabpauschale', 'tax_adjustment'
                 )
@@ -1813,6 +1845,198 @@ class IngestorRepository:
                 """,
             )
         return [dict(r) for r in rows]
+
+    async def list_brokerage_accounts(self) -> list[dict[str, Any]]:
+        """List all tracked brokerage accounts for depot-transfer UI selectors."""
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT id, provider, institution_name, external_id, alias, currency
+                FROM finance.accounts
+                WHERE account_type = 'brokerage' AND is_tracked = TRUE
+                ORDER BY alias ASC, provider ASC
+                """,
+            )
+        return [dict(r) for r in rows]
+
+    async def record_depot_transfer(
+        self,
+        *,
+        source_account_id: UUID,
+        target_account_id: UUID,
+        transfer_date: date,
+    ) -> dict[str, Any]:
+        """Record a tax-neutral blanket Depotübertrag moving all open lots from source -> target.
+
+        Computes open share quantities on ``source_account_id`` as of ``transfer_date`` (excluding
+        any previously generated events for the same ``(source, target, transfer_date)`` so
+        re-running is idempotent), writes ``transfer_out`` events on source, and pairs with either
+        an existing broker ``transfer_in`` PDF on target (within [-2, +25] days) or creates a
+        matching ``transfer_in`` on target.
+        """
+        from app.ledger.fifo import canonical_security_key, compute_fifo_ledger
+
+        if source_account_id == target_account_id:
+            raise ValueError("Source and target depots must be different accounts.")
+
+        async with self._pools.ingestor_conn() as conn:
+            src_row = await _fetchone(
+                conn,
+                "SELECT id, provider, external_id, alias, currency, account_type "
+                "FROM finance.accounts WHERE id = %s",
+                (source_account_id,),
+            )
+            tgt_row = await _fetchone(
+                conn,
+                "SELECT id, provider, external_id, alias, currency, account_type "
+                "FROM finance.accounts WHERE id = %s",
+                (target_account_id,),
+            )
+        if src_row is None or tgt_row is None:
+            raise ValueError("Source or target depot account was not found.")
+
+        dedup_prefix = (
+            f"depot_transfer:{source_account_id}:{target_account_id}:{transfer_date.isoformat()}:"
+        )
+
+        # Fetch all brokerage events up to transfer_date + target transfer_ins within +25 days
+        all_events = await self.get_fifo_brokerage_events()
+        # Exclude events generated by a previous run of this exact depot transfer
+        async with self._pools.ingestor_conn() as conn:
+            existing_own = await _fetchall(
+                conn,
+                "SELECT id FROM finance.brokerage_events WHERE dedup_key LIKE %s",
+                (dedup_prefix + "%",),
+            )
+        own_ids = {str(r["id"]) for r in existing_own}
+
+        as_of_events = [
+            ev
+            for ev in all_events
+            if str(ev["id"]) not in own_ids and ev["trade_date"] <= transfer_date
+        ]
+
+        # Pure share-count FIFO run (FX = 1.0 suffices to compute exact open share quantities)
+        report = compute_fifo_ledger(
+            as_of_events,
+            fx_lookup=lambda _ccy, dt: (Decimal("1"), dt),
+        )
+        src_open = [
+            op
+            for op in report.open_positions
+            if op.account_id == str(source_account_id) and op.open_qty > Decimal("0.0001")
+        ]
+        if not src_open:
+            return {
+                "transferred_securities": 0,
+                "paired_existing_ins": 0,
+                "created_events": 0,
+                "source_alias": str(src_row["alias"]),
+                "target_alias": str(tgt_row["alias"]),
+            }
+
+        # Index independent broker transfer_in events already present on target_account_id
+        # (e.g. a real comdirect DEPOTUEBERTRAG PDF dated a few days later).
+        target_existing_ins: list[tuple[str, Decimal, date]] = []
+        for ev in all_events:
+            if str(ev["id"]) in own_ids:
+                continue
+            if str(ev["account_id"]) != str(target_account_id):
+                continue
+            if str(ev.get("event_type") or "") != "transfer_in":
+                continue
+            ev_dt: date = ev["trade_date"]
+            diff = (ev_dt - transfer_date).days
+            if -2 <= diff <= 25 and ev.get("quantity") is not None:
+                sec_k = canonical_security_key(
+                    str(ev.get("isin") or ev.get("ticker") or ev.get("name") or "")
+                )
+                target_existing_ins.append((sec_k, Decimal(str(ev["quantity"])), ev_dt))
+
+        out_events: list[CanonicalBrokerageEvent] = []
+        in_events: list[CanonicalBrokerageEvent] = []
+        paired_existing = 0
+
+        for op in src_open:
+            sec_k = op.security_key
+            is_isin = len(sec_k) == 12 and sec_k[:2].isalpha() and sec_k.isalnum()
+            qty = op.open_qty
+            ccy = op.currency or str(src_row["currency"] or "EUR")
+            base_payload = {
+                "transfer_kind": "depot_transfer",
+                "source": "depot_transfer_ui",
+                "source_account_id": str(source_account_id),
+                "target_account_id": str(target_account_id),
+                "transfer_date": transfer_date.isoformat(),
+            }
+            out_events.append(
+                CanonicalBrokerageEvent(
+                    provider=str(src_row["provider"]),
+                    account_external_id=str(src_row["external_id"]),
+                    event_type=BrokerageEventType.TRANSFER_OUT,
+                    isin=sec_k if is_isin else None,
+                    ticker=None if is_isin else sec_k,
+                    name=op.security_name,
+                    quantity=qty,
+                    trade_currency=ccy,
+                    settlement_currency=ccy,
+                    trade_date=transfer_date,
+                    settlement_date=transfer_date,
+                    tax_year=transfer_date.year,
+                    dedup_key=f"{dedup_prefix}{sec_k}:out",
+                    raw_external_id=f"{dedup_prefix}{sec_k}:out",
+                    raw_payload={**base_payload, "direction": "out"},
+                )
+            )
+
+            # Check whether target already has a matching broker transfer_in PDF for this security
+            matched_idx: int | None = None
+            for idx, (t_sec, t_qty, _t_dt) in enumerate(target_existing_ins):
+                if t_sec == sec_k and abs(t_qty - qty) <= Decimal("0.0001"):
+                    matched_idx = idx
+                    break
+            if matched_idx is not None:
+                target_existing_ins.pop(matched_idx)
+                paired_existing += 1
+                continue
+
+            in_events.append(
+                CanonicalBrokerageEvent(
+                    provider=str(tgt_row["provider"]),
+                    account_external_id=str(tgt_row["external_id"]),
+                    event_type=BrokerageEventType.TRANSFER_IN,
+                    isin=sec_k if is_isin else None,
+                    ticker=None if is_isin else sec_k,
+                    name=op.security_name,
+                    quantity=qty,
+                    trade_currency=ccy,
+                    settlement_currency=ccy,
+                    trade_date=transfer_date,
+                    settlement_date=transfer_date,
+                    tax_year=transfer_date.year,
+                    dedup_key=f"{dedup_prefix}{sec_k}:in",
+                    raw_external_id=f"{dedup_prefix}{sec_k}:in",
+                    raw_payload={**base_payload, "direction": "in"},
+                )
+            )
+
+        created = 0
+        if out_events:
+            created += await self.insert_brokerage_events(
+                source_account_id, out_events, replace_on_conflict=True
+            )
+        if in_events:
+            created += await self.insert_brokerage_events(
+                target_account_id, in_events, replace_on_conflict=True
+            )
+        return {
+            "transferred_securities": len(src_open),
+            "paired_existing_ins": paired_existing,
+            "created_events": created,
+            "source_alias": str(src_row["alias"]),
+            "target_alias": str(tgt_row["alias"]),
+        }
 
     async def get_latest_positions_for_fifo(self) -> list[dict[str, Any]]:
         """Fetch latest broker-reported position snapshots for FIFO share cross-checking."""

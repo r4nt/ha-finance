@@ -11,7 +11,7 @@
   </div>
   <div class="page-actions">
     <form method="get" action="{{ base }}/spending" style="display:flex; gap:0.5rem; align-items:center; margin:0;">
-      <select name="year" onchange="this.form.submit()" aria-label="Filter year" style="width:auto; min-width:130px;">
+      <select name="year" data-auto-submit aria-label="Filter year" style="width:auto; min-width:130px;">
         <option value="all" {% if not analytics.selected_year %}selected{% endif %}>All Years</option>
         {% for yr in analytics.available_years %}
           <option value="{{ yr }}" {% if analytics.selected_year == yr %}selected{% endif %}>{{ yr }}</option>

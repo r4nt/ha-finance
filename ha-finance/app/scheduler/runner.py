@@ -565,12 +565,15 @@ class SyncOrchestrator:
                     if acct_id is not None:
                         await self._repo.insert_balance_snapshot(acct_id, bal)
 
+                unpriced_positions_synced = False
                 if isinstance(connector, BrokerageConnector):
                     by_acct: dict[UUID, list[Any]] = {}
                     for pos in await connector.fetch_positions():
                         aid = target_ext_to_id.get(pos.account_external_id)
                         if aid is not None:
                             by_acct.setdefault(aid, []).append(pos)
+                            if pos.market_value is None:
+                                unpriced_positions_synced = True
                     for aid, snaps in by_acct.items():
                         positions_total += await self._repo.insert_position_snapshots(aid, snaps)
 
@@ -640,6 +643,12 @@ class SyncOrchestrator:
                         )
                         matched_evidence += matched
                         gmail_budget -= used
+
+                if unpriced_positions_synced:
+                    try:
+                        await self.refresh_live_prices()
+                    except Exception:
+                        logger.warning("Post-sync live price refresh failed for %s", provider_name)
 
                 if auth_errors > 0 and auth_errors == len(target_ext_to_id):
                     final_status = "auth_required"

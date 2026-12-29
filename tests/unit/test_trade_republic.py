@@ -1279,3 +1279,33 @@ def test_tr_pdf_parser_joins_wrapped_multiline_security_names() -> None:
     isin2, name2 = _extract_isin_and_name(lines_redemption, "\n".join(lines_redemption))
     assert isin2 == "DE0001030716"
     assert name2 == "Anleihe Okt. 2025"
+
+
+def test_tr_ipo_subscription_allocation_classified_as_buy() -> None:
+    """IPO_SUBSCRIPTION_ALLOCATION / 'IPO Zuteilung' timeline & PDF events classify as BUY."""
+    from app.connectors.trade_republic.connector import _classify_timeline_brokerage_event
+    from app.connectors.trade_republic.pdf_parser import _detect_event_type
+
+    item = {
+        "id": "ipo-test-1",
+        "title": "Example Tech Corp",
+        "subtitle": "IPO Zuteilung",
+        "eventType": "IPO_SUBSCRIPTION_ALLOCATION",
+        "status": "EXECUTED",
+        "amount": {"value": -300.0, "currency": "EUR"},
+    }
+    assert _classify_timeline_brokerage_event(item) == BrokerageEventType.BUY
+
+    pdf_text = """
+    TRADE REPUBLIC BANK GMBH
+    WERTPAPIERABRECHNUNG
+    ÜBERSICHT
+    Ausführung der Zeichnungsorder am 19.11.2026 um 08:50 am Primärmarkt.
+    DATUM 19.11.2026
+    Example Tech Corp
+    ISIN: US0000000001
+    4 Stk. 75,00 EUR 300,00 EUR
+    Abwicklungskostenpauschale -1,00 EUR
+    GESAMT -301,00 EUR
+    """
+    assert _detect_event_type(pdf_text) == BrokerageEventType.BUY

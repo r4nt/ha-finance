@@ -52,6 +52,28 @@ _GENERIC_SHARE_CLASS_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Public BlackRock/iShares Clearstream Frankfurt Global Bearer Certificate ("DZ") -> Irish ICSD
+# 1:1 tax-neutral ISIN migrations (2014-2017). Normalizing legacy DE000... DZ certificates to their
+# surviving IE00... ISIN keeps FIFO acquisition lots intact across the migration without fake sales.
+_CLEARSTREAM_DZ_TO_ICSD_ISIN: dict[str, str] = {
+    "DE0002643889": "IE0031442068",  # iShares Core S&P 500 UCITS ETF USD (Dist)
+    "DE000A0LGQB6": "IE00B1FZS798",  # iShares $ Treasury Bond 7-10yr UCITS ETF USD (Dist)
+    "DE000A0YBR46": "IE00B4L5YC18",  # iShares MSCI EM UCITS ETF USD (Acc)
+    "DE000A0YEEZ9": "IE00B4L60045",  # iShares EUR Corp Bond 1-5yr UCITS ETF EUR (Dist)
+    "DE000A0HGV04": "IE00B0M62Q58",  # iShares MSCI World UCITS ETF USD (Dist)
+    "DE000A0RPWH8": "IE00B4L5Y983",  # iShares Core MSCI World UCITS ETF USD (Acc)
+    "DE000A0YEDG7": "IE00B5BMR087",  # iShares Core S&P 500 UCITS ETF USD (Acc)
+    "DE000A0YEDL7": "IE00B53SZB19",  # iShares Nasdaq 100 UCITS ETF USD (Acc)
+}
+
+
+def canonical_security_key(raw: str | None) -> str:
+    """Normalize security identifier, collapsing legacy Clearstream DE-DZ ISINs into ICSD ISINs."""
+    key = (raw or "").strip().upper()
+    if not key:
+        return "UNKNOWN"
+    return _CLEARSTREAM_DZ_TO_ICSD_ISIN.get(key, key)
+
 
 def pick_best_security_name(security_key: str, candidates: list[str]) -> str:
     """Choose the cleanest human-readable instrument name, rejecting action/share-class noise."""
@@ -259,6 +281,20 @@ class AnnualKapSummary:
 
 
 @dataclass
+class DepotTransferCandidate:
+    source_account_id: str
+    source_alias: str
+    source_provider: str
+    target_account_id: str
+    target_alias: str
+    target_provider: str
+    suggested_date: date
+    matched_securities: list[str]
+    total_source_open_count: int
+    total_cost_basis_eur: Decimal
+
+
+@dataclass
 class FifoLedgerReport:
     entries: list[LedgerEntry]
     open_positions: list[OpenPositionSummary]
@@ -267,6 +303,7 @@ class FifoLedgerReport:
     warnings: list[str]
     income_entries: list[IncomeTaxEntry] = field(default_factory=list)
     kap_summary: list[AnnualKapSummary] = field(default_factory=list)
+    depot_transfer_candidates: list[DepotTransferCandidate] = field(default_factory=list)
 
 
 def _event_sort_rank(event_type: str, raw_action: str) -> int:
@@ -318,7 +355,7 @@ def _pair_depot_transfers(
             if abs(o_qty - i_qty) > Decimal("0.0001"):
                 continue
             diff = (i_ev["trade_date"] - o_dt).days
-            if -2 <= diff <= 14:
+            if -2 <= diff <= 25:
                 candidates.append((abs(diff), diff, o_idx, i_idx))
 
     candidates.sort()
@@ -360,8 +397,8 @@ def compute_fifo_ledger(
         ev_type = str(ev.get("event_type") or "")
         if ev_type not in {"buy", "sell", "transfer_in", "transfer_out", "split"}:
             continue
-        sec_key = (
-            str(ev.get("isin") or ev.get("ticker") or ev.get("name") or "UNKNOWN").strip().upper()
+        sec_key = canonical_security_key(
+            str(ev.get("isin") or ev.get("ticker") or ev.get("name") or "UNKNOWN")
         )
         grouped_by_sec.setdefault(sec_key, []).append((idx, ev))
 
@@ -486,6 +523,7 @@ def compute_fifo_ledger(
                         if carried
                         else "Tax-neutral Depotübertrag out (destination untracked)"
                     )
+                missing_out_qty = max(Decimal("0"), rem)
                 all_entries.append(
                     LedgerEntry(
                         event_id=ev_id,
@@ -513,6 +551,7 @@ def compute_fifo_ledger(
                         gain_loss_method_b_eur=None,
                         fx_effect_eur=None,
                         running_qty=_r8(running_qty),
+                        unmatched_qty=_r8(missing_out_qty),
                         source_doc_key=doc_key,
                         note=note,
                     )
@@ -598,6 +637,7 @@ def compute_fifo_ledger(
                         gain_loss_method_b_eur=None,
                         fx_effect_eur=None,
                         running_qty=_r8(running_qty),
+                        unmatched_qty=_r8(max(Decimal("0"), missing_basis_qty)),
                         source_doc_key=doc_key,
                         note=note,
                     )
@@ -964,7 +1004,7 @@ def compute_fifo_ledger(
             pos_tagged = {**pos, "_idx": idx}
             for cand in (pos.get("isin"), pos.get("ticker"), pos.get("security_key")):
                 if cand and str(cand).strip():
-                    snap_by_key[(aid, str(cand).strip().upper())] = pos_tagged
+                    snap_by_key[(aid, canonical_security_key(str(cand)))] = pos_tagged
 
         for op in open_positions:
             snap = snap_by_key.get((op.account_id, op.security_key))
@@ -1149,14 +1189,18 @@ def compute_fifo_ledger(
         ccy = str(inc.get("settlement_currency") or inc.get("trade_currency") or "EUR").upper()
         fx_rate, fx_date = fx_lookup(ccy, inc_dt)
 
+        raw_inc_p = inc.get("raw_payload")
+        inc_payload: dict[str, Any] = raw_inc_p if isinstance(raw_inc_p, dict) else {}
+        storno_sign = Decimal("-1") if inc_payload.get("is_storno") else Decimal("1")
+
         gross_raw = _to_dec(inc.get("gross_amount"))
         net_raw = _to_dec(inc.get("net_amount"))
         if ev_type == "tax_adjustment":
             gross_native = Decimal("0")
         elif gross_raw is not None:
-            gross_native = abs(gross_raw)
+            gross_native = storno_sign * abs(gross_raw)
         elif net_raw is not None:
-            gross_native = abs(net_raw)
+            gross_native = storno_sign * abs(net_raw)
         else:
             gross_native = Decimal("0")
 
@@ -1177,17 +1221,17 @@ def compute_fifo_ledger(
             tl_fx, _ = fx_lookup(tl_ccy, inc_dt)
             tl_eur = tl_amt / tl_fx
             if ttype == "withholding_tax" and jur != "DE":
-                foreign_wht_native += tl_amt
-                foreign_wht_eur += tl_eur
+                foreign_wht_native += storno_sign * tl_amt
+                foreign_wht_eur += storno_sign * tl_eur
             elif ttype == "tax_refund":
-                german_tax_eur -= tl_eur
+                german_tax_eur -= storno_sign * tl_eur
             elif jur == "DE" or ttype in {
                 "capital_gains_tax",
                 "solidarity_surcharge",
                 "church_tax",
                 "vorabpauschale_tax",
             }:
-                german_tax_eur += tl_eur
+                german_tax_eur += storno_sign * tl_eur
 
         # Fallback if a foreign tax_adjustment row has no separate brokerage_tax_lines
         if (
@@ -1283,6 +1327,7 @@ def compute_fifo_ledger(
 
     all_entries.sort(key=lambda e: (e.trade_date, e.account_alias, e.security_key, e.event_id))
     income_entries.sort(key=lambda e: (e.trade_date, e.account_alias, e.event_type, e.event_id))
+    candidates = detect_depot_transfer_candidates(all_entries, open_positions)
     return FifoLedgerReport(
         entries=all_entries,
         open_positions=open_positions,
@@ -1291,4 +1336,147 @@ def compute_fifo_ledger(
         warnings=warnings,
         income_entries=income_entries,
         kap_summary=kap_summary,
+        depot_transfer_candidates=candidates,
     )
+
+
+def detect_depot_transfer_candidates(
+    entries: list[LedgerEntry],
+    open_positions: list[OpenPositionSummary],
+) -> list[DepotTransferCandidate]:
+    """Detect likely unrecorded blanket Depotüberträge between depots.
+
+    Flags a candidate ``source -> target`` transfer when:
+    1. ``source`` has open FIFO lots with no live broker snapshot confirming it still holds them.
+    2. ``target`` has exact-quantity shortfalls for the same canonical security (from unmatched
+       sells/transfer-outs, unpaired external ``transfer_in`` PDFs, or broker-reported open shares
+       with missing FIFO lots—excluding shortfalls already explained by a paired ``transfer_in``).
+    """
+    tol = Decimal("0.0001")
+
+    # 1. Identify potential donor positions (open FIFO lots NOT confirmed still held by broker)
+    donor_by_sec: dict[str, list[OpenPositionSummary]] = {}
+    donor_open_counts: dict[str, int] = {}
+    donor_latest_lot: dict[str, date] = {}
+    for op in open_positions:
+        if op.open_qty <= tol:
+            continue
+        if op.broker_qty is not None and op.broker_qty > tol:
+            continue
+        donor_by_sec.setdefault(op.security_key, []).append(op)
+        donor_open_counts[op.account_id] = donor_open_counts.get(op.account_id, 0) + 1
+        if op.newest_lot_date is not None:
+            prev = donor_latest_lot.get(op.account_id)
+            if prev is None or op.newest_lot_date > prev:
+                donor_latest_lot[op.account_id] = op.newest_lot_date
+
+    if not donor_by_sec:
+        return []
+
+    # 2. Aggregate per-(account, security) shortfall signals on potential receiving depots
+    acct_info: dict[str, tuple[str, str]] = {}
+    unpaired_in_qty: dict[tuple[str, str], Decimal] = {}
+    unpaired_in_dates: dict[tuple[str, str], list[date]] = {}
+    paired_in_qty: dict[tuple[str, str], Decimal] = {}
+    unmatched_out_qty: dict[tuple[str, str], Decimal] = {}
+    unmatched_out_dates: dict[tuple[str, str], list[date]] = {}
+
+    for e in entries:
+        acct_info[e.account_id] = (e.account_alias, e.provider)
+        key = (e.account_id, e.security_key)
+        if e.kind == "transfer_in":
+            if e.note.startswith("Tax-neutral Depotübertrag ← "):
+                # Already paired with an upstream depot; don't attribute its shortfall directly
+                paired_in_qty[key] = paired_in_qty.get(key, Decimal("0")) + e.quantity
+            elif e.unmatched_qty > tol:
+                unpaired_in_qty[key] = unpaired_in_qty.get(key, Decimal("0")) + e.unmatched_qty
+                unpaired_in_dates.setdefault(key, []).append(e.trade_date)
+        elif e.kind in {"sell", "transfer_out"} and e.unmatched_qty > tol:
+            unmatched_out_qty[key] = unmatched_out_qty.get(key, Decimal("0")) + e.unmatched_qty
+            unmatched_out_dates.setdefault(key, []).append(e.trade_date)
+
+    snapshot_surplus: dict[tuple[str, str], Decimal] = {}
+    for op in open_positions:
+        acct_info[op.account_id] = (op.account_alias, op.provider)
+        if op.broker_qty is not None and (op.broker_qty - op.open_qty) > tol:
+            snapshot_surplus[(op.account_id, op.security_key)] = op.broker_qty - op.open_qty
+
+    all_need_keys = set(unpaired_in_qty) | set(unmatched_out_qty) | set(snapshot_surplus)
+
+    # 3. Match exact-quantity shortfalls to donor positions, grouping by (source, target)
+    pair_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    for tgt_id, sec_key in sorted(all_need_keys):
+        donors = [d for d in donor_by_sec.get(sec_key, []) if d.account_id != tgt_id]
+        if not donors:
+            continue
+        raw_out = unmatched_out_qty.get((tgt_id, sec_key), Decimal("0"))
+        already_paired_in = paired_in_qty.get((tgt_id, sec_key), Decimal("0"))
+        net_out = max(Decimal("0"), raw_out - already_paired_in)
+        snap = snapshot_surplus.get((tgt_id, sec_key), Decimal("0"))
+        unp_in = unpaired_in_qty.get((tgt_id, sec_key), Decimal("0"))
+        needed = max(unp_in, net_out + snap)
+        if needed <= tol:
+            continue
+
+        # Require an unambiguous exact-quantity donor match
+        exact_donors = [d for d in donors if abs(d.open_qty - needed) <= tol]
+        if len(exact_donors) != 1:
+            continue
+        donor = exact_donors[0]
+        tgt_alias, tgt_prov = acct_info.get(tgt_id, (tgt_id, ""))
+        b = pair_buckets.setdefault(
+            (donor.account_id, tgt_id),
+            {
+                "source_account_id": donor.account_id,
+                "source_alias": donor.account_alias,
+                "source_provider": donor.provider,
+                "target_account_id": tgt_id,
+                "target_alias": tgt_alias,
+                "target_provider": tgt_prov,
+                "securities": [],
+                "cost_eur": Decimal("0"),
+                "in_dates": [],
+                "out_dates": [],
+            },
+        )
+        b["securities"].append(sec_key)
+        b["cost_eur"] += donor.cost_basis_eur
+        b["in_dates"].extend(unpaired_in_dates.get((tgt_id, sec_key), []))
+        b["out_dates"].extend(unmatched_out_dates.get((tgt_id, sec_key), []))
+
+    candidates: list[DepotTransferCandidate] = []
+    for (src_id, _tgt_id), b in pair_buckets.items():
+        latest_buy = donor_latest_lot.get(src_id)
+        in_dates: list[date] = sorted(b["in_dates"])
+        out_dates: list[date] = sorted(b["out_dates"])
+        if in_dates:
+            # Prefer exact broker transfer_in PDF date so auto-pairing matches with 0-day delta
+            suggested = in_dates[0]
+        elif out_dates:
+            suggested = out_dates[0]
+        elif latest_buy is not None:
+            suggested = latest_buy
+        else:
+            suggested = date.today()
+        if out_dates and suggested > out_dates[0]:
+            suggested = out_dates[0]
+        if latest_buy is not None and suggested < latest_buy:
+            suggested = latest_buy
+
+        candidates.append(
+            DepotTransferCandidate(
+                source_account_id=b["source_account_id"],
+                source_alias=b["source_alias"],
+                source_provider=b["source_provider"],
+                target_account_id=b["target_account_id"],
+                target_alias=b["target_alias"],
+                target_provider=b["target_provider"],
+                suggested_date=suggested,
+                matched_securities=sorted(b["securities"]),
+                total_source_open_count=donor_open_counts.get(src_id, len(b["securities"])),
+                total_cost_basis_eur=_r2(b["cost_eur"]),
+            )
+        )
+
+    candidates.sort(key=lambda c: (-len(c.matched_securities), -c.total_cost_basis_eur))
+    return candidates

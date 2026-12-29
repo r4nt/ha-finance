@@ -25,7 +25,7 @@
       <div class="filter-bar" style="margin-top:0.65rem;">
         <div class="field field-full">
           <label for="tx_acct">Account</label>
-          <select id="tx_acct" name="account_id">
+          <select id="tx_acct" name="account_id" data-auto-submit>
             <option value="">All accounts</option>
             {% for a in accounts %}
               <option value="{{ a.id }}" {% if sel_acct == (a.id|string) %}selected{% endif %}>{{ a.alias }} ({{ a.tx_count }})</option>
@@ -35,7 +35,7 @@
         {% if trips %}
         <div class="field field-full">
           <label for="tx_trip">Vacation / Trip</label>
-          <select id="tx_trip" name="trip_id">
+          <select id="tx_trip" name="trip_id" data-auto-submit>
             <option value="">All trips</option>
             {% for tr in trips %}
               <option value="{{ tr.id }}" {% if sel_trip == (tr.id|string) %}selected{% endif %}>{{ tr.name }} ({{ tr.start_date }})</option>
@@ -45,7 +45,7 @@
         {% endif %}
         <div class="field" style="max-width:210px;">
           <label for="tx_flow">Flow Type</label>
-          <select id="tx_flow" name="flow_type">
+          <select id="tx_flow" name="flow_type" data-auto-submit>
             <option value="">All flows</option>
             <option value="real" {% if sel_flow == 'real' %}selected{% endif %}>Real Income &amp; Spending</option>
             <option value="expense" {% if sel_flow == 'expense' %}selected{% endif %}>Expenses</option>
@@ -59,7 +59,7 @@
         </div>
         <div class="field" style="max-width:150px;">
           <label for="tx_dir">Direction</label>
-          <select id="tx_dir" name="direction">
+          <select id="tx_dir" name="direction" data-auto-submit>
             <option value="">All</option>
             <option value="out" {% if sel_dir == 'out' %}selected{% endif %}>Outflows</option>
             <option value="in" {% if sel_dir == 'in' %}selected{% endif %}>Inflows</option>
@@ -67,7 +67,7 @@
         </div>
         <div class="field" style="max-width:170px;">
           <label for="tx_cls">Status</label>
-          <select id="tx_cls" name="classified">
+          <select id="tx_cls" name="classified" data-auto-submit>
             <option value="">All</option>
             <option value="no" {% if sel_cls == 'no' %}selected{% endif %}>Unclassified</option>
             <option value="yes" {% if sel_cls == 'yes' %}selected{% endif %}>Classified</option>

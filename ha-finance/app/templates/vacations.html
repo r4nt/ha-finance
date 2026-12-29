@@ -38,7 +38,7 @@
     <input type="hidden" name="year_mode" value="{{ year_mode }}">
     <div class="field" style="max-width:190px;">
       <label for="v_cluster">Cluster By</label>
-      <select id="v_cluster" name="cluster_by">
+      <select id="v_cluster" name="cluster_by" data-auto-submit>
         <option value="trip_type" {% if cluster_by == 'trip_type' %}selected{% endif %}>Trip Type (ski, beach, …)</option>
         <option value="region" {% if cluster_by == 'region' %}selected{% endif %}>Region</option>
         <option value="country" {% if cluster_by == 'country' %}selected{% endif %}>Country</option>
@@ -48,7 +48,7 @@
     </div>
     <div class="field" style="max-width:145px;">
       <label for="v_year">Year</label>
-      <select id="v_year" name="year">
+      <select id="v_year" name="year" data-auto-submit>
         <option value="">All years</option>
         {% for y in report.available_years %}
           <option value="{{ y }}" {% if sel_year == (y|string) %}selected{% endif %}>{{ y }}</option>

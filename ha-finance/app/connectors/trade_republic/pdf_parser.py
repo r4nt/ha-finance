@@ -85,7 +85,7 @@ _NON_TX_DOC_RE = re.compile(
     r"(?:jahressteuerbescheinigung|steuerbescheinigung\s*\(original\)|"
     r"\bdepotauszug\b|\bcryptoauszug\b|\bkontoauszug\b|"
     r"best[aä]tigung\s+der\s+erstellung\s+der|auftragsbest[aä]tigung|"
-    r"basisinformationen\s+[uü]ber\s+wertpapiere)",
+    r"basisinformationen\s+[uü]ber\s+wertpapiere|prospectus\s+for\s+the\s+public\s+offering)",
     re.I,
 )
 _QTY_PATTERNS = (
@@ -93,7 +93,8 @@ _QTY_PATTERNS = (
     re.compile(r"\b([0-9][0-9.,]*)\s*stk\.?\b", re.I),
 )
 _PRICE_RE = re.compile(
-    r"(?:ausf[uü]hrungskurs|kurs|dividende\s+je\s+(?:aktie|anteil)|"
+    r"(?:ausf[uü]hrungskurs|ausgabepreis|emissionspreis|zuteilungspreis|kurs|"
+    r"dividende\s+je\s+(?:aktie|anteil)|"
     r"aussch[uü]ttung\s+je\s+anteil)[:\s]+([0-9][0-9.,]*)\s*(EUR|USD|CHF|GBP|€|\$)?",
     re.I,
 )
@@ -127,7 +128,9 @@ _EVENT_TYPE_RULES: tuple[tuple[str, BrokerageEventType], ...] = (
         BrokerageEventType.SELL,
     ),
     (
-        r"(?:order\s*[-–]?\s*)?kauf\b|sparplanausf[uü]hrung|\bsparplan\b|\bbuy\b",
+        r"(?:order\s*[-–]?\s*)?kauf\b|sparplanausf[uü]hrung|\bsparplan\b|\bbuy\b|"
+        r"ipo[\s_-]*zuteilung|ipo[\s_-]*allocation|zuteilungsabrechnung|"
+        r"zeichnungsorder|\bzeichnung\b",
         BrokerageEventType.BUY,
     ),
     (r"\b(?:zinsabrechnung|zinszahlung|zinsen)\b", BrokerageEventType.INTEREST),
