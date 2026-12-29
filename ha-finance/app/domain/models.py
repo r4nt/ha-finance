@@ -462,6 +462,7 @@ class StaticMatchRunRequest(BaseModel):
     days_window: int = Field(default=5, ge=1, le=14)
     dry_run: bool = True
     include_starter_rules: bool = False
+    overwrite_agent: bool = False
     sample_limit: int = Field(default=25, ge=1, le=100)
 
 

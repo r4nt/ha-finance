@@ -32,7 +32,7 @@ _AMAZON_SHIP_SUBJ_RE = re.compile(
     re.IGNORECASE,
 )
 _AMAZON_ORDER_SUBJ_RE = re.compile(
-    r"(?:Bestellt|Ordered):\s*(?:\d+\s*)?[„\"“](.+?)[“\"”](.*)$",
+    r"(?:Bestellt|Ordered|Amazon\s+Order\s+CSV):\s*(?:\d+\s*)?[„\"“](.+?)[“\"”](.*)$",
     re.IGNORECASE,
 )
 _AMAZON_MULTI_ITEM_RE = re.compile(
@@ -623,11 +623,13 @@ class StaticMatchPlan:
     rule_hit_counts: dict[str, int] = field(default_factory=dict)
     samples_by_stage: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     total_unclassified_scanned: int = 0
+    overwritten_agent_count: int = 0
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
             "total_unclassified_scanned": self.total_unclassified_scanned,
             "matched_transactions": len(self.items),
+            "overwritten_agent_count": self.overwritten_agent_count,
             "stage_counts": dict(self.stage_counts),
             "rule_hit_counts": dict(self.rule_hit_counts),
             "samples_by_stage": dict(self.samples_by_stage),
@@ -939,6 +941,7 @@ def build_static_match_plan(
     fx_lookup: FxLookup | None = None,
     category_ids_by_slug: dict[str, UUID] | None = None,
     evidence_by_tx_id: dict[str, list[dict[str, Any]]] | None = None,
+    existing_agent_by_tx_id: dict[str, dict[str, Any]] | None = None,
     sample_limit: int = 25,
 ) -> StaticMatchPlan:
     """Build a deterministic, conflict-free classification plan across enabled stages."""
@@ -1596,6 +1599,7 @@ def build_static_match_plan(
                 )
 
     # --- Stage 5: Priority-Ordered Static Classification Rules ---
+    rule_key_by_tx_id: dict[str, str] = {}
     if "rules" in stages and rules:
         compiled: list[
             tuple[
@@ -1677,6 +1681,7 @@ def build_static_match_plan(
 
                 claimed_ids.add(tid)
                 rule_key = f"{r['name']} ({r['slug']})"
+                rule_key_by_tx_id[tid] = rule_key
                 plan.rule_hit_counts[rule_key] = plan.rule_hit_counts.get(rule_key, 0) + 1
                 plan.stage_counts["rules"] += 1
                 cat_uuid = UUID(str(r["category_id"])) if r.get("category_id") else None
@@ -1704,5 +1709,101 @@ def build_static_match_plan(
                         )
                     )
                 break
+
+    # --- Post-process when overwrite_agent=True: preserve trip_id & drop no-op overwrites ---
+    if existing_agent_by_tx_id:
+        tx_stage_by_id: dict[str, str] = {}
+        for item in plan.items:
+            a0 = item.allocations[0]
+            tid = str(item.tx_id)
+            alloc_tags = set(a0.tags)
+            if "internal_transfer" in alloc_tags or "card_settlement" in alloc_tags:
+                tx_stage_by_id[tid] = "transfers"
+            elif "paypal_passthrough" in alloc_tags:
+                tx_stage_by_id[tid] = "paypal_passthrough"
+            elif "fx_wire" in alloc_tags:
+                tx_stage_by_id[tid] = "fx_wires"
+            elif "refund_pair" in alloc_tags or "pkv_reimbursement" in alloc_tags:
+                tx_stage_by_id[tid] = "refunds"
+            elif "amazon_receipt" in alloc_tags:
+                tx_stage_by_id[tid] = "amazon_evidence"
+            else:
+                tx_stage_by_id[tid] = "rules"
+
+        kept_items: list[ClassifyItemInput] = []
+        dropped_ids: set[str] = set()
+        replaces_label_by_id: dict[str, str] = {}
+
+        for item in plan.items:
+            tid = str(item.tx_id)
+            prev = existing_agent_by_tx_id.get(tid)
+            if prev is None:
+                kept_items.append(item)
+                continue
+
+            alloc = item.allocations[0]
+            # Preserve existing vacation trip_id when upgrading a spending/refund allocation
+            if (
+                prev.get("trip_id")
+                and alloc.trip_id is None
+                and alloc.flow_type in {FlowType.EXPENSE, FlowType.FEE_TAX, FlowType.REFUND_OFFSET}
+            ):
+                alloc.trip_id = UUID(str(prev["trip_id"]))
+
+            # For single-tx (non-grouped) allocations, skip pure no-ops (same flow & category)
+            prev_cat = str(prev["category_id"]) if prev.get("category_id") else None
+            new_cat = str(alloc.category_id) if alloc.category_id else None
+            prev_ev = bool(prev.get("has_evidence_keys"))
+            new_ev = bool(alloc.evidence_keys)
+            is_noop = (
+                alloc.transfer_group_id is None
+                and int(prev.get("alloc_count") or 1) == 1
+                and str(prev.get("flow_type") or "") == alloc.flow_type.value
+                and prev_cat == new_cat
+                and not (new_ev and not prev_ev)
+            )
+            # Preserve vacation-specific subcategories (e.g. Vacation -> Food & Dining) when
+            # a generic everyday expense rule tries to overwrite them; still allow structural
+            # corrections (transfers, PayPal dedup, refunds).
+            prev_slug = str(prev.get("category_slug") or "").lower()
+            is_protected_vacation_expense = (
+                alloc.transfer_group_id is None
+                and bool(prev.get("trip_id"))
+                and prev_slug.startswith("vacation")
+                and alloc.flow_type == FlowType.EXPENSE
+            )
+            if is_noop or is_protected_vacation_expense:
+                dropped_ids.add(tid)
+                st = tx_stage_by_id.get(tid)
+                if st and plan.stage_counts.get(st, 0) > 0:
+                    plan.stage_counts[st] -= 1
+                rk = rule_key_by_tx_id.get(tid)
+                if rk and rk in plan.rule_hit_counts:
+                    plan.rule_hit_counts[rk] -= 1
+                    if plan.rule_hit_counts[rk] <= 0:
+                        del plan.rule_hit_counts[rk]
+                continue
+
+            plan.overwritten_agent_count += 1
+            replaces_label_by_id[tid] = str(
+                prev.get("category_label") or prev.get("flow_type") or "LLM"
+            )
+            kept_items.append(item)
+
+        plan.items = kept_items
+        for st_name, samps in plan.samples_by_stage.items():
+            updated_samps: list[dict[str, Any]] = []
+            for s in samps:
+                sid = str(s["tx_id"])
+                if sid in dropped_ids:
+                    continue
+                if sid in replaces_label_by_id:
+                    s = {
+                        **s,
+                        "replaces_agent": replaces_label_by_id[sid],
+                        "reason": f"[Replaces LLM: {replaces_label_by_id[sid]}] {s['reason']}",
+                    }
+                updated_samps.append(s)
+            plan.samples_by_stage[st_name] = updated_samps
 
     return plan

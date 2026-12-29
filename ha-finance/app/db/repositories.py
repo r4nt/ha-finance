@@ -138,12 +138,14 @@ async def _replace_allocations_with_audit(
     batch_id: UUID,
     actor: str,
     batch_reason: str,
+    preserve_classified_by: bool = False,
 ) -> dict[str, Any]:
     prev_rows = await _fetchall(
         conn,
         """
         SELECT id, amount, flow_type, category_id, trip_id, transfer_group_id,
-               counterparty_account_id, tags, note, evidence_keys, metadata
+               counterparty_account_id, tags, note, evidence_keys, metadata,
+               classified_by, classified_at
         FROM finance.transaction_allocations
         WHERE transaction_id = %s ORDER BY id ASC
         """,
@@ -155,28 +157,62 @@ async def _replace_allocations_with_audit(
         "DELETE FROM finance.transaction_allocations WHERE transaction_id = %s", (tx_id,)
     )
     for a in allocations:
-        await conn.execute(
-            """
-            INSERT INTO finance.transaction_allocations (
-                transaction_id, amount, flow_type, category_id, trip_id, transfer_group_id,
-                counterparty_account_id, tags, note, evidence_keys, metadata, classified_by
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                tx_id,
-                quantize_money(Decimal(str(a["amount"]))),
-                str(a["flow_type"]),
-                a.get("category_id"),
-                a.get("trip_id"),
-                a.get("transfer_group_id"),
-                a.get("counterparty_account_id"),
-                list(a.get("tags") or []),
-                a.get("note"),
-                list(a.get("evidence_keys") or []),
-                Jsonb(a.get("metadata") or {}),
-                actor,
-            ),
+        row_actor = (
+            str(a["classified_by"]) if preserve_classified_by and a.get("classified_by") else actor
         )
+        restored_at = (
+            datetime.fromisoformat(str(a["classified_at"]))
+            if preserve_classified_by and a.get("classified_at")
+            else None
+        )
+        if restored_at is not None:
+            await conn.execute(
+                """
+                INSERT INTO finance.transaction_allocations (
+                    transaction_id, amount, flow_type, category_id, trip_id, transfer_group_id,
+                    counterparty_account_id, tags, note, evidence_keys, metadata,
+                    classified_by, classified_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    tx_id,
+                    quantize_money(Decimal(str(a["amount"]))),
+                    str(a["flow_type"]),
+                    a.get("category_id"),
+                    a.get("trip_id"),
+                    a.get("transfer_group_id"),
+                    a.get("counterparty_account_id"),
+                    list(a.get("tags") or []),
+                    a.get("note"),
+                    list(a.get("evidence_keys") or []),
+                    Jsonb(a.get("metadata") or {}),
+                    row_actor,
+                    restored_at,
+                ),
+            )
+        else:
+            await conn.execute(
+                """
+                INSERT INTO finance.transaction_allocations (
+                    transaction_id, amount, flow_type, category_id, trip_id, transfer_group_id,
+                    counterparty_account_id, tags, note, evidence_keys, metadata, classified_by
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    tx_id,
+                    quantize_money(Decimal(str(a["amount"]))),
+                    str(a["flow_type"]),
+                    a.get("category_id"),
+                    a.get("trip_id"),
+                    a.get("transfer_group_id"),
+                    a.get("counterparty_account_id"),
+                    list(a.get("tags") or []),
+                    a.get("note"),
+                    list(a.get("evidence_keys") or []),
+                    Jsonb(a.get("metadata") or {}),
+                    row_actor,
+                ),
+            )
 
     await conn.execute(
         """
@@ -191,6 +227,104 @@ async def _replace_allocations_with_audit(
         "previous_count": len(prev_serialized),
         "new_count": len(allocations),
     }
+
+
+_NEW_RECEIPT_REVIEW_COUNT_SQL = """
+SELECT COUNT(*) AS cnt
+FROM finance.transactions t
+JOIN finance.accounts a ON a.id = t.account_id
+WHERE a.is_tracked = true
+  AND EXISTS (
+      SELECT 1 FROM finance.transaction_allocations al
+      WHERE al.transaction_id = t.id
+        AND al.classified_by = 'agent_api'
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM finance.transaction_allocations al
+      WHERE al.transaction_id = t.id
+        AND (
+            al.classified_by <> 'agent_api'
+            OR (al.tags && ARRAY['manual', 'pinned'])
+        )
+  )
+  AND EXISTS (
+      SELECT 1 FROM finance.evidence_links el
+      WHERE el.transaction_id = t.id
+        AND el.matched_at > (
+            SELECT MAX(al3.classified_at)
+            FROM finance.transaction_allocations al3
+            WHERE al3.transaction_id = t.id
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM finance.transaction_allocations al4
+            WHERE al4.transaction_id = t.id
+              AND el.evidence_key = ANY(al4.evidence_keys)
+        )
+  )
+"""
+
+
+async def _fetch_existing_agent_map(
+    conn: AsyncConnection[Any],
+) -> dict[str, dict[str, Any]]:
+    """Fetch current allocations for overwritable agent_api-classified transactions.
+
+    Excludes transactions tagged 'manual' or 'pinned', or classified by non-agent actors
+    (e.g., manual UI edits or previous static-matcher runs).
+    """
+    rows = await _fetchall(
+        conn,
+        """
+        SELECT
+            t.id,
+            al.flow_type,
+            al.category_id,
+            c.slug AS category_slug,
+            c.name AS category_name,
+            al.trip_id,
+            al.evidence_keys
+        FROM finance.transactions t
+        JOIN finance.accounts a ON a.id = t.account_id
+        JOIN finance.transaction_allocations al ON al.transaction_id = t.id
+        LEFT JOIN finance.categories c ON c.id = al.category_id
+        WHERE a.is_tracked = true
+          AND al.classified_by = 'agent_api'
+          AND NOT EXISTS (
+              SELECT 1 FROM finance.transaction_allocations al2
+              WHERE al2.transaction_id = t.id
+                AND (
+                    al2.classified_by <> 'agent_api'
+                    OR (al2.tags && ARRAY['manual', 'pinned'])
+                )
+          )
+        ORDER BY t.id ASC, al.id ASC
+        """,
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        tid = str(row["id"])
+        cat_label = str(row["category_name"] or row["flow_type"] or "LLM")
+        ev_keys = row.get("evidence_keys") or []
+        entry = out.get(tid)
+        if entry is None:
+            out[tid] = {
+                "flow_type": str(row["flow_type"]),
+                "category_id": row["category_id"],
+                "category_slug": str(row["category_slug"] or ""),
+                "category_label": cat_label,
+                "trip_id": row["trip_id"],
+                "alloc_count": 1,
+                "has_evidence_keys": bool(ev_keys),
+            }
+        else:
+            entry["alloc_count"] = int(entry["alloc_count"]) + 1
+            if not entry["trip_id"] and row["trip_id"]:
+                entry["trip_id"] = row["trip_id"]
+            if ev_keys:
+                entry["has_evidence_keys"] = True
+            if cat_label not in str(entry["category_label"]):
+                entry["category_label"] = f"{entry['category_label']} + {cat_label}"
+    return out
 
 
 class IngestorRepository:
@@ -1645,6 +1779,12 @@ class IngestorRepository:
             )
             return row is not None
 
+    async def get_new_receipt_review_count(self) -> int:
+        """Count agent_api-classified txs lacking evidence_keys that now have a linked receipt."""
+        async with self._pools.ingestor_conn() as conn:
+            row = await _fetchone(conn, _NEW_RECEIPT_REVIEW_COUNT_SQL)
+            return int(row["cnt"]) if row else 0
+
     async def run_static_matcher_ui(
         self,
         req: StaticMatchRunRequest,
@@ -1663,22 +1803,48 @@ class IngestorRepository:
                 WHERE is_tracked = true
                 """,
             )
-            unclassified = await _fetchall(
-                conn,
-                """
-                SELECT t.id, t.account_id, a.alias AS account_alias,
-                       t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
-                       t.counterparty_iban, t.description, t.merchant_raw
-                FROM finance.transactions t
-                JOIN finance.accounts a ON a.id = t.account_id
-                WHERE a.is_tracked = true
-                  AND NOT EXISTS (
-                      SELECT 1 FROM finance.transaction_allocations al
-                      WHERE al.transaction_id = t.id
-                  )
-                ORDER BY t.booked_at DESC, t.id ASC
-                """,
+            existing_agent_by_tx_id = (
+                await _fetch_existing_agent_map(conn) if req.overwrite_agent else {}
             )
+            agent_tx_ids = [UUID(tid) for tid in existing_agent_by_tx_id]
+            if agent_tx_ids:
+                unclassified = await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.account_id, a.alias AS account_alias,
+                           t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                           t.counterparty_iban, t.description, t.merchant_raw
+                    FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND (
+                          NOT EXISTS (
+                              SELECT 1 FROM finance.transaction_allocations al
+                              WHERE al.transaction_id = t.id
+                          )
+                          OR t.id = ANY(%s::uuid[])
+                      )
+                    ORDER BY t.booked_at DESC, t.id ASC
+                    """,
+                    (agent_tx_ids,),
+                )
+            else:
+                unclassified = await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.account_id, a.alias AS account_alias,
+                           t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                           t.counterparty_iban, t.description, t.merchant_raw
+                    FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND NOT EXISTS (
+                          SELECT 1 FROM finance.transaction_allocations al
+                          WHERE al.transaction_id = t.id
+                      )
+                    ORDER BY t.booked_at DESC, t.id ASC
+                    """,
+                )
             pp_outflows = await _fetchall(
                 conn,
                 """
@@ -1707,24 +1873,43 @@ class IngestorRepository:
                 conn,
                 "SELECT id, slug FROM finance.categories WHERE is_archived = false",
             )
-            ev_links = (
-                await _fetchall(
-                    conn,
-                    """
-                    SELECT el.transaction_id, el.evidence_key
-                    FROM finance.evidence_links el
-                    JOIN finance.transactions t ON t.id = el.transaction_id
-                    JOIN finance.accounts a ON a.id = t.account_id
-                    WHERE a.is_tracked = true
-                      AND NOT EXISTS (
-                          SELECT 1 FROM finance.transaction_allocations al
-                          WHERE al.transaction_id = t.id
-                      )
-                    """,
-                )
-                if "amazon_evidence" in req.stages and evidence_lookup is not None
-                else []
-            )
+            if "amazon_evidence" in req.stages and evidence_lookup is not None:
+                if agent_tx_ids:
+                    ev_links = await _fetchall(
+                        conn,
+                        """
+                        SELECT el.transaction_id, el.evidence_key
+                        FROM finance.evidence_links el
+                        JOIN finance.transactions t ON t.id = el.transaction_id
+                        JOIN finance.accounts a ON a.id = t.account_id
+                        WHERE a.is_tracked = true
+                          AND (
+                              NOT EXISTS (
+                                  SELECT 1 FROM finance.transaction_allocations al
+                                  WHERE al.transaction_id = t.id
+                              )
+                              OR t.id = ANY(%s::uuid[])
+                          )
+                        """,
+                        (agent_tx_ids,),
+                    )
+                else:
+                    ev_links = await _fetchall(
+                        conn,
+                        """
+                        SELECT el.transaction_id, el.evidence_key
+                        FROM finance.evidence_links el
+                        JOIN finance.transactions t ON t.id = el.transaction_id
+                        JOIN finance.accounts a ON a.id = t.account_id
+                        WHERE a.is_tracked = true
+                          AND NOT EXISTS (
+                              SELECT 1 FROM finance.transaction_allocations al
+                              WHERE al.transaction_id = t.id
+                          )
+                        """,
+                    )
+            else:
+                ev_links = []
 
         category_ids_by_slug = {str(r["slug"]): UUID(str(r["id"])) for r in cat_rows}
         evidence_by_tx_id = _resolve_evidence_by_tx_id([dict(r) for r in ev_links], evidence_lookup)
@@ -1752,17 +1937,26 @@ class IngestorRepository:
             fx_lookup=fx_lookup,
             category_ids_by_slug=category_ids_by_slug,
             evidence_by_tx_id=evidence_by_tx_id,
+            existing_agent_by_tx_id=existing_agent_by_tx_id or None,
             sample_limit=req.sample_limit,
         )
         summary = plan.to_summary_dict()
         summary["dry_run"] = req.dry_run
+        summary["overwrite_agent"] = req.overwrite_agent
         summary["batch_id"] = None
 
         if req.dry_run or not plan.items:
             return summary
 
         batch_id = uuid4()
-        reason = f"Static matcher ({', '.join(req.stages)}): {len(plan.items)} tx(s) matched"
+        ow_suffix = (
+            f" (overwrote {plan.overwritten_agent_count} LLM match(es))"
+            if plan.overwritten_agent_count
+            else ""
+        )
+        reason = (
+            f"Static matcher ({', '.join(req.stages)}): {len(plan.items)} tx(s) matched{ow_suffix}"
+        )
         async with self._pools.ingestor_conn() as conn, conn.transaction():
             await _lock_transactions(conn, [item.tx_id for item in plan.items])
             for item in plan.items:
@@ -1836,6 +2030,7 @@ class IngestorRepository:
                         AS brokerage_events_count
                 """,
             )
+            new_receipt_row = await _fetchone(conn, _NEW_RECEIPT_REVIEW_COUNT_SQL)
         total_txs = int(totals["total_transactions"]) if totals else 0
         classified_txs = int(totals["classified_count"]) if totals else 0
         unclassified_txs = total_txs - classified_txs
@@ -1854,6 +2049,9 @@ class IngestorRepository:
                 "trips_count": int(counts["trips_count"]) if counts else 0,
                 "linked_evidence_tx_count": (
                     int(counts["linked_evidence_tx_count"]) if counts else 0
+                ),
+                "classified_without_evidence_now_has_receipt": (
+                    int(new_receipt_row["cnt"]) if new_receipt_row else 0
                 ),
                 "positions_count": int(counts["positions_count"]) if counts else 0,
                 "brokerage_events_count": int(counts["brokerage_events_count"]) if counts else 0,
@@ -2310,6 +2508,7 @@ class IngestorRepository:
                     batch_id=rollback_batch_id,
                     actor=actor,
                     batch_reason=f"Rollback of batch {batch_id}",
+                    preserve_classified_by=True,
                 )
 
         return {
@@ -2863,6 +3062,36 @@ class AgentRepository:
             if unknown_trips:
                 raise ValueError(f"Unknown trip_slug(s): {', '.join(unknown_trips)}")
 
+        # Auto-attach already-linked evidence_keys whenever an allocation leaves them empty
+        # (skipping internal transfer legs where receipts don't apply).
+        need_ev_tx_ids = [
+            item.tx_id
+            for item in req.items
+            if any(
+                not a.evidence_keys
+                and a.flow_type not in {FlowType.TRANSFER_INTERNAL, FlowType.TRANSFER_OWN_UNTRACKED}
+                for a in item.allocations
+            )
+        ]
+        linked_ev_by_tx: dict[UUID, list[str]] = {}
+        if need_ev_tx_ids:
+            ev_rows = await _fetchall(
+                conn,
+                """
+                SELECT transaction_id, evidence_key
+                FROM finance.evidence_links
+                WHERE transaction_id = ANY(%s)
+                ORDER BY matched_at ASC, evidence_key ASC
+                """,
+                (need_ev_tx_ids,),
+            )
+            for er in ev_rows:
+                tid = UUID(str(er["transaction_id"]))
+                ek = str(er["evidence_key"])
+                bucket = linked_ev_by_tx.setdefault(tid, [])
+                if ek not in bucket and len(bucket) < 10:
+                    bucket.append(ek)
+
         batch_id = uuid4()
         diff_preview: list[dict[str, Any]] = []
         try:
@@ -2874,6 +3103,13 @@ class AgentRepository:
                         d["category_id"] = str(cat_slug_map[a.category_slug])
                     if d.get("trip_id") is None and a.trip_slug:
                         d["trip_id"] = str(trip_slug_map[a.trip_slug])
+                    if (
+                        not d.get("evidence_keys")
+                        and a.flow_type
+                        not in {FlowType.TRANSFER_INTERNAL, FlowType.TRANSFER_OWN_UNTRACKED}
+                        and item.tx_id in linked_ev_by_tx
+                    ):
+                        d["evidence_keys"] = list(linked_ev_by_tx[item.tx_id])
                     serialized_allocs.append(d)
                 diff_preview.append(
                     await _replace_allocations_with_audit(
@@ -3371,22 +3607,48 @@ class AgentRepository:
                 WHERE is_tracked = true
                 """,
             )
-            unclassified = await _fetchall(
-                conn,
-                """
-                SELECT t.id, t.account_id, a.alias AS account_alias,
-                       t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
-                       t.description, t.merchant_raw
-                FROM finance.transactions t
-                JOIN finance.accounts a ON a.id = t.account_id
-                WHERE a.is_tracked = true
-                  AND NOT EXISTS (
-                      SELECT 1 FROM finance.transaction_allocations al
-                      WHERE al.transaction_id = t.id
-                  )
-                ORDER BY t.booked_at DESC, t.id ASC
-                """,
+            existing_agent_by_tx_id = (
+                await _fetch_existing_agent_map(conn) if req.overwrite_agent else {}
             )
+            agent_tx_ids = [UUID(tid) for tid in existing_agent_by_tx_id]
+            if agent_tx_ids:
+                unclassified = await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.account_id, a.alias AS account_alias,
+                           t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                           t.description, t.merchant_raw
+                    FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND (
+                          NOT EXISTS (
+                              SELECT 1 FROM finance.transaction_allocations al
+                              WHERE al.transaction_id = t.id
+                          )
+                          OR t.id = ANY(%s::uuid[])
+                      )
+                    ORDER BY t.booked_at DESC, t.id ASC
+                    """,
+                    (agent_tx_ids,),
+                )
+            else:
+                unclassified = await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.account_id, a.alias AS account_alias,
+                           t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                           t.description, t.merchant_raw
+                    FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND NOT EXISTS (
+                          SELECT 1 FROM finance.transaction_allocations al
+                          WHERE al.transaction_id = t.id
+                      )
+                    ORDER BY t.booked_at DESC, t.id ASC
+                    """,
+                )
             pp_outflows = await _fetchall(
                 conn,
                 """
@@ -3415,24 +3677,43 @@ class AgentRepository:
                 conn,
                 "SELECT id, slug FROM finance.categories WHERE is_archived = false",
             )
-            ev_links = (
-                await _fetchall(
-                    conn,
-                    """
-                    SELECT el.transaction_id, el.evidence_key
-                    FROM finance.evidence_links el
-                    JOIN finance.transactions t ON t.id = el.transaction_id
-                    JOIN finance.accounts a ON a.id = t.account_id
-                    WHERE a.is_tracked = true
-                      AND NOT EXISTS (
-                          SELECT 1 FROM finance.transaction_allocations al
-                          WHERE al.transaction_id = t.id
-                      )
-                    """,
-                )
-                if "amazon_evidence" in req.stages and evidence_lookup is not None
-                else []
-            )
+            if "amazon_evidence" in req.stages and evidence_lookup is not None:
+                if agent_tx_ids:
+                    ev_links = await _fetchall(
+                        conn,
+                        """
+                        SELECT el.transaction_id, el.evidence_key
+                        FROM finance.evidence_links el
+                        JOIN finance.transactions t ON t.id = el.transaction_id
+                        JOIN finance.accounts a ON a.id = t.account_id
+                        WHERE a.is_tracked = true
+                          AND (
+                              NOT EXISTS (
+                                  SELECT 1 FROM finance.transaction_allocations al
+                                  WHERE al.transaction_id = t.id
+                              )
+                              OR t.id = ANY(%s::uuid[])
+                          )
+                        """,
+                        (agent_tx_ids,),
+                    )
+                else:
+                    ev_links = await _fetchall(
+                        conn,
+                        """
+                        SELECT el.transaction_id, el.evidence_key
+                        FROM finance.evidence_links el
+                        JOIN finance.transactions t ON t.id = el.transaction_id
+                        JOIN finance.accounts a ON a.id = t.account_id
+                        WHERE a.is_tracked = true
+                          AND NOT EXISTS (
+                              SELECT 1 FROM finance.transaction_allocations al
+                              WHERE al.transaction_id = t.id
+                          )
+                        """,
+                    )
+            else:
+                ev_links = []
 
         category_ids_by_slug = {str(r["slug"]): UUID(str(r["id"])) for r in cat_rows}
         evidence_by_tx_id = _resolve_evidence_by_tx_id([dict(r) for r in ev_links], evidence_lookup)
@@ -3460,17 +3741,27 @@ class AgentRepository:
             fx_lookup=fx_lookup,
             category_ids_by_slug=category_ids_by_slug,
             evidence_by_tx_id=evidence_by_tx_id,
+            existing_agent_by_tx_id=existing_agent_by_tx_id or None,
             sample_limit=req.sample_limit,
         )
         summary = plan.to_summary_dict()
         summary["dry_run"] = req.dry_run
+        summary["overwrite_agent"] = req.overwrite_agent
         summary["batch_id"] = None
 
         if req.dry_run or not plan.items:
             return summary
 
         batch_id = uuid4()
-        reason = f"Agent static matcher ({', '.join(req.stages)}): {len(plan.items)} tx(s) matched"
+        ow_suffix = (
+            f" (overwrote {plan.overwritten_agent_count} LLM match(es))"
+            if plan.overwritten_agent_count
+            else ""
+        )
+        reason = (
+            f"Agent static matcher ({', '.join(req.stages)}): "
+            f"{len(plan.items)} tx(s) matched{ow_suffix}"
+        )
         async with self._pools.agent_conn() as conn, conn.transaction():
             await _lock_transactions(conn, [item.tx_id for item in plan.items])
             for item in plan.items:
@@ -3544,6 +3835,7 @@ class AgentRepository:
                         AS brokerage_events_count
                 """,
             )
+            new_receipt_row = await _fetchone(conn, _NEW_RECEIPT_REVIEW_COUNT_SQL)
         total_txs = int(totals["total_transactions"]) if totals else 0
         classified_txs = int(totals["classified_count"]) if totals else 0
         unclassified_txs = total_txs - classified_txs
@@ -3562,6 +3854,9 @@ class AgentRepository:
                 "trips_count": int(counts["trips_count"]) if counts else 0,
                 "linked_evidence_tx_count": (
                     int(counts["linked_evidence_tx_count"]) if counts else 0
+                ),
+                "classified_without_evidence_now_has_receipt": (
+                    int(new_receipt_row["cnt"]) if new_receipt_row else 0
                 ),
                 "positions_count": int(counts["positions_count"]) if counts else 0,
                 "brokerage_events_count": int(counts["brokerage_events_count"]) if counts else 0,

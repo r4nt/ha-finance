@@ -1137,12 +1137,15 @@ def create_ingress_app(
     async def rules_page(
         request: Request,
         preview: str | None = None,
+        overwrite_agent: str | None = None,
         msg: str | None = None,
         err: str | None = None,
     ) -> HTMLResponse:
         rules = await ingestor_repo.list_rules_ui()
         categories = await ingestor_repo.list_categories_ui()
         unclassified_count = await ingestor_repo.get_unclassified_count()
+        new_receipt_review_count = await ingestor_repo.get_new_receipt_review_count()
+        sel_overwrite_agent = (overwrite_agent or "").strip().lower() in {"1", "true", "yes", "on"}
 
         def _lookup_all_evidence(keys: list[str]) -> list[dict[str, Any]]:
             g_keys = [k for k in keys if k.startswith("gmail:")]
@@ -1163,7 +1166,11 @@ def create_ingress_app(
             with contextlib.suppress(FxRateError):
                 await active_fx_store.ensure_loaded("USD", max_needed_date=date.today())
             dry_run_report = await ingestor_repo.run_static_matcher_ui(
-                StaticMatchRunRequest(dry_run=True, sample_limit=20),
+                StaticMatchRunRequest(
+                    dry_run=True,
+                    overwrite_agent=sel_overwrite_agent,
+                    sample_limit=20,
+                ),
                 fx_lookup=active_fx_store.lookup_rate,
                 evidence_lookup=_lookup_all_evidence,
             )
@@ -1178,6 +1185,8 @@ def create_ingress_app(
                 "accounts": accounts,
                 "unclassified_count": unclassified_count,
                 "unlinked_amazon_count": unlinked_amazon_count,
+                "new_receipt_review_count": new_receipt_review_count,
+                "sel_overwrite_agent": sel_overwrite_agent,
                 "bg_job": orchestrator.get_background_job_status(),
                 "auto_refresh": orchestrator.is_sync_running,
                 "dry_run_report": dry_run_report,
@@ -1261,6 +1270,7 @@ def create_ingress_app(
         stage_refunds: str | None = Form(default=None),
         stage_amazon_evidence: str | None = Form(default=None),
         stage_rules: str | None = Form(default=None),
+        overwrite_agent: str | None = Form(default=None),
     ) -> RedirectResponse:
         stages: list[StaticStage] = []
         if stage_transfers:
@@ -1284,8 +1294,10 @@ def create_ingress_app(
                 "amazon_evidence",
                 "rules",
             ]
+        ow_flag = bool(overwrite_agent)
         if mode == "preview":
-            return ingress_redirect(request, "/rules?preview=1")
+            suffix = "&overwrite_agent=1" if ow_flag else ""
+            return ingress_redirect(request, f"/rules?preview=1{suffix}")
         with contextlib.suppress(FxRateError):
             await active_fx_store.ensure_loaded("USD", max_needed_date=date.today())
         res = await ingestor_repo.run_static_matcher_ui(
@@ -1293,6 +1305,7 @@ def create_ingress_app(
                 stages=stages,
                 days_window=max(1, min(days_window, 14)),
                 dry_run=False,
+                overwrite_agent=ow_flag,
             ),
             fx_lookup=active_fx_store.lookup_rate,
             evidence_lookup=lambda keys: (
@@ -1312,11 +1325,13 @@ def create_ingress_app(
             )
         sc = res["stage_counts"]
         detail = ", ".join(f"{k}={v}" for k, v in sc.items() if v)
+        ow_cnt = int(res.get("overwritten_agent_count") or 0)
+        ow_msg = f", replaced {ow_cnt} LLM match(es)" if ow_cnt else ""
         return ingress_redirect(
             request,
             "/rules",
             msg=(
-                f"Classified {matched} transaction(s) deterministically ({detail}). "
+                f"Classified {matched} transaction(s) deterministically ({detail}{ow_msg}). "
                 f"Rollback anytime on Agent & Audit."
             ),
         )

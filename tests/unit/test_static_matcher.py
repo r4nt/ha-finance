@@ -1298,3 +1298,242 @@ async def test_amazon_order_id_batch_query_and_backfill(tmp_path) -> None:
         (tx2, "gmail:primary:m1"),
     }
     assert len(svc.get_evidence_items(["gmail:primary:m1"])) == 1
+
+
+def test_overwrite_agent_preserves_trips_drops_noops_and_upgrades_evidence() -> None:
+    acct_giro = str(uuid4())
+    acct_pp = str(uuid4())
+    accounts = [
+        {
+            "id": acct_giro,
+            "alias": "Main Giro",
+            "provider": "enable_banking",
+            "institution_name": "Main Bank",
+            "account_type": "checking",
+            "currency": "EUR",
+        },
+        {
+            "id": acct_pp,
+            "alias": "PayPal",
+            "provider": "enable_banking",
+            "institution_name": "PayPal",
+            "account_type": "checking",
+            "currency": "EUR",
+        },
+    ]
+
+    cat_groceries = uuid4()
+    cat_shopping = uuid4()
+    cat_dining = uuid4()
+    trip_alps = uuid4()
+
+    tx_amz_upgrade = str(uuid4())
+    tx_amz_same_cat_new_ev = str(uuid4())
+    tx_rule_upgrade_trip = str(uuid4())
+    tx_rule_protect_vac = str(uuid4())
+    tx_rule_noop = str(uuid4())
+    tx_pp_bank_drop_trip = str(uuid4())
+    tx_pp_real = str(uuid4())
+
+    unclassified = [
+        {
+            "id": tx_amz_upgrade,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 6, 1, tzinfo=UTC),
+            "amount": Decimal("-24.90"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON PAYMENTS EUROPE",
+            "description": "304-1111111-2222222",
+        },
+        {
+            "id": tx_amz_same_cat_new_ev,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 6, 2, tzinfo=UTC),
+            "amount": Decimal("-18.50"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON PAYMENTS EUROPE",
+            "description": "304-3333333-4444444",
+        },
+        {
+            "id": tx_rule_upgrade_trip,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 6, 3, tzinfo=UTC),
+            "amount": Decimal("-42.00"),
+            "currency": "EUR",
+            "counterparty_name": "Alpine Bistro",
+            "description": "Card payment",
+        },
+        {
+            "id": tx_rule_protect_vac,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 6, 3, tzinfo=UTC),
+            "amount": Decimal("-55.00"),
+            "currency": "EUR",
+            "counterparty_name": "Alpine Bistro",
+            "description": "Dinner",
+        },
+        {
+            "id": tx_rule_noop,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 6, 4, tzinfo=UTC),
+            "amount": Decimal("-15.00"),
+            "currency": "EUR",
+            "counterparty_name": "Alpine Bistro",
+            "description": "Lunch",
+        },
+        {
+            "id": tx_pp_bank_drop_trip,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 6, 5, tzinfo=UTC),
+            "amount": Decimal("-30.00"),
+            "currency": "EUR",
+            "counterparty_name": "PayPal Europe S.a.r.l.",
+            "description": "PP.1234.PP",
+        },
+    ]
+
+    pp_outflows = [
+        {
+            "id": tx_pp_real,
+            "account_id": acct_pp,
+            "account_alias": "PayPal",
+            "booked_at": datetime(2026, 6, 4, tzinfo=UTC),
+            "amount": Decimal("-30.00"),
+            "currency": "EUR",
+            "counterparty_name": "Cafe Example",
+            "description": "Coffee",
+        }
+    ]
+
+    rules = [
+        {
+            "slug": "rule_bistro",
+            "name": "Alpine Bistro",
+            "priority": 50,
+            "enabled": True,
+            "direction": "out",
+            "counterparty_regex": r"Alpine Bistro",
+            "flow_type": "expense",
+            "category_id": cat_dining,
+            "tags": ["bistro"],
+        }
+    ]
+
+    evidence_by_tx_id = {
+        tx_amz_upgrade: [
+            {
+                "evidence_key": "amazon_csv:304-1111111-2222222",
+                "source_type": "amazon_order_csv",
+                "subject": "Amazon Order CSV: „Bio Espresso Kaffeebohnen 1kg“",
+                "text_body": (
+                    "Amazon Order ID : 304-1111111-2222222\n1. 1x Bio Espresso Kaffeebohnen 1kg"
+                ),
+            }
+        ],
+        tx_amz_same_cat_new_ev: [
+            {
+                "evidence_key": "amazon_csv:304-3333333-4444444",
+                "source_type": "amazon_order_csv",
+                "subject": "Amazon Order CSV: „Bio Filterkaffee Gemahlen 500g“",
+                "text_body": (
+                    "Amazon Order ID : 304-3333333-4444444\n1. 1x Bio Filterkaffee Gemahlen 500g"
+                ),
+            }
+        ],
+    }
+
+    existing_agent = {
+        tx_amz_upgrade: {
+            "flow_type": "expense",
+            "category_id": cat_shopping,
+            "category_label": "Shopping",
+            "trip_id": None,
+            "alloc_count": 1,
+            "has_evidence_keys": False,
+        },
+        tx_amz_same_cat_new_ev: {
+            "flow_type": "expense",
+            "category_id": cat_groceries,
+            "category_label": "Groceries",
+            "trip_id": None,
+            "alloc_count": 1,
+            "has_evidence_keys": False,
+        },
+        tx_rule_upgrade_trip: {
+            "flow_type": "expense",
+            "category_id": cat_shopping,
+            "category_slug": "shopping",
+            "category_label": "Shopping",
+            "trip_id": trip_alps,
+            "alloc_count": 1,
+            "has_evidence_keys": False,
+        },
+        tx_rule_protect_vac: {
+            "flow_type": "expense",
+            "category_id": uuid4(),
+            "category_slug": "vacation_food",
+            "category_label": "Food & Dining",
+            "trip_id": trip_alps,
+            "alloc_count": 1,
+            "has_evidence_keys": False,
+        },
+        tx_rule_noop: {
+            "flow_type": "expense",
+            "category_id": cat_dining,
+            "category_label": "Dining",
+            "trip_id": None,
+            "alloc_count": 1,
+            "has_evidence_keys": False,
+        },
+        tx_pp_bank_drop_trip: {
+            "flow_type": "expense",
+            "category_id": cat_dining,
+            "category_label": "Dining",
+            "trip_id": trip_alps,
+            "alloc_count": 1,
+            "has_evidence_keys": False,
+        },
+    }
+
+    plan = build_static_match_plan(
+        unclassified_txs=unclassified,
+        all_paypal_outflows=pp_outflows,
+        accounts=accounts,
+        rules=rules,
+        stages=["paypal_passthrough", "amazon_evidence", "rules"],
+        category_ids_by_slug={"groceries_household": cat_groceries},
+        evidence_by_tx_id=evidence_by_tx_id,
+        existing_agent_by_tx_id=existing_agent,
+    )
+    by_id = {str(it.tx_id): it.allocations[0] for it in plan.items}
+
+    # 4 upgrades kept; pure no-op and vacation-specific expense both protected/dropped!
+    assert plan.overwritten_agent_count == 4
+    assert tx_rule_noop not in by_id
+    assert tx_rule_protect_vac not in by_id
+    assert plan.stage_counts == {"paypal_passthrough": 1, "amazon_evidence": 2, "rules": 1}
+    assert plan.rule_hit_counts == {"Alpine Bistro (rule_bistro)": 1}
+
+    # Amazon receipt upgrades category AND attaches evidence_keys even when category matches
+    assert by_id[tx_amz_upgrade].category_id == cat_groceries
+    assert by_id[tx_amz_upgrade].evidence_keys == ["amazon_csv:304-1111111-2222222"]
+    assert by_id[tx_amz_same_cat_new_ev].category_id == cat_groceries
+    assert by_id[tx_amz_same_cat_new_ev].evidence_keys == ["amazon_csv:304-3333333-4444444"]
+
+    # Upgraded expense preserves trip_id; internal transfer drops trip_id
+    assert by_id[tx_rule_upgrade_trip].category_id == cat_dining
+    assert by_id[tx_rule_upgrade_trip].trip_id == trip_alps
+    assert by_id[tx_pp_bank_drop_trip].flow_type == FlowType.TRANSFER_INTERNAL
+    assert by_id[tx_pp_bank_drop_trip].trip_id is None
+
+    # Samples annotated with [Replaces LLM: ...] and dropped no-op excluded
+    rule_samples = plan.samples_by_stage["rules"]
+    assert len(rule_samples) == 1
+    assert rule_samples[0]["tx_id"] == tx_rule_upgrade_trip
+    assert rule_samples[0]["reason"].startswith("[Replaces LLM: Shopping]")

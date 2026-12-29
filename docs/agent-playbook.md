@@ -27,6 +27,14 @@ Always run deterministic accounting matching before classifying individual rows:
 
 Every run logs a single atomic batch in `finance.classification_audit` with one-click rollback in the Ingress UI (`/agent`).
 
+### Upgrading Prior LLM Matches Later (`overwrite_agent=True`)
+
+If an AI agent classified transactions earlier and you later add better static rules or import new receipts (Gmail backfill or Amazon GDPR Order History CSV):
+
+- Check `get_ledger_overview()["classified_without_evidence_now_has_receipt"]` (and the alert banner on `/rules`) to see how many prior `agent_api` matches now have newly linked receipts arriving *after* classification (`classify_transactions` automatically attaches any already-linked `evidence_keys` when omitted).
+- Run `run_static_matcher(dry_run=True, overwrite_agent=True)` (or tick **Also overwrite LLM agent matches** on `/rules`) to preview which earlier `agent_api` classifications would be upgraded by deterministic rules or receipts (`overwritten_agent_count`, marked `[Replaces LLM: ...]`).
+- Existing vacation `trip_id` links are preserved on upgraded expenses/refunds, manual UI edits and `manual`/`pinned` tags are always protected, pure no-ops are skipped, and applying writes a single atomic audit batch with 1-click rollback.
+
 ## 2. Promote Clean Recurring Merchants into Static Rules
 
 1. Call `get_unclassified_counterparties(limit=80, min_count=3)` — bank PayPal wrappers (`PayPal Europe S.a.r.l.` with `Ihr Einkauf bei ...` and card `PAYPAL..MERCHANT`) are automatically unwrapped to the real inner merchant (`paypal_wrapped_count > 0` signals using `full_text_regex` for rules).

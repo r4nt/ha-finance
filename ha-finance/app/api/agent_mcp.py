@@ -148,9 +148,15 @@ with one-click rollback. Raw bank transactions, balances, and credentials are im
 5. Classify remaining long-tail singletons in batches of 30–50 via `classify_transactions`.
 
 ## Workflow B — Incremental Sync (Daily / Weekly)
-1. Call `get_ledger_overview()` to see how many newly synced transactions are unclassified.
+1. Call `get_ledger_overview()` to see how many newly synced transactions are unclassified (and
+   check `classified_without_evidence_now_has_receipt` to see if any prior LLM classifications
+   without receipts now have newly imported Gmail or Amazon GDPR receipts).
 2. Call `run_static_matcher(dry_run=True)` then `dry_run=False` to auto-match new transfers,
    PayPal pass-throughs, salaries, and existing static merchant rules.
+   - If you just added new static rules or imported new Amazon/Gmail receipts and want static
+     rules to upgrade earlier LLM guesses, pass `overwrite_agent=True` (preview with
+     `dry_run=True` first; it preserves vacation `trip_id`, never touches manual UI edits or
+     `manual`/`pinned` tags, skips no-ops, and logs an atomic 1-click-rollback audit batch).
 3. Fetch remaining unclassified rows via `list_transactions(classified="unclassified", limit=100)`.
 4. For opaque merchants, call `get_evidence(tx_id)` (or `search_transaction_evidence(tx_id)` if no
    receipt is cached yet), classify in clean batches, and promote any newly recurring single-purpose
@@ -582,9 +588,10 @@ def build_agent_mcp_server(
         days_window: Annotated[int, Field(ge=1, le=14)] = 5,
         dry_run: bool = True,
         include_starter_rules: bool = False,
+        overwrite_agent: bool = False,
         sample_limit: Annotated[int, Field(ge=1, le=100)] = 25,
     ) -> dict[str, Any]:
-        """Preview (dry_run=True) or apply transfers, PayPal dedup, FX, refunds, Amazon & rules."""
+        """Preview/apply static stages; set overwrite_agent=True to upgrade prior LLM matches."""
         fx_fn = fx_store.lookup_rate if fx_store is not None else None
         req = StaticMatchRunRequest(
             stages=stages
@@ -599,6 +606,7 @@ def build_agent_mcp_server(
             days_window=days_window,
             dry_run=dry_run,
             include_starter_rules=include_starter_rules,
+            overwrite_agent=overwrite_agent,
             sample_limit=sample_limit,
         )
         return await repo.run_static_matcher(
@@ -638,7 +646,7 @@ def build_agent_mcp_server(
     async def classify_transactions(
         batch_reason: str, items: list[ClassifyItemInput], dry_run: bool = False
     ) -> dict[str, Any]:
-        """Atomically validate and replace split/transfer allocations for a transaction batch."""
+        """Atomically replace allocations (auto-attaches linked evidence_keys when omitted)."""
         return await repo.classify_transactions(
             ClassifyBatchRequest(batch_reason=batch_reason, dry_run=dry_run, items=items)
         )

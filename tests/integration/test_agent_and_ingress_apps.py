@@ -1799,3 +1799,275 @@ async def test_static_matching_pipeline_and_portable_config_export_import(
             files=[("config_file", ("cfg.json", r_exp.content, "application/json"))],
         )
         assert r_imp.status_code == 303 and "Imported+" in r_imp.headers["location"]
+
+
+@pytest.mark.asyncio
+async def test_overwrite_agent_protects_manual_pins_and_detects_new_receipts(
+    live_pg_settings: Settings,
+    clean_pools: DualRolePools,
+    tmp_path: Path,
+) -> None:
+    """Verifies overwrite_agent upgrades LLM guesses, protects pins/UI edits, and rolls back."""
+    from app.domain.models import TripUpsertRequest
+
+    ingestor = IngestorRepository(clean_pools)
+    agent = AgentRepository(clean_pools)
+    dev_settings = live_pg_settings.model_copy(update={"dev_mode": True, "data_dir": tmp_path})
+    vault = SecretVault(dev_settings.vault_dir)
+    token_mgr = AgentTokenManager(vault.scoped(AgentTokenManager.NAMESPACE))
+    token = token_mgr.rotate_token()
+    kv = EvidenceKVStore(dev_settings.evidence_kv_path)
+    gmail = GmailReadOnlyConnector(vault.scoped(*GmailReadOnlyConnector.VAULT_NAMESPACES))
+    ev_svc = EvidenceService(gmail, kv)
+    orch = SyncOrchestrator(
+        settings=dev_settings,
+        ingestor_repo=ingestor,
+        connectors=[],
+        gmail_connector=gmail,
+        evidence_service=ev_svc,
+        ha_client=HASupervisorClient(dev_settings),
+    )
+    agent_app = create_agent_app(agent_repo=agent, token_manager=token_mgr, evidence_service=ev_svc)
+    ingress_app = create_ingress_app(
+        settings=dev_settings,
+        ingestor_repo=ingestor,
+        kv_store=kv,
+        orchestrator=orch,
+        token_manager=token_mgr,
+        reauth_plugins=[],
+    )
+
+    giro_id = await ingestor.upsert_account(
+        CanonicalAccount(
+            provider="enable_banking",
+            institution_name="Main Bank",
+            external_id="DE89370400440532013000",
+            alias="Main Giro",
+            account_type=AccountType.CHECKING,
+            currency="EUR",
+        )
+    )
+    await ingestor.seed_starter_categories_and_rules()
+    cats = {c["slug"]: UUID(str(c["id"])) for c in await agent.list_categories()}
+    trip = await ingestor.upsert_trip_ui(
+        TripUpsertRequest(
+            slug="summer_alps",
+            name="Summer Alps",
+            start_date=date(2026, 7, 1),
+            end_date=date(2026, 7, 10),
+        )
+    )
+    trip_id = UUID(str(trip["id"]))
+
+    tx_rows = await ingestor.insert_transactions(
+        giro_id,
+        [
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="DE89370400440532013000",
+                booked_at=datetime(2026, 7, 2, tzinfo=UTC),
+                amount=Decimal("-29.90"),
+                currency="EUR",
+                counterparty_name="AMAZON PAYMENTS EUROPE",
+                description="304-1111111-2222222 AMZN Mktp DE",
+                dedup_key="ow:amz1",
+                raw_external_id="ow_amz1",
+                raw_payload={},
+            ),
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="DE89370400440532013000",
+                booked_at=datetime(2026, 7, 3, tzinfo=UTC),
+                amount=Decimal("-35.00"),
+                currency="EUR",
+                counterparty_name="REWE Markt",
+                description="Card payment",
+                dedup_key="ow:pinned1",
+                raw_external_id="ow_pinned1",
+                raw_payload={},
+            ),
+            CanonicalTransaction(
+                provider="enable_banking",
+                account_external_id="DE89370400440532013000",
+                booked_at=datetime(2026, 7, 4, tzinfo=UTC),
+                amount=Decimal("-45.00"),
+                currency="EUR",
+                counterparty_name="REWE Markt",
+                description="Card payment 2",
+                dedup_key="ow:manual1",
+                raw_external_id="ow_manual1",
+                raw_payload={},
+            ),
+        ],
+    )
+    tx_amz, tx_pinned, tx_manual = (UUID(str(r["id"])) for r in tx_rows)
+
+    # Link a receipt to tx_manual BEFORE the agent classifies it -> must NOT flag as "new receipt"
+    await ingestor.link_evidence(
+        transaction_id=tx_manual,
+        evidence_key="gmail:primary:preexisting",
+        source_account="primary",
+    )
+
+    # Step 1: LLM classifies all 3 as generic 'shopping' without receipts
+    await agent.classify_transactions(
+        ClassifyBatchRequest(
+            batch_reason="initial LLM pass",
+            items=[
+                ClassifyItemInput(
+                    tx_id=tx_amz,
+                    allocations=[
+                        AllocationInput(
+                            amount=Decimal("-29.90"),
+                            flow_type=FlowType.EXPENSE,
+                            category_id=cats["shopping"],
+                            trip_id=trip_id,
+                        )
+                    ],
+                ),
+                ClassifyItemInput(
+                    tx_id=tx_pinned,
+                    allocations=[
+                        AllocationInput(
+                            amount=Decimal("-35.00"),
+                            flow_type=FlowType.EXPENSE,
+                            category_id=cats["shopping"],
+                            tags=["pinned"],
+                        )
+                    ],
+                ),
+                ClassifyItemInput(
+                    tx_id=tx_manual,
+                    allocations=[
+                        AllocationInput(
+                            amount=Decimal("-45.00"),
+                            flow_type=FlowType.EXPENSE,
+                            category_id=cats["shopping"],
+                        )
+                    ],
+                ),
+            ],
+        )
+    )
+
+    # Verify auto-attachment of pre-existing evidence_links when agent omitted evidence_keys
+    tx_man_before = await agent.get_transaction(tx_manual)
+    assert tx_man_before["allocations"][0]["evidence_keys"] == ["gmail:primary:preexisting"]
+
+    # Step 2: User manually edits tx_manual via Ingress UI (actor='ingress_ui')
+    await agent.classify_transactions(
+        ClassifyBatchRequest(
+            batch_reason="Manual UI edit",
+            items=[
+                ClassifyItemInput(
+                    tx_id=tx_manual,
+                    allocations=[
+                        AllocationInput(
+                            amount=Decimal("-45.00"),
+                            flow_type=FlowType.EXPENSE,
+                            category_id=cats["shopping"],
+                        )
+                    ],
+                )
+            ],
+        ),
+        actor="ingress_ui",
+    )
+
+    # Step 3: Later, an Amazon GDPR CSV receipt arrives for tx_amz (single grocery item)
+    ev_key = "amazon_csv:304-1111111-2222222"
+    kv.put(
+        ev_key,
+        {
+            "evidence_key": ev_key,
+            "source_type": "amazon_order_csv",
+            "account_alias": "gdpr",
+            "subject": "Amazon Order CSV: „Bio Espresso Kaffeebohnen 1kg“",
+            "text_body": (
+                "Amazon Order ID : 304-1111111-2222222\n"
+                "1. 1x Bio Espresso Kaffeebohnen 1kg — 29.90 EUR"
+            ),
+        },
+    )
+    await ingestor.link_evidence(transaction_id=tx_amz, evidence_key=ev_key, source_account="gdpr")
+
+    auth_hdr = {"Authorization": f"Bearer {token}"}
+    async with (
+        agent_app.router.lifespan_context(agent_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=agent_app), base_url="http://agent.local"
+        ) as aclient,
+    ):
+        # Overview detects exactly 1 LLM tx that lacked evidence and now has a receipt
+        ov = (await aclient.get("/api/v1/overview", headers=auth_hdr)).json()
+        assert ov["classified_without_evidence_now_has_receipt"] == 1
+
+        # Default overwrite_agent=False matches 0 (all 3 are already classified)
+        r_default = (
+            await aclient.post("/api/v1/static-match/run", headers=auth_hdr, json={"dry_run": True})
+        ).json()
+        assert r_default["matched_transactions"] == 0
+        assert r_default["overwritten_agent_count"] == 0
+
+        # overwrite_agent=True dry-run upgrades ONLY tx_amz (protects tx_pinned & tx_manual)
+        r_ow_dry = (
+            await aclient.post(
+                "/api/v1/static-match/run",
+                headers=auth_hdr,
+                json={"dry_run": True, "overwrite_agent": True},
+            )
+        ).json()
+        assert r_ow_dry["matched_transactions"] == 1
+        assert r_ow_dry["overwritten_agent_count"] == 1
+        assert r_ow_dry["stage_counts"]["amazon_evidence"] == 1
+        assert r_ow_dry["samples_by_stage"]["amazon_evidence"][0]["reason"].startswith(
+            "[Replaces LLM:"
+        )
+
+        # Apply overwrite_agent=True -> upgrades tx_amz, preserves trip_id, attaches evidence
+        r_ow_apply = (
+            await aclient.post(
+                "/api/v1/static-match/run",
+                headers=auth_hdr,
+                json={"dry_run": False, "overwrite_agent": True},
+            )
+        ).json()
+        batch_id = UUID(r_ow_apply["batch_id"])
+        assert r_ow_apply["overwritten_agent_count"] == 1
+
+        tx_amz_after = (
+            await aclient.get(f"/api/v1/transactions/{tx_amz}", headers=auth_hdr)
+        ).json()
+        assert tx_amz_after["allocations"][0]["category_id"] == str(cats["groceries_household"])
+        assert tx_amz_after["allocations"][0]["trip_id"] == str(trip_id)
+        assert tx_amz_after["allocations"][0]["evidence_keys"] == [ev_key]
+
+        # Pinned and manual UI rows stayed untouched in 'shopping'
+        tx_pin_after = (
+            await aclient.get(f"/api/v1/transactions/{tx_pinned}", headers=auth_hdr)
+        ).json()
+        tx_man_after = (
+            await aclient.get(f"/api/v1/transactions/{tx_manual}", headers=auth_hdr)
+        ).json()
+        assert tx_pin_after["allocations"][0]["category_id"] == str(cats["shopping"])
+        assert tx_man_after["allocations"][0]["category_id"] == str(cats["shopping"])
+
+        # Re-review counter drops to 0 now that tx_amz is static-matched with evidence
+        ov_after = (await aclient.get("/api/v1/overview", headers=auth_hdr)).json()
+        assert ov_after["classified_without_evidence_now_has_receipt"] == 0
+
+        # 1-click rollback restores tx_amz back to its prior LLM 'shopping' allocation!
+        await ingestor.rollback_batch(batch_id)
+        tx_amz_rb = (await aclient.get(f"/api/v1/transactions/{tx_amz}", headers=auth_hdr)).json()
+        assert tx_amz_rb["allocations"][0]["category_id"] == str(cats["shopping"])
+        assert tx_amz_rb["allocations"][0]["trip_id"] == str(trip_id)
+
+    # Ingress UI /rules shows new-receipt alert & overwrite preview cleanly
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ingress_app), base_url="http://127.0.0.1:8099"
+    ) as iclient:
+        r_ui = await iclient.get("/rules?preview=1&overwrite_agent=1")
+        assert r_ui.status_code == 200
+        assert "newly linked receipts" in r_ui.text
+        assert "Replaces 1 LLM" in r_ui.text
+        assert "[Replaces LLM:" in r_ui.text
