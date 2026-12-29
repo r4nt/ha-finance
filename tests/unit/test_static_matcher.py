@@ -416,3 +416,431 @@ def test_paypal_credit_card_dedup_holiday_visa_and_amazon_order_id() -> None:
     assert tx_pp_lh not in by_id  # real PayPal Lufthansa row preserved
     assert by_id[tx_giro_settle].flow_type == FlowType.TRANSFER_INTERNAL
     assert by_id[tx_giro_settle].transfer_group_id == by_id[tx_visa_settle].transfer_group_id
+
+
+def test_paypal_inner_merchant_extractor_and_unclassified_aggregation() -> None:
+    from app.ledger.discovery import (
+        aggregate_unclassified_counterparties,
+        extract_effective_counterparty,
+        is_opaque_merchant,
+    )
+
+    # DKB Visa Debit wrapper
+    assert extract_effective_counterparty(
+        "PAYPAL..STREAMING.COM/4029357733", None, "VISA Debitkartenumsatz"
+    ) == ("STREAMING.COM", True)
+
+    # Comdirect Visa wrapper with phone & trailing counter (and hyphenated phone numbers)
+    assert extract_effective_counterparty(
+        "PAYPAL ACMEWIDGETS 35314369001 007", None, "PAYPAL ACMEWIDGETS 35314369001 007"
+    ) == ("ACMEWIDGETS", True)
+    assert extract_effective_counterparty(
+        "PAYPAL STREAMING.COM 402-935-7733400", None, "PAYPAL STREAMING.COM 402-935-7733400"
+    ) == ("STREAMING.COM", True)
+
+    # PayPal deferred-payment wrapper ('Später zahlen') stays opaque even after unwrapping
+    cp_bnpl, unwrapped_bnpl = extract_effective_counterparty(
+        "PAYPAL..SPAETER.ZAHLEN/35314369001", None, "VISA Debitkartenumsatz"
+    )
+    assert (cp_bnpl, unwrapped_bnpl) == ("SPAETER.ZAHLEN", True)
+    assert is_opaque_merchant(cp_bnpl) is True
+
+    # SEPA Direct Debit wrapper with 27-char wrap splits in BOTH copies -> healed deterministically!
+    assert extract_effective_counterparty(
+        "PayPal Europe S.a.r.l. et Cie S.C.A",
+        None,
+        "1012345678/PP.8268.PP/. Acme Tech nologies, Inc, Ihr Einkauf bei Acm e Technologies, Inc "
+        "End-to-End-Ref.: 1012345678 CORE / Mandatsref.: ABC123",
+    ) == ("Acme Technologies, Inc", True)
+
+    # SEPA wrap inside separator ('Ihr Ei nkauf bei') + semicolon artifact ('Streaming.; com')
+    assert extract_effective_counterparty(
+        "PayPal Europe S.a.r.l. et Cie S.C.A",
+        None,
+        "1012345678/PP.8268.PP/. Streaming.; com, Ihr Ei nkauf bei Streaming.com "
+        "Lastschrift / Belastung",
+    ) == ("Streaming.com", True)
+
+    # Bare / empty PayPal memo & PayPal self-wrapper stay un-unwrapped and opaque
+    cp_empty, unwrapped_empty = extract_effective_counterparty(
+        "PayPal Europe S.a.r.l. et Cie S.C.A",
+        None,
+        "1012345678/PP.3389.PP/. , Ihr Einkauf bei",
+    )
+    assert unwrapped_empty is False
+    assert is_opaque_merchant(cp_empty) is True
+
+    cp_self, unwrapped_self = extract_effective_counterparty(
+        "PayPal (Europe) S.a r.l. et Cie, S. C.A.",
+        None,
+        "1012345678 PP.8268.PP . PayPal ( Europe) S.a r.l. et Cie, SCA, "
+        "Ihr E inkauf bei PayPal (Europe) S.a r.l. et Cie, SCA",
+    )
+    assert unwrapped_self is False
+    assert is_opaque_merchant(cp_self) is True
+
+    # Aggregation merges DKB Visa + Comdirect SEPA PayPal-wrapped rows for same merchant,
+    # marks single-purpose merchant non-opaque, and keeps PayPal-wrapped Amazon opaque!
+    rows = [
+        {
+            "booked_at": datetime(2026, 1, 10, tzinfo=UTC),
+            "amount": Decimal("-19.99"),
+            "currency": "EUR",
+            "counterparty_name": "PAYPAL..STREAMING.COM/4029357733",
+            "merchant_raw": None,
+            "description": "VISA Debitkartenumsatz",
+            "has_evidence": False,
+        },
+        {
+            "booked_at": datetime(2026, 2, 10, tzinfo=UTC),
+            "amount": Decimal("-19.99"),
+            "currency": "EUR",
+            "counterparty_name": "PayPal Europe S.a.r.l. et Cie S.C.A",
+            "merchant_raw": None,
+            "description": (
+                "1012345678/PP.8268.PP/. Streaming.; com, Ihr Einkauf bei Streaming.com "
+                "Lastschrift / Belastung"
+            ),
+            "has_evidence": False,
+        },
+        {
+            "booked_at": datetime(2026, 1, 12, tzinfo=UTC),
+            "amount": Decimal("-45.00"),
+            "currency": "EUR",
+            "counterparty_name": "PAYPAL..AMAZON.DE/35314369001",
+            "merchant_raw": None,
+            "description": "VISA Debitkartenumsatz",
+            "has_evidence": True,
+        },
+        {
+            "booked_at": datetime(2026, 2, 12, tzinfo=UTC),
+            "amount": Decimal("-55.00"),
+            "currency": "EUR",
+            "counterparty_name": "PAYPAL..AMAZON.DE/35314369001",
+            "merchant_raw": None,
+            "description": "VISA Debitkartenumsatz",
+            "has_evidence": False,
+        },
+    ]
+    grouped = aggregate_unclassified_counterparties(rows, limit=20, min_count=2)
+    by_name = {g["counterparty"].lower(): g for g in grouped}
+    assert by_name["streaming.com"]["tx_count"] == 2
+    assert by_name["streaming.com"]["paypal_wrapped_count"] == 2
+    assert by_name["streaming.com"]["is_opaque_hint"] is False
+    assert by_name["amazon.de"]["tx_count"] == 2
+    assert by_name["amazon.de"]["paypal_wrapped_count"] == 2
+    assert by_name["amazon.de"]["is_opaque_hint"] is True
+
+
+def test_static_matcher_same_account_refunds_and_false_positive_guards() -> None:
+    acct_giro = str(uuid4())
+    accounts = [
+        {
+            "id": acct_giro,
+            "alias": "Main Giro",
+            "provider": "enable_banking",
+            "institution_name": "Main Bank",
+            "account_type": "checking",
+            "currency": "EUR",
+        }
+    ]
+
+    # 1. Exact 1-to-1 PayPal-unwrapped inner merchant refund -> MUST MATCH
+    tx_pp_out = str(uuid4())
+    tx_pp_in = str(uuid4())
+    # 2. Exact 1-to-1 Amazon Order ID refund -> MUST MATCH
+    tx_amz_out = str(uuid4())
+    tx_amz_in = str(uuid4())
+    # 3. Same-day bank Storno reversal -> MUST MATCH
+    tx_storno_out = str(uuid4())
+    tx_storno_in = str(uuid4())
+    # 4. Invoice-ref duplicate payment refund -> MUST MATCH
+    tx_inv_out = str(uuid4())
+    tx_inv_in = str(uuid4())
+    # 5. Unambiguous 2-to-1 split refund from same travel operator -> MUST MATCH
+    tx_split_out = str(uuid4())
+    tx_split_in1 = str(uuid4())
+    tx_split_in2 = str(uuid4())
+    # 6. False positive A: PayPal DIFFERENT inner merchants -> MUST REJECT
+    tx_fp_pp_out = str(uuid4())
+    tx_fp_pp_in = str(uuid4())
+    # 7. False positive B: Amazon DIFFERENT order IDs -> MUST REJECT
+    tx_fp_amz_out = str(uuid4())
+    tx_fp_amz_in = str(uuid4())
+    # 8. False positive C: Doctor bill vs Health Insurance reimbursement -> MUST REJECT
+    tx_fp_doc_out = str(uuid4())
+    tx_fp_ins_in = str(uuid4())
+    # 9. False positive D: Credit BEFORE debit -> MUST REJECT
+    tx_fp_rev_in = str(uuid4())
+    tx_fp_rev_out = str(uuid4())
+    # 10. False positive E: Two different people sharing a surname -> MUST REJECT
+    tx_fp_fam_out = str(uuid4())
+    tx_fp_fam_in = str(uuid4())
+
+    unclassified = [
+        # 1. PayPal inner-merchant match
+        {
+            "id": tx_pp_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 3, 1, tzinfo=UTC),
+            "amount": Decimal("-299.00"),
+            "currency": "EUR",
+            "counterparty_name": "PayPal Europe S.a.r.l. et Cie S.C.A",
+            "description": "1012345678/PP.8268.PP/. AcmeBoutique, Ihr Einkauf bei AcmeBoutique",
+        },
+        {
+            "id": tx_pp_in,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 3, 15, tzinfo=UTC),
+            "amount": Decimal("299.00"),
+            "currency": "EUR",
+            "counterparty_name": "PayPal Europe S.a.r.l. et Cie S.C.A",
+            "description": (
+                ". AcmeBoutique, Ihr Einkauf bei AcmeBoutique ABBUCHUNG VOM PAYPAL-KONTO"
+            ),
+        },
+        # 2. Amazon Order ID match
+        {
+            "id": tx_amz_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 4, 1, tzinfo=UTC),
+            "amount": Decimal("-499.00"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON PAYMENTS EUROPE S.C.A.",
+            "description": "301-1111111-2222222 AMZN Mktp DE",
+        },
+        {
+            "id": tx_amz_in,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 4, 25, tzinfo=UTC),
+            "amount": Decimal("499.00"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON PAYMENTS EUROPE S.C.A.",
+            "description": "301-1111111-2222222 AMZN Mktp DE Refund",
+        },
+        # 3. Bank Storno reversal
+        {
+            "id": tx_storno_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 5, 2, tzinfo=UTC),
+            "amount": Decimal("-265.50"),
+            "currency": "EUR",
+            "counterparty_name": "Contractor Alpha",
+            "description": "RechnungNr RE-2026-0042",
+        },
+        {
+            "id": tx_storno_in,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 5, 2, tzinfo=UTC),
+            "amount": Decimal("265.50"),
+            "currency": "EUR",
+            "counterparty_name": None,
+            "description": "Storno Echtzeitüberweisung RechnungNr RE-2026-0042",
+        },
+        # 4. Shared invoice ref + duplicate payment cue
+        {
+            "id": tx_inv_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 5, 10, tzinfo=UTC),
+            "amount": Decimal("-180.00"),
+            "currency": "EUR",
+            "counterparty_name": "Clinic West",
+            "description": "ReNr CLINIC-99120",
+        },
+        {
+            "id": tx_inv_in,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 5, 20, tzinfo=UTC),
+            "amount": Decimal("180.00"),
+            "currency": "EUR",
+            "counterparty_name": "Dr. Example",
+            "description": "CLINIC-99120 doppelt bezahlt",
+        },
+        # 5. Unambiguous 2-to-1 split refund
+        {
+            "id": tx_split_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 6, 1, tzinfo=UTC),
+            "amount": Decimal("-1000.00"),
+            "currency": "EUR",
+            "counterparty_name": "Alpine Travel GmbH",
+            "description": "Booking 998877",
+        },
+        {
+            "id": tx_split_in1,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 6, 10, tzinfo=UTC),
+            "amount": Decimal("620.00"),
+            "currency": "EUR",
+            "counterparty_name": "Alpine Travel GmbH",
+            "description": "Partial refund flight",
+        },
+        {
+            "id": tx_split_in2,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 6, 12, tzinfo=UTC),
+            "amount": Decimal("380.00"),
+            "currency": "EUR",
+            "counterparty_name": "Alpine Travel GmbH",
+            "description": "Partial refund hotel",
+        },
+        # 6. FP: PayPal different inner merchants
+        {
+            "id": tx_fp_pp_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 7, 1, tzinfo=UTC),
+            "amount": Decimal("-395.89"),
+            "currency": "EUR",
+            "counterparty_name": "PayPal Europe S.a.r.l. et Cie S.C.A",
+            "description": "1012345678 PP.8268.PP . AlphaTech AG, Ihr Einkauf bei AlphaTech AG",
+        },
+        {
+            "id": tx_fp_pp_in,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 7, 5, tzinfo=UTC),
+            "amount": Decimal("395.89"),
+            "currency": "EUR",
+            "counterparty_name": "PayPal Europe S.a.r.l. et Cie S.C.A",
+            "description": ". BetaStore GmbH, Ihr Einkauf bei BetaStore GmbH ABBUCHUNG VOM PAYPAL",
+        },
+        # 7. FP: Amazon different order IDs
+        {
+            "id": tx_fp_amz_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 7, 10, tzinfo=UTC),
+            "amount": Decimal("-59.99"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON PAYMENTS EUROPE S.C.A.",
+            "description": "301-1111111-3333333 AMZN Mktp DE",
+        },
+        {
+            "id": tx_fp_amz_in,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 7, 14, tzinfo=UTC),
+            "amount": Decimal("59.99"),
+            "currency": "EUR",
+            "counterparty_name": "AMAZON PAYMENTS EUROPE S.C.A.",
+            "description": "301-9999999-8888888 AMZN Mktp DE",
+        },
+        # 8. FP: Doctor bill vs Health Insurance reimbursement
+        {
+            "id": tx_fp_doc_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 8, 1, tzinfo=UTC),
+            "amount": Decimal("-337.30"),
+            "currency": "EUR",
+            "counterparty_name": "Medical Billing Factoring GmbH",
+            "description": "ReNr MED-10020",
+        },
+        {
+            "id": tx_fp_ins_in,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 8, 10, tzinfo=UTC),
+            "amount": Decimal("337.30"),
+            "currency": "EUR",
+            "counterparty_name": "Private Health Insurance AG",
+            "description": "Leistungsabrechnung vom 09.08.2026",
+        },
+        # 9. FP: Credit booked BEFORE debit
+        {
+            "id": tx_fp_rev_in,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 9, 1, tzinfo=UTC),
+            "amount": Decimal("88.00"),
+            "currency": "EUR",
+            "counterparty_name": "Nordic Apparel GmbH",
+            "description": "Credit",
+        },
+        {
+            "id": tx_fp_rev_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 9, 5, tzinfo=UTC),
+            "amount": Decimal("-88.00"),
+            "currency": "EUR",
+            "counterparty_name": "Nordic Apparel GmbH",
+            "description": "Purchase",
+        },
+        # 10. FP: Different people sharing a surname (e.g. family gift vs transfer)
+        {
+            "id": tx_fp_fam_out,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 12, 1, tzinfo=UTC),
+            "amount": Decimal("-1500.00"),
+            "currency": "EUR",
+            "counterparty_name": "Alice Exampleton",
+            "description": "Private transfer",
+        },
+        {
+            "id": tx_fp_fam_in,
+            "account_id": acct_giro,
+            "account_alias": "Main Giro",
+            "booked_at": datetime(2026, 12, 20, tzinfo=UTC),
+            "amount": Decimal("1500.00"),
+            "currency": "EUR",
+            "counterparty_name": "Bob Exampleton Happy Holidays",
+            "description": "Holiday gift",
+        },
+    ]
+
+    plan = build_static_match_plan(
+        unclassified_txs=unclassified,
+        all_paypal_outflows=[],
+        accounts=accounts,
+        rules=[],
+        stages=["refunds"],
+    )
+    by_id = {str(item.tx_id): item.allocations[0] for item in plan.items}
+
+    # 4 exact 1-to-1 pairs (8 txs) + 1 split 2-to-1 pair (3 txs) = 11 txs
+    assert plan.stage_counts == {"refunds": 11}
+    for out_id, in_id in [
+        (tx_pp_out, tx_pp_in),
+        (tx_amz_out, tx_amz_in),
+        (tx_storno_out, tx_storno_in),
+        (tx_inv_out, tx_inv_in),
+    ]:
+        assert by_id[out_id].flow_type == FlowType.REFUND_OFFSET
+        assert by_id[in_id].flow_type == FlowType.REFUND_OFFSET
+        assert by_id[out_id].transfer_group_id == by_id[in_id].transfer_group_id
+
+    assert by_id[tx_split_out].flow_type == FlowType.REFUND_OFFSET
+    assert (
+        by_id[tx_split_out].transfer_group_id
+        == by_id[tx_split_in1].transfer_group_id
+        == by_id[tx_split_in2].transfer_group_id
+    )
+
+    # All false positives MUST remain unclassified!
+    for fp_id in [
+        tx_fp_pp_out,
+        tx_fp_pp_in,
+        tx_fp_amz_out,
+        tx_fp_amz_in,
+        tx_fp_doc_out,
+        tx_fp_ins_in,
+        tx_fp_rev_in,
+        tx_fp_rev_out,
+        tx_fp_fam_out,
+        tx_fp_fam_in,
+    ]:
+        assert fp_id not in by_id

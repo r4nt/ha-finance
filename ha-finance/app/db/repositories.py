@@ -41,7 +41,10 @@ from app.domain.models import (
     validate_allocation_sum,
     validate_transfer_pair,
 )
-from app.ledger.discovery import discover_vacation_candidates, is_opaque_merchant
+from app.ledger.discovery import (
+    aggregate_unclassified_counterparties,
+    discover_vacation_candidates,
+)
 from app.ledger.static_matcher import (
     STARTER_CATEGORIES,
     STARTER_RULES,
@@ -1601,62 +1604,34 @@ class IngestorRepository:
         direction: str = "any",
         account_id: UUID | None = None,
     ) -> list[dict[str, Any]]:
-        """Aggregate unclassified transactions by normalized counterparty for rule discovery."""
+        """Aggregate unclassified transactions by PayPal-unwrapped effective counterparty."""
         clean_dir = direction if direction in {"in", "out"} else None
-        capped_limit = max(1, min(limit, 250))
-        capped_min = max(1, min(min_count, 500))
         async with self._pools.agent_conn() as conn:
             rows = await _fetchall(
                 conn,
                 """
-                WITH uncls AS (
-                    SELECT
-                        t.id,
-                        t.account_id,
-                        t.booked_at,
-                        t.amount,
-                        t.currency,
-                        TRIM(COALESCE(
-                            NULLIF(t.counterparty_name, ''),
-                            NULLIF(t.merchant_raw, ''),
-                            LEFT(t.description, 40)
-                        )) AS raw_cp,
-                        LEFT(t.description, 90) AS short_desc,
-                        EXISTS (
-                            SELECT 1 FROM finance.evidence_links el
-                            WHERE el.transaction_id = t.id
-                        ) AS has_evidence
-                    FROM finance.transactions t
-                    JOIN finance.accounts a ON a.id = t.account_id
-                    WHERE a.is_tracked = true
-                      AND NOT EXISTS (
-                          SELECT 1 FROM finance.transaction_allocations al
-                          WHERE al.transaction_id = t.id
-                      )
-                      AND (%s::uuid IS NULL OR t.account_id = %s)
-                      AND (%s::text IS NULL
-                           OR (%s = 'in' AND t.amount > 0)
-                           OR (%s = 'out' AND t.amount < 0))
-                )
                 SELECT
-                    REGEXP_REPLACE(raw_cp, '\\s+', ' ', 'g') AS counterparty,
-                    currency,
-                    COUNT(*) AS tx_count,
-                    SUM(amount) AS total_amount,
-                    AVG(amount) AS avg_amount,
-                    MIN(amount) AS min_amount,
-                    MAX(amount) AS max_amount,
-                    MIN(booked_at)::date AS first_date,
-                    MAX(booked_at)::date AS last_date,
-                    COUNT(*) FILTER (WHERE has_evidence) AS evidence_count,
-                    (ARRAY_AGG(DISTINCT short_desc)
-                        FILTER (WHERE short_desc <> ''))[1:3] AS sample_descriptions
-                FROM uncls
-                WHERE raw_cp <> ''
-                GROUP BY 1, 2
-                HAVING COUNT(*) >= %s
-                ORDER BY COUNT(*) DESC, ABS(SUM(amount)) DESC
-                LIMIT %s
+                    t.booked_at,
+                    t.amount,
+                    t.currency,
+                    t.counterparty_name,
+                    t.merchant_raw,
+                    t.description,
+                    EXISTS (
+                        SELECT 1 FROM finance.evidence_links el
+                        WHERE el.transaction_id = t.id
+                    ) AS has_evidence
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                  )
+                  AND (%s::uuid IS NULL OR t.account_id = %s)
+                  AND (%s::text IS NULL
+                       OR (%s = 'in' AND t.amount > 0)
+                       OR (%s = 'out' AND t.amount < 0))
                 """,
                 (
                     account_id,
@@ -1664,35 +1639,14 @@ class IngestorRepository:
                     clean_dir,
                     clean_dir,
                     clean_dir,
-                    capped_min,
-                    capped_limit,
                 ),
             )
-        results: list[dict[str, Any]] = []
-        for r in rows:
-            cp = str(r["counterparty"])
-            samps = [str(s) for s in (r["sample_descriptions"] or [])]
-            min_a = Decimal(str(r["min_amount"]))
-            max_a = Decimal(str(r["max_amount"]))
-            tx_dir = "out" if max_a < 0 else ("in" if min_a > 0 else "mixed")
-            results.append(
-                _serialize_row(
-                    {
-                        "counterparty": cp,
-                        "currency": str(r["currency"]).strip(),
-                        "tx_count": int(r["tx_count"]),
-                        "direction": tx_dir,
-                        "total_amount": Decimal(str(r["total_amount"])).quantize(Decimal("0.01")),
-                        "avg_amount": Decimal(str(r["avg_amount"])).quantize(Decimal("0.01")),
-                        "first_date": r["first_date"],
-                        "last_date": r["last_date"],
-                        "evidence_count": int(r["evidence_count"]),
-                        "sample_descriptions": samps,
-                        "is_opaque_hint": is_opaque_merchant(cp, samps),
-                    }
-                )
-            )
-        return results
+        grouped = aggregate_unclassified_counterparties(
+            [dict(r) for r in rows],
+            limit=limit,
+            min_count=min_count,
+        )
+        return [_serialize_row(item) for item in grouped]
 
     async def discover_vacation_candidates(
         self,
@@ -3325,62 +3279,34 @@ class AgentRepository:
         direction: str = "any",
         account_id: UUID | None = None,
     ) -> list[dict[str, Any]]:
-        """Aggregate unclassified transactions by normalized counterparty for rule discovery."""
+        """Aggregate unclassified transactions by PayPal-unwrapped effective counterparty."""
         clean_dir = direction if direction in {"in", "out"} else None
-        capped_limit = max(1, min(limit, 250))
-        capped_min = max(1, min(min_count, 500))
         async with self._pools.agent_conn() as conn:
             rows = await _fetchall(
                 conn,
                 """
-                WITH uncls AS (
-                    SELECT
-                        t.id,
-                        t.account_id,
-                        t.booked_at,
-                        t.amount,
-                        t.currency,
-                        TRIM(COALESCE(
-                            NULLIF(t.counterparty_name, ''),
-                            NULLIF(t.merchant_raw, ''),
-                            LEFT(t.description, 40)
-                        )) AS raw_cp,
-                        LEFT(t.description, 90) AS short_desc,
-                        EXISTS (
-                            SELECT 1 FROM finance.evidence_links el
-                            WHERE el.transaction_id = t.id
-                        ) AS has_evidence
-                    FROM finance.transactions t
-                    JOIN finance.accounts a ON a.id = t.account_id
-                    WHERE a.is_tracked = true
-                      AND NOT EXISTS (
-                          SELECT 1 FROM finance.transaction_allocations al
-                          WHERE al.transaction_id = t.id
-                      )
-                      AND (%s::uuid IS NULL OR t.account_id = %s)
-                      AND (%s::text IS NULL
-                           OR (%s = 'in' AND t.amount > 0)
-                           OR (%s = 'out' AND t.amount < 0))
-                )
                 SELECT
-                    REGEXP_REPLACE(raw_cp, '\\s+', ' ', 'g') AS counterparty,
-                    currency,
-                    COUNT(*) AS tx_count,
-                    SUM(amount) AS total_amount,
-                    AVG(amount) AS avg_amount,
-                    MIN(amount) AS min_amount,
-                    MAX(amount) AS max_amount,
-                    MIN(booked_at)::date AS first_date,
-                    MAX(booked_at)::date AS last_date,
-                    COUNT(*) FILTER (WHERE has_evidence) AS evidence_count,
-                    (ARRAY_AGG(DISTINCT short_desc)
-                        FILTER (WHERE short_desc <> ''))[1:3] AS sample_descriptions
-                FROM uncls
-                WHERE raw_cp <> ''
-                GROUP BY 1, 2
-                HAVING COUNT(*) >= %s
-                ORDER BY COUNT(*) DESC, ABS(SUM(amount)) DESC
-                LIMIT %s
+                    t.booked_at,
+                    t.amount,
+                    t.currency,
+                    t.counterparty_name,
+                    t.merchant_raw,
+                    t.description,
+                    EXISTS (
+                        SELECT 1 FROM finance.evidence_links el
+                        WHERE el.transaction_id = t.id
+                    ) AS has_evidence
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                  )
+                  AND (%s::uuid IS NULL OR t.account_id = %s)
+                  AND (%s::text IS NULL
+                       OR (%s = 'in' AND t.amount > 0)
+                       OR (%s = 'out' AND t.amount < 0))
                 """,
                 (
                     account_id,
@@ -3388,35 +3314,14 @@ class AgentRepository:
                     clean_dir,
                     clean_dir,
                     clean_dir,
-                    capped_min,
-                    capped_limit,
                 ),
             )
-        results: list[dict[str, Any]] = []
-        for r in rows:
-            cp = str(r["counterparty"])
-            samps = [str(s) for s in (r["sample_descriptions"] or [])]
-            min_a = Decimal(str(r["min_amount"]))
-            max_a = Decimal(str(r["max_amount"]))
-            tx_dir = "out" if max_a < 0 else ("in" if min_a > 0 else "mixed")
-            results.append(
-                _serialize_row(
-                    {
-                        "counterparty": cp,
-                        "currency": str(r["currency"]).strip(),
-                        "tx_count": int(r["tx_count"]),
-                        "direction": tx_dir,
-                        "total_amount": Decimal(str(r["total_amount"])).quantize(Decimal("0.01")),
-                        "avg_amount": Decimal(str(r["avg_amount"])).quantize(Decimal("0.01")),
-                        "first_date": r["first_date"],
-                        "last_date": r["last_date"],
-                        "evidence_count": int(r["evidence_count"]),
-                        "sample_descriptions": samps,
-                        "is_opaque_hint": is_opaque_merchant(cp, samps),
-                    }
-                )
-            )
-        return results
+        grouped = aggregate_unclassified_counterparties(
+            [dict(r) for r in rows],
+            limit=limit,
+            min_count=min_count,
+        )
+        return [_serialize_row(item) for item in grouped]
 
     async def discover_vacation_candidates(
         self,

@@ -1108,6 +1108,7 @@ def create_ingress_app(
         stage_transfers: str | None = Form(default=None),
         stage_paypal: str | None = Form(default=None),
         stage_fx_wires: str | None = Form(default=None),
+        stage_refunds: str | None = Form(default=None),
         stage_rules: str | None = Form(default=None),
     ) -> RedirectResponse:
         stages: list[StaticStage] = []
@@ -1117,10 +1118,12 @@ def create_ingress_app(
             stages.append("paypal_passthrough")
         if stage_fx_wires:
             stages.append("fx_wires")
+        if stage_refunds:
+            stages.append("refunds")
         if stage_rules:
             stages.append("rules")
         if not stages:
-            stages = ["transfers", "paypal_passthrough", "fx_wires", "rules"]
+            stages = ["transfers", "paypal_passthrough", "fx_wires", "refunds", "rules"]
         if mode == "preview":
             return ingress_redirect(request, "/rules?preview=1")
         with contextlib.suppress(FxRateError):

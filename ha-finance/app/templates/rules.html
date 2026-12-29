@@ -49,7 +49,7 @@
     <div>
       <h2>Deterministic Pipeline Runner</h2>
       <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
-        Runs strictly on <strong>unclassified</strong> transactions in 4 high-precision stages and logs an atomic audit batch.
+        Runs strictly on <strong>unclassified</strong> transactions in 5 high-precision stages and logs an atomic audit batch.
       </p>
     </div>
   </div>
@@ -68,8 +68,12 @@
         <strong>3. Cross-Currency Brokerage Wires</strong>
       </label>
       <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0;">
+        <input type="checkbox" name="stage_refunds" value="1" checked>
+        <strong>4. Same-Account Refunds &amp; Reversals</strong>
+      </label>
+      <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0;">
         <input type="checkbox" name="stage_rules" value="1" checked>
-        <strong>4. Static Rules ({{ rules | selectattr('enabled') | list | length }})</strong>
+        <strong>5. Static Rules ({{ rules | selectattr('enabled') | list | length }})</strong>
       </label>
     </div>
     <div style="display:flex; gap:0.6rem; align-items:center; flex-wrap:wrap;">
@@ -107,7 +111,12 @@
       <div class="kpi-sub">Brokerage USD &rarr; Bank EUR</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">4. Static Rules</div>
+      <div class="kpi-label">4. Refund Pairs</div>
+      <div class="kpi-value">{{ "{:,}".format(dry_run_report.stage_counts.get('refunds', 0)) }}</div>
+      <div class="kpi-sub">Returns, Stornos &amp; split refunds</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">5. Static Rules</div>
       <div class="kpi-value">{{ "{:,}".format(dry_run_report.stage_counts.get('rules', 0)) }}</div>
       <div class="kpi-sub">Income, brokerage &amp; custom rules</div>
     </div>

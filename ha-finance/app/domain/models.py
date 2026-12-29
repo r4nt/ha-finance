@@ -347,7 +347,7 @@ class TripUpsertRequest(BaseModel):
 
 
 RuleDirection = Literal["any", "in", "out"]
-StaticStage = Literal["transfers", "paypal_passthrough", "fx_wires", "rules"]
+StaticStage = Literal["transfers", "paypal_passthrough", "fx_wires", "refunds", "rules"]
 
 
 def _validate_safe_regex(pattern: str | None) -> str | None:
@@ -444,7 +444,7 @@ class ClassificationRuleUpsertRequest(BaseModel):
 
 
 def _default_static_stages() -> list[StaticStage]:
-    return ["transfers", "paypal_passthrough", "fx_wires", "rules"]
+    return ["transfers", "paypal_passthrough", "fx_wires", "refunds", "rules"]
 
 
 class StaticMatchRunRequest(BaseModel):

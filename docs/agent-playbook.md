@@ -21,13 +21,14 @@ Always run deterministic accounting matching before classifying individual rows:
    - **Stage 1 (`transfers`):** 1-to-1 opposite-sign internal transfers & monthly Visa settlements.
    - **Stage 2 (`paypal_passthrough`):** Deduplicates bank PayPal funding legs against tracked PayPal merchant purchases so nothing is double-counted.
    - **Stage 3 (`fx_wires`):** Pairs non-EUR brokerage wire outflows (e.g. Schwab USD) with EUR checking inflows using ECB daily FX.
-   - **Stage 4 (`rules`):** Priority-ordered static rules for salary, Kindergeld/Elterngeld, tax refunds, dividends/interest, securities trades, capital gains tax, bank fees, and user/agent-promoted recurring merchants.
+   - **Stage 4 (`refunds`):** Pairs same-account exact 1-to-1 and unambiguous 2-to-1 split refunds, Amazon order-ID returns, PayPal inner-merchant refunds, and same-day bank `Storno` reversals as `refund_offset` (net €0.00).
+   - **Stage 5 (`rules`):** Priority-ordered static rules for salary, Kindergeld/Elterngeld, tax refunds, dividends/interest, securities trades, capital gains tax, bank fees, and user/agent-promoted recurring merchants.
 
 Every run logs a single atomic batch in `finance.classification_audit` with one-click rollback in the Ingress UI (`/agent`).
 
 ## 2. Promote Clean Recurring Merchants into Static Rules
 
-1. Call `get_unclassified_counterparties(limit=80, min_count=3)`.
+1. Call `get_unclassified_counterparties(limit=80, min_count=3)` — bank PayPal wrappers (`PayPal Europe S.a.r.l.` with `Ihr Einkauf bei ...` and card `PAYPAL..MERCHANT`) are automatically unwrapped to the real inner merchant (`paypal_wrapped_count > 0` signals using `full_text_regex` for rules).
 2. For single-purpose merchants (`is_opaque_hint: false`, e.g., supermarkets, bakeries, utilities, telecoms, streaming, insurance, daycare):
    - Create priority-ordered rules with `upsert_rule(...)`.
    - Preview with `run_static_matcher(stages=["rules"], dry_run=True)`.

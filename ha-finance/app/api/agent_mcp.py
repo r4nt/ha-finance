@@ -133,10 +133,12 @@ with one-click rollback. Raw bank transactions, balances, and credentials are im
 2. Call `list_categories()` and `list_rules()`. If empty, call `seed_starter_rules(dry_run=False)`
    to create the starter category tree and built-in German/EU accounting rules.
 3. Call `run_static_matcher(dry_run=True)` and review stage counts (`transfers`,
-   `paypal_passthrough`, `fx_wires`, `rules`) and sample matches. If clean, run with
+   `paypal_passthrough`, `fx_wires`, `refunds`, `rules`) and sample matches. If clean, run with
    `dry_run=False`.
 4. Call `get_unclassified_counterparties(limit=80, min_count=3)` to discover the top recurring
-   unclassified merchants.
+   unclassified merchants (bank PayPal wrappers like `PayPal Europe S.a.r.l.` / `PAYPAL..MERCHANT`
+   are automatically unwrapped to their real inner merchant, with `paypal_wrapped_count` indicating
+   rows where `full_text_regex` / `description_regex` should be used for static rules).
    - For unambiguous single-purpose merchants (`is_opaque_hint=False`, e.g., supermarkets,
      bakeries, utilities, telecoms, streaming subscriptions, insurance, gyms), create
      priority-ordered rules via `upsert_rule(...)`, preview with
@@ -283,7 +285,7 @@ def build_agent_mcp_server(
         direction: RuleDirection = "any",
         account_id: UUID | None = None,
     ) -> list[dict[str, Any]]:
-        """Group unclassified transactions by merchant with counts, sums & opaque-merchant hint."""
+        """Group unclassified transactions by PayPal-unwrapped merchant with opaque hints."""
         return await repo.get_unclassified_counterparties(
             limit=limit,
             min_count=min_count,
@@ -582,10 +584,10 @@ def build_agent_mcp_server(
         include_starter_rules: bool = False,
         sample_limit: Annotated[int, Field(ge=1, le=100)] = 25,
     ) -> dict[str, Any]:
-        """Preview (dry_run=True) or apply transfers, PayPal dedup, FX wires & static rules."""
+        """Preview (dry_run=True) or apply transfers, PayPal dedup, FX wires, refunds & rules."""
         fx_fn = fx_store.lookup_rate if fx_store is not None else None
         req = StaticMatchRunRequest(
-            stages=stages or ["transfers", "paypal_passthrough", "fx_wires", "rules"],
+            stages=stages or ["transfers", "paypal_passthrough", "fx_wires", "refunds", "rules"],
             days_window=days_window,
             dry_run=dry_run,
             include_starter_rules=include_starter_rules,

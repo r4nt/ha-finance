@@ -20,8 +20,82 @@ from app.domain.models import (
     FlowType,
     StaticStage,
 )
+from app.ledger.discovery import extract_effective_counterparty, is_opaque_merchant
 
 FxLookup = Callable[[str, date], tuple[Decimal, date]]
+
+_AMAZON_ORDER_ID_RE = re.compile(r"\b\d{3}-\d{7}-\d{7}\b")
+_BANK_REVERSAL_RE = re.compile(
+    r"(?:\bstorno\b|r(?:ue|ü)ckbuchung|r(?:ue|ü)cklastschrift|r(?:ue|ü)ckgabegrund|"
+    r"\breversal\b|\bchargeback\b)",
+    re.IGNORECASE,
+)
+_REFUND_CUE_RE = re.compile(
+    r"(?:erstattung|r(?:ue|ü)ckerstattung|r(?:ue|ü)ckzahlung|retoure|gutschrift|\bstorno\b|"
+    r"\brefund\b|doppelt\s+bezahlt|abbuchung\s+vom\s+pay\s?pal)",
+    re.IGNORECASE,
+)
+_SEPA_BOILERPLATE_STRIP_RE = re.compile(
+    r"(?:End-to-End-Ref\.?:.*$|Mandatsref\.?:.*$|Gl(?:ä|ae)ubiger-ID:.*$|\bPP\.\d{4}\.PP\b)",
+    re.IGNORECASE,
+)
+_INVOICE_REF_RE = re.compile(
+    r"\b(?=[A-Z0-9\-/]*[A-Z])(?=[A-Z0-9\-/]*\d)[A-Z0-9][A-Z0-9\-/]{5,24}\b",
+    re.IGNORECASE,
+)
+_REFUND_GENERIC_TOKENS = frozenset(
+    {
+        "paypal",
+        "europe",
+        "sarl",
+        "gmbh",
+        "limited",
+        "payments",
+        "payment",
+        "amazon",
+        "amzn",
+        "mktp",
+        "apple",
+        "klarna",
+        "deutschland",
+        "germany",
+        "online",
+        "service",
+        "services",
+        "group",
+        "holding",
+        "store",
+        "shop",
+        "market",
+        "markt",
+        "banking",
+        "bank",
+        "visa",
+        "karte",
+        "konto",
+        "giro",
+        "debitkartenumsatz",
+        "lastschrift",
+        "einkauf",
+        "verlag",
+        "media",
+        "handel",
+        "technik",
+        "system",
+        "partner",
+        "center",
+        "berlin",
+        "muenchen",
+        "munchen",
+        "hamburg",
+        "frankfurt",
+        "london",
+        "ireland",
+        "luxembourg",
+        "nicht",
+        "angegeben",
+    }
+)
 
 _TRANSFER_CUE_RE = re.compile(
     r"(?:uebertrag|übertrag|umbuchung|eigenuebertrag|eigenübertrag|"
@@ -389,6 +463,108 @@ def _pair_has_transfer_signal(
     return False
 
 
+def _extract_invoice_refs(text: str) -> set[str]:
+    stripped = _SEPA_BOILERPLATE_STRIP_RE.sub("", text)
+    refs: set[str] = set()
+    for m in _INVOICE_REF_RE.finditer(stripped):
+        tok = m.group(0).upper()
+        if re.match(r"^(?:DE|LU|AT|CH|FR|NL|GB|IE)\d{2}", tok):
+            continue
+        if re.match(r"^(?:EUR|USD|GBP|CHF)\d", tok):
+            continue
+        if tok.startswith("YYW"):
+            continue
+        refs.add(tok)
+    return refs
+
+
+def _same_effective_merchant(out_cp: str, in_cp: str) -> bool:
+    if not out_cp or not in_cp:
+        return False
+    if is_opaque_merchant(out_cp) or is_opaque_merchant(in_cp):
+        return False
+    o_norm = re.sub(r"[^a-z0-9]+", "", out_cp.lower())
+    i_norm = re.sub(r"[^a-z0-9]+", "", in_cp.lower())
+    if (
+        len(o_norm) >= 4
+        and len(i_norm) >= 4
+        and (o_norm == i_norm or o_norm.startswith(i_norm) or i_norm.startswith(o_norm))
+    ):
+        return True
+    o_toks = [
+        w
+        for w in re.findall(r"[a-z0-9]{4,}", out_cp.lower())
+        if w not in _REFUND_GENERIC_TOKENS and not w.isdigit()
+    ]
+    i_toks = [
+        w
+        for w in re.findall(r"[a-z0-9]{4,}", in_cp.lower())
+        if w not in _REFUND_GENERIC_TOKENS and not w.isdigit()
+    ]
+    if not o_toks or not i_toks:
+        return False
+    # Require matching leading merchant token OR >=2 shared tokens so two different people sharing
+    # a surname ('Alice Smith' vs 'Bob Smith') never false-match as a merchant refund.
+    if o_toks[0] == i_toks[0] and len(o_toks[0]) >= 5:
+        return True
+    return len(set(o_toks) & set(i_toks)) >= 2
+
+
+def _refund_pair_signal(
+    out_tx: dict[str, Any],
+    in_tx: dict[str, Any],
+    diff_days: int,
+) -> tuple[int, str, str] | None:
+    """Return (rank, reason, extra_tag) if (out_tx, in_tx) is a high-precision refund/return."""
+    out_full = _full_text(out_tx)
+    in_full = _full_text(in_tx)
+
+    # 1. Exact shared Amazon Order ID (safe even for opaque 'AMAZON PAYMENTS EUROPE S.C.A.')
+    shared_orders = set(_AMAZON_ORDER_ID_RE.findall(out_full)) & set(
+        _AMAZON_ORDER_ID_RE.findall(in_full)
+    )
+    if shared_orders:
+        order_id = sorted(shared_orders)[0]
+        return (0, f"Amazon order refund ({order_id}, {diff_days}d)", "amazon_refund")
+
+    out_cp, _ = extract_effective_counterparty(
+        out_tx.get("counterparty_name"), out_tx.get("merchant_raw"), out_tx.get("description")
+    )
+    in_cp, _ = extract_effective_counterparty(
+        in_tx.get("counterparty_name"), in_tx.get("merchant_raw"), in_tx.get("description")
+    )
+
+    # 2. Explicit same-day / <=3d bank reversal / Storno
+    if 0 <= diff_days <= 3 and _BANK_REVERSAL_RE.search(in_full):
+        o_clean = _SEPA_BOILERPLATE_STRIP_RE.sub("", out_full).lower()
+        i_clean = _SEPA_BOILERPLATE_STRIP_RE.sub("", in_full).lower()
+        o_toks = {
+            w
+            for w in re.findall(r"[a-z0-9\-]{4,}", o_clean)
+            if w not in _REFUND_GENERIC_TOKENS and not w.isdigit()
+        }
+        i_toks = {
+            w
+            for w in re.findall(r"[a-z0-9\-]{4,}", i_clean)
+            if w not in _REFUND_GENERIC_TOKENS and not w.isdigit()
+        }
+        if diff_days == 0 or bool(o_toks & i_toks):
+            label = out_cp[:40] if out_cp else "bank transfer"
+            return (1, f"Bank reversal / Storno ({label}, {diff_days}d)", "bank_reversal")
+
+    # 3. Same effective non-opaque merchant (PayPal inner merchants unwrapped first!)
+    if _same_effective_merchant(out_cp, in_cp):
+        return (2, f"Same-merchant refund ({out_cp[:45]}, {diff_days}d)", "merchant_refund")
+
+    # 4. Shared invoice / reference code + explicit refund/duplicate cue (e.g. 'doppelt bezahlt')
+    shared_refs = _extract_invoice_refs(out_full) & _extract_invoice_refs(in_full)
+    if shared_refs and _REFUND_CUE_RE.search(in_full):
+        ref = sorted(shared_refs)[0]
+        return (3, f"Invoice refund ({ref}, {diff_days}d)", "invoice_refund")
+
+    return None
+
+
 def build_static_match_plan(
     *,
     unclassified_txs: list[dict[str, Any]],
@@ -397,6 +573,7 @@ def build_static_match_plan(
     rules: list[dict[str, Any]],
     stages: list[StaticStage],
     days_window: int = 5,
+    refund_window_days: int = 60,
     fx_lookup: FxLookup | None = None,
     sample_limit: int = 25,
 ) -> StaticMatchPlan:
@@ -674,6 +851,152 @@ def build_static_match_plan(
                 plan.samples_by_stage["fx_wires"].append(
                     _sample_entry(et, reason=note, flow_type="transfer_internal")
                 )
+
+    # --- Stage 3.5: Same-Account Exact & 2-to-1 Split Refund / Return Pairing ---
+    if "refunds" in stages:
+        eligible_acct_types = {"checking", "savings", "credit_card", "payment"}
+        ref_outs_by_acct: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        ref_ins_by_acct_amt: dict[tuple[str, str, Decimal], list[dict[str, Any]]] = {}
+        ref_ins_by_acct: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+        for t in unclassified_txs:
+            tid = str(t["id"])
+            if tid in claimed_ids:
+                continue
+            aid = str(t["account_id"])
+            if acct_by_id.get(aid, {}).get("account_type") not in eligible_acct_types:
+                continue
+            amt = Decimal(str(t["amount"]))
+            ccy = str(t.get("currency") or "EUR").strip().upper()
+            if amt < 0:
+                ref_outs_by_acct.setdefault((aid, ccy), []).append(t)
+            elif amt > 0:
+                ref_ins_by_acct_amt.setdefault((aid, ccy, amt), []).append(t)
+                ref_ins_by_acct.setdefault((aid, ccy), []).append(t)
+
+        # Pass A: Exact 1-to-1 same-account refunds & bank reversals
+        ref_candidates: list[
+            tuple[int, int, Decimal, dict[str, Any], dict[str, Any], str, str]
+        ] = []
+        for (aid, ccy), outs in ref_outs_by_acct.items():
+            for ot in outs:
+                o_amt = Decimal(str(ot["amount"]))
+                o_date = _effective_tx_date(ot)
+                for it in ref_ins_by_acct_amt.get((aid, ccy, -o_amt), []):
+                    diff_days = (_effective_tx_date(it) - o_date).days
+                    if not (0 <= diff_days <= refund_window_days):
+                        continue
+                    sig = _refund_pair_signal(ot, it, diff_days)
+                    if sig is None:
+                        continue
+                    rank, reason, extra_tag = sig
+                    ref_candidates.append((rank, diff_days, -abs(o_amt), ot, it, reason, extra_tag))
+
+        ref_candidates.sort(key=lambda c: (c[0], c[1], c[2], str(c[3]["id"]), str(c[4]["id"])))
+        for _, _, _, ot, it, reason, extra_tag in ref_candidates:
+            oid, iid = str(ot["id"]), str(it["id"])
+            if oid in claimed_ids or iid in claimed_ids:
+                continue
+            claimed_ids.add(oid)
+            claimed_ids.add(iid)
+            grp = uuid4()
+            tags = ["static_matcher", "refund_pair", extra_tag]
+            for leg in (ot, it):
+                plan.items.append(
+                    ClassifyItemInput(
+                        tx_id=UUID(str(leg["id"])),
+                        allocations=[
+                            AllocationInput(
+                                amount=Decimal(str(leg["amount"])),
+                                flow_type=FlowType.REFUND_OFFSET,
+                                transfer_group_id=grp,
+                                tags=tags,
+                                note=reason,
+                            )
+                        ],
+                    )
+                )
+            plan.stage_counts["refunds"] += 2
+            if len(plan.samples_by_stage["refunds"]) < sample_limit:
+                plan.samples_by_stage["refunds"].append(
+                    _sample_entry(ot, reason=reason, flow_type="refund_offset")
+                )
+
+        # Pass B: Unambiguous 2-to-1 split refunds (2 credits summing exactly to 1 debit)
+        for (aid, ccy), outs in ref_outs_by_acct.items():
+            inflows = [
+                t for t in ref_ins_by_acct.get((aid, ccy), []) if str(t["id"]) not in claimed_ids
+            ]
+            if len(inflows) < 2:
+                continue
+            for ot in sorted(outs, key=lambda x: (-abs(Decimal(str(x["amount"]))), str(x["id"]))):
+                oid = str(ot["id"])
+                if oid in claimed_ids:
+                    continue
+                o_abs = abs(Decimal(str(ot["amount"])))
+                if o_abs < Decimal("20"):
+                    continue
+                o_date = _effective_tx_date(ot)
+                matching_ins: list[dict[str, Any]] = []
+                for it in inflows:
+                    iid = str(it["id"])
+                    if iid in claimed_ids:
+                        continue
+                    i_amt = Decimal(str(it["amount"]))
+                    if not (Decimal("0") < i_amt < o_abs):
+                        continue
+                    diff_days = (_effective_tx_date(it) - o_date).days
+                    if not (0 <= diff_days <= refund_window_days):
+                        continue
+                    sig = _refund_pair_signal(ot, it, diff_days)
+                    # Require Amazon Order ID (rank 0) or exact same merchant (rank 2)
+                    if sig is not None and sig[0] in {0, 2}:
+                        matching_ins.append(it)
+                if len(matching_ins) < 2:
+                    continue
+                valid_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                for idx1 in range(len(matching_ins)):
+                    i1 = matching_ins[idx1]
+                    a1 = Decimal(str(i1["amount"]))
+                    for idx2 in range(idx1 + 1, len(matching_ins)):
+                        i2 = matching_ins[idx2]
+                        if a1 + Decimal(str(i2["amount"])) == o_abs:
+                            valid_pairs.append((i1, i2))
+                if len(valid_pairs) != 1:
+                    continue
+                i1, i2 = valid_pairs[0]
+                i1_id, i2_id = str(i1["id"]), str(i2["id"])
+                if i1_id in claimed_ids or i2_id in claimed_ids:
+                    continue
+                claimed_ids.add(oid)
+                claimed_ids.add(i1_id)
+                claimed_ids.add(i2_id)
+                grp = uuid4()
+                out_cp, _ = extract_effective_counterparty(
+                    ot.get("counterparty_name"), ot.get("merchant_raw"), ot.get("description")
+                )
+                reason = f"Split refund 2-to-1 ({out_cp[:45] or 'merchant'})"
+                tags = ["static_matcher", "refund_pair", "split_refund"]
+                for leg in (ot, i1, i2):
+                    plan.items.append(
+                        ClassifyItemInput(
+                            tx_id=UUID(str(leg["id"])),
+                            allocations=[
+                                AllocationInput(
+                                    amount=Decimal(str(leg["amount"])),
+                                    flow_type=FlowType.REFUND_OFFSET,
+                                    transfer_group_id=grp,
+                                    tags=tags,
+                                    note=reason,
+                                )
+                            ],
+                        )
+                    )
+                plan.stage_counts["refunds"] += 3
+                if len(plan.samples_by_stage["refunds"]) < sample_limit:
+                    plan.samples_by_stage["refunds"].append(
+                        _sample_entry(ot, reason=reason, flow_type="refund_offset")
+                    )
 
     # --- Stage 4: Priority-Ordered Static Classification Rules ---
     if "rules" in stages and rules:

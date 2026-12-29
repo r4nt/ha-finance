@@ -1738,7 +1738,9 @@ async def test_static_matching_pipeline_and_portable_config_export_import(
         )
         assert r_cp.status_code == 200
         cps = {c["counterparty"]: c for c in r_cp.json()}
-        assert cps["PayPal Europe S.a.r.l."]["is_opaque_hint"] is True
+        # Bank PayPal wrapper ('PP.9999.PP STREAMING') is unwrapped to its inner merchant
+        assert cps["STREAMING"]["paypal_wrapped_count"] == 1
+        assert cps["STREAMING"]["is_opaque_hint"] is False
         assert cps["Employer AG"]["is_opaque_hint"] is False
 
         r_vd = await aclient.get("/api/v1/trips/discover", headers=auth_hdr)
