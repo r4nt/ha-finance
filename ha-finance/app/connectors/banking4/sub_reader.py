@@ -968,6 +968,7 @@ class Banking4Account:
     statement_balance_date: date | None
     has_statements: bool
     is_hidden: bool
+    description: str | None = None
 
 
 @dataclass(slots=True)
@@ -1079,6 +1080,7 @@ def _decode_account(body: bytes) -> Banking4Account | None:
         statement_balance_date=stmt_balance_date,
         has_statements=has_stmts,
         is_hidden=bool(acct_flags & 0x01),
+        description=description.strip() if description and description.strip() else None,
     )
 
 

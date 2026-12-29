@@ -53,14 +53,33 @@
           {% for a in analyses %}
           <tr>
             <td>
-              <strong>{{ a.b4_account.name }}</strong>
+              <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
+                <strong>{{ a.suggested_alias or a.b4_account.name }}</strong>
+                {% if a.detected_bank %}<span class="pill pill-info">{{ a.detected_bank }}</span>{% endif %}
+                {% if a.b4_account.is_hidden %}<span class="pill pill-muted">hidden</span>{% endif %}
+              </div>
+              {% if a.b4_account.name and a.b4_account.name != a.suggested_alias %}
+                <div class="muted" style="font-size:0.75rem;">Vault name: {{ a.b4_account.name }}{% if a.b4_account.description %} · {{ a.b4_account.description }}{% endif %}</div>
+              {% elif a.b4_account.description %}
+                <div class="muted" style="font-size:0.75rem;">{{ a.b4_account.description }}</div>
+              {% endif %}
               <div class="hint">
                 {{ a.b4_account.kind_name }} · {{ a.b4_account.currency }}
                 {% if a.b4_account.iban %} · <code>{{ a.b4_account.iban }}</code>{% elif a.b4_account.account_number %} · <code>{{ a.b4_account.account_number }}</code>{% endif %}
-                {% if a.b4_account.is_hidden %} · <span class="pill pill-muted">hidden</span>{% endif %}
+                {% if a.b4_account.bic %} · <code>{{ a.b4_account.bic }}</code>{% endif %}
               </div>
               {% if a.b4_account.has_statements %}
                 <div class="muted" style="font-size:0.78rem;">Vault balance: {{ "%.2f"|format(a.b4_account.statement_balance) }} {{ a.b4_account.currency }}</div>
+              {% endif %}
+              {% if a.sample_bookings %}
+              <details class="advanced" style="margin-top:0.35rem; padding:0.25rem 0.5rem;">
+                <summary style="font-size:0.75rem;">Recent vault bookings ({{ a.sample_bookings | length }})</summary>
+                <ul class="muted" style="margin:0.2rem 0 0 1rem; padding:0; font-size:0.74rem;">
+                  {% for s in a.sample_bookings %}
+                    <li><code>{{ s.tx_date }}</code> · <strong>{{ "%+.2f"|format(s.amount) }} {{ s.currency }}</strong> · {{ s.counterparty or s.description }}</li>
+                  {% endfor %}
+                </ul>
+              </details>
               {% endif %}
             </td>
             <td style="white-space:nowrap;">
@@ -80,7 +99,7 @@
               {% if a.b4_booked_count > 0 %}
               <select name="map_{{ a.b4_account.oid }}">
                 <option value="skip" {% if a.target_account_id == 'skip' %}selected{% endif %}>Skip (do not import)</option>
-                <option value="create_new" {% if a.target_account_id == 'create_new' %}selected{% endif %}>+ Create new historical account</option>
+                <option value="create_new" {% if a.target_account_id == 'create_new' %}selected{% endif %}>+ Create new: {{ custom_aliases.get(a.b4_account.oid) or a.suggested_alias }}</option>
                 {% for ex in existing_accounts %}
                   <option value="{{ ex.id }}" {% if a.target_account_id == (ex.id|string) %}selected{% endif %}>
                     {{ ex.alias }} [{{ ex.provider }} · {{ ex.tx_count }} txs{% if ex.min_date %}, {{ ex.min_date }}→{{ ex.max_date }}{% endif %}]
@@ -88,6 +107,9 @@
                 {% endfor %}
               </select>
               <div class="hint">{{ a.match_reason }}</div>
+              {% if a.target_account_id == 'create_new' %}
+                <input type="text" name="alias_{{ a.b4_account.oid }}" value="{{ custom_aliases.get(a.b4_account.oid) or a.suggested_alias }}" placeholder="New account name" aria-label="New account name" style="margin-top:0.35rem; font-size:0.8rem;">
+              {% endif %}
               {% else %}
               <input type="hidden" name="map_{{ a.b4_account.oid }}" value="skip">
               <span class="muted">—</span>

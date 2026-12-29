@@ -303,7 +303,7 @@ async def _reanalyze_vault_document(
             institution_name="Trade Republic",
             institution_country="DE",
             external_id=TR_DEPOT_ACCOUNT_ID,
-            alias="trade_republic_depot",
+            alias="Trade Republic Depot",
             account_type=AccountType.BROKERAGE,
             currency="EUR",
         )
@@ -333,7 +333,7 @@ async def _reanalyze_vault_document(
             institution_name="comdirect",
             institution_country="DE",
             external_id=ext_id,
-            alias="comdirect_depot",
+            alias="comdirect Depot",
             account_type=AccountType.BROKERAGE,
             currency="EUR",
         )
@@ -354,7 +354,7 @@ async def _reanalyze_vault_document(
             institution_name="flatex",
             institution_country="DE",
             external_id=ext_id,
-            alias="flatex_depot",
+            alias="flatex Depot",
             account_type=AccountType.BROKERAGE,
             currency="EUR",
         )
@@ -1789,7 +1789,7 @@ def create_ingress_app(
                     institution_name="flatex",
                     institution_country="DE",
                     external_id=FLATEX_DEFAULT_DEPOT_ACCOUNT_ID,
-                    alias="flatex_depot",
+                    alias="flatex Depot",
                     account_type=AccountType.BROKERAGE,
                     currency="EUR",
                 )
@@ -1820,7 +1820,7 @@ def create_ingress_app(
                     institution_name="comdirect",
                     institution_country="DE",
                     external_id=COMDIRECT_DEFAULT_DEPOT_ACCOUNT_ID,
-                    alias="comdirect_depot",
+                    alias="comdirect Depot",
                     account_type=AccountType.BROKERAGE,
                     currency="EUR",
                 )
@@ -1938,7 +1938,7 @@ def create_ingress_app(
                 institution_name="Trade Republic",
                 institution_country="DE",
                 external_id=TR_DEPOT_ACCOUNT_ID,
-                alias="trade_republic_depot",
+                alias="Trade Republic Depot",
                 account_type=AccountType.BROKERAGE,
                 currency="EUR",
             )
@@ -1983,7 +1983,7 @@ def create_ingress_app(
                 institution_name="comdirect",
                 institution_country="DE",
                 external_id=cd_ext,
-                alias="comdirect_depot",
+                alias="comdirect Depot",
                 account_type=AccountType.BROKERAGE,
                 currency="EUR",
             )
@@ -2025,7 +2025,7 @@ def create_ingress_app(
                 institution_name="flatex",
                 institution_country="DE",
                 external_id=fl_ext,
-                alias="flatex_depot",
+                alias="flatex Depot",
                 account_type=AccountType.BROKERAGE,
                 currency="EUR",
             )

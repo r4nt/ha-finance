@@ -526,7 +526,15 @@ class EnableBankingConnector:
             other_id = str(_as_dict(acct_id_obj.get("other")).get("identification") or "").strip()
             other_digits = re.sub(r"\D+", "", other_id)
             ccy = (str(acct.get("currency") or "").strip() or "EUR").upper()[:3]
-            product = _CONTROL_RE.sub("", str(acct.get("product") or "")).strip()[:60]
+            raw_product = _CONTROL_RE.sub("", str(acct.get("product") or "")).strip()[:60]
+            if "_" in raw_product and raw_product == raw_product.upper():
+                # Convert screaming-snake-case product codes like 'PAYPAL_PREMIER_ACCOUNT'
+                words = [w for w in raw_product.split("_") if w]
+                if words and words[0].lower() == aspsp_name.strip().lower():
+                    words = words[1:]
+                product = " ".join(w.title() for w in words)
+            else:
+                product = raw_product
             cash_type = str(acct.get("cash_account_type") or "CACC").upper()
             acct_type_val = _ACCOUNT_TYPE_MAP.get(cash_type, AccountType.CHECKING).value
             card_last4 = (
@@ -534,8 +542,9 @@ class EnableBankingConnector:
                 if acct_type_val == AccountType.CREDIT_CARD.value and len(other_digits) >= 4
                 else None
             )
-            tag = iban[-4:] if len(iban) >= 4 else (card_last4 or ccy)
-            alias = f"{f'{aspsp_name} {product}'.strip()} ({tag})"[:120]
+            tag = iban[-4:] if len(iban) >= 4 else (card_last4 or ("" if ccy == "XXX" else ccy))
+            base_name = f"{aspsp_name} {product}".strip()
+            alias = (f"{base_name} ({tag})" if tag else base_name)[:120]
             stored_entry: dict[str, Any] = {
                 "uid": uid,
                 "alias": alias,

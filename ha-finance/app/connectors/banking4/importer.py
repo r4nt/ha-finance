@@ -12,13 +12,127 @@ from app.connectors.banking4.sub_reader import Banking4Account, Banking4Booking
 from app.domain.models import AccountType, CanonicalAccount, CanonicalTransaction, quantize_money
 
 _BIC_INSTITUTION_HINTS: dict[str, tuple[str, ...]] = {
+    "COBADEHD": ("comdirect",),
     "COBADE": ("comdirect", "commerzbank"),
-    "BYLADE": ("dkb", "deutsche kreditbank"),
+    "BYLADEM1001": ("dkb", "deutsche kreditbank"),
+    "BYLADE": ("dkb", "deutsche kreditbank", "sparkasse"),
     "TRBKDE": ("trade republic",),
     "INGDDE": ("ing",),
     "PPLXLU": ("paypal",),
+    "BIWBDE": ("flatex",),
+    "BMWBDE": ("bmw bank",),
 }
-_LAST4_RE = re.compile(r"\(([A-Za-z0-9]{4})\)")
+# Public German Bankleitzahlen (BLZ, embedded at IBAN[4:12] for DE IBANs) -> institution name
+_GERMAN_BLZ_NAMES: dict[str, str] = {
+    "20041111": "comdirect",
+    "20041133": "comdirect",
+    "20041144": "comdirect",
+    "20041155": "comdirect",
+    "20041166": "comdirect",
+    "20041177": "comdirect",
+    "12030000": "DKB",
+    "50010517": "ING",
+    "10012345": "Trade Republic",
+    "10130800": "flatex",
+    "70220200": "BMW Bank",
+    "70011110": "BMW Bank",
+    "50050201": "1822direkt",
+    "70150000": "Stadtsparkasse München",
+    "70250150": "Kreissparkasse München",
+    "70020270": "HypoVereinsbank",
+    "70020001": "HypoVereinsbank",
+    "10011001": "N26",
+    "76030080": "Consorsbank",
+    "50010060": "Postbank",
+    "70010080": "Postbank",
+    "10010010": "Postbank",
+    "50070010": "Deutsche Bank",
+    "70070010": "Deutsche Bank",
+    "70070024": "Deutsche Bank",
+    "20070024": "Deutsche Bank",
+    "50040000": "Commerzbank",
+    "70040041": "Commerzbank",
+    "37040044": "Commerzbank",
+    "70090500": "Sparda-Bank",
+    "20130600": "Barclays",
+    "20120700": "Hanseatic Bank",
+    "50010700": "Bank of Scotland",
+    "50021120": "C24 Bank",
+    "50210900": "C24 Bank",
+    "30020900": "TARGOBANK",
+    "76026000": "Norisbank",
+    "10077777": "Norisbank",
+    "10010111": "Solaris",
+}
+_BIC_DISPLAY_NAMES: tuple[tuple[str, str], ...] = (
+    ("COBADEHD", "comdirect"),
+    ("COBADE", "Commerzbank"),
+    ("BYLADEM1001", "DKB"),
+    ("INGDDE", "ING"),
+    ("TRBKDE", "Trade Republic"),
+    ("BIWBDE", "flatex"),
+    ("BMWBDE", "BMW Bank"),
+    ("PPLXLU", "PayPal"),
+    ("SSKMDE", "Stadtsparkasse München"),
+    ("BYLADE", "Sparkasse"),
+    ("SOLADE", "Sparkasse"),
+    ("HELADE", "Sparkasse"),
+    ("MALADE", "Sparkasse"),
+    ("WELADE", "Sparkasse"),
+    ("BELADE", "Berliner Sparkasse"),
+    ("HASPDE", "Haspa"),
+    ("DEUTDE", "Deutsche Bank"),
+    ("HYVEDE", "HypoVereinsbank"),
+    ("PBNKDE", "Postbank"),
+    ("NTSBDE", "N26"),
+    ("CSDBDE", "Consorsbank"),
+    ("GENODE", "Volksbank / Raiffeisen"),
+    ("BARCDE", "Barclays"),
+    ("HSTBDE", "Hanseatic Bank"),
+    ("CMCIDEDD", "TARGOBANK"),
+)
+_KIND_DISPLAY_NAMES: dict[str, str] = {
+    "bank": "Girokonto",
+    "cash": "Cash",
+    "credit_card": "Credit Card",
+    "paypal": "PayPal",
+    "portfolio": "Depot",
+    "asset": "Savings",
+    "crypto": "Crypto",
+}
+# Public 6-digit German card issuer BIN/IIN prefixes -> bank name (for IBAN-less credit cards)
+_CARD_BIN_NAMES: dict[str, str] = {
+    "426354": "comdirect",
+    "414905": "1822direkt",
+    "474843": "DKB",
+    "493001": "DKB",
+    "455623": "DKB",
+}
+# Banking4 PayPal pass-through funding & currency conversion legs (excluded by Enable Banking
+# PayPal and redundant with the real bank/card debit on the funding account).
+_PAYPAL_FUNDING_LABELS: frozenset[str] = frozenset(
+    {
+        "credit card",
+        "bank account",
+        "bank account (direct debit)",
+        "bank account (instant)",
+        "kreditkarte",
+        "bankkonto",
+        "bankkonto (lastschrift)",
+        "lastschrift",
+        "abbuchung von bankkonto",
+        "abbuchung von kreditkarte",
+    }
+)
+_PAYPAL_FX_LEG_RE = re.compile(
+    r"^(?:(?:to|from)\s+(?:euro|u\.?s\.?\s*dollar|british\s+pound|swiss\s+franc|"
+    r"canadian\s+dollar|australian\s+dollar|japanese\s+yen|polish\s+zloty|"
+    r"swedish\s+krona|norwegian\s+krone|danish\s+krone|czech\s+koruna)|"
+    r"(?:allgemeine\s+)?w[äa]hrungsumrechnung|general\s+currency\s+conversion|"
+    r"currency\s+conversion)$",
+    re.I,
+)
+_LAST4_RE = re.compile(r"(?:\(([A-Za-z0-9]{4})\)|(?:\*{2,}|[\s-])([0-9]{4})\b)")
 _TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
 _KIND_TO_ACCOUNT_TYPE: dict[str, AccountType] = {
     "bank": AccountType.CHECKING,
@@ -91,10 +205,101 @@ class OverlapAnalysis:
     # Internal indices (into b4_booked list) selected for safe merge
     historical_indices: list[int] = field(default_factory=list)
     overlap_unmatched_b4_indices: list[int] = field(default_factory=list)
+    detected_bank: str = ""
+    suggested_alias: str = ""
+    sample_bookings: list[UnmatchedTxSample] = field(default_factory=list)
 
 
 def _norm_iban(val: str | None) -> str:
     return "".join((val or "").split()).upper()
+
+
+def _extract_blz(b4_acct: Banking4Account) -> str:
+    iban = _norm_iban(b4_acct.iban)
+    if len(iban) >= 12 and iban.startswith("DE") and iban[4:12].isdigit():
+        return iban[4:12]
+    bc = re.sub(r"\D+", "", b4_acct.bank_code or "")
+    return bc if len(bc) == 8 else ""
+
+
+def resolve_b4_institution(b4_acct: Banking4Account) -> str:
+    """Resolve a human-readable bank/institution name from German BLZ (IBAN), BIC, or kind."""
+    blz = _extract_blz(b4_acct)
+    if blz and blz in _GERMAN_BLZ_NAMES:
+        return _GERMAN_BLZ_NAMES[blz]
+    bic = (b4_acct.bic or "").strip().upper()
+    for prefix, label in _BIC_DISPLAY_NAMES:
+        if bic.startswith(prefix):
+            return label
+    if b4_acct.kind_name == "paypal":
+        return "PayPal"
+    acct_digits = re.sub(r"\D+", "", b4_acct.account_number or "")
+    if len(acct_digits) >= 6 and acct_digits[:6] in _CARD_BIN_NAMES:
+        return _CARD_BIN_NAMES[acct_digits[:6]]
+    # Fall back to scanning name/description for well-known bank keywords
+    hay = f"{b4_acct.name} {b4_acct.description or ''}".lower()
+    for kw, label in (
+        ("comdirect", "comdirect"),
+        ("dkb", "DKB"),
+        ("trade republic", "Trade Republic"),
+        ("flatex", "flatex"),
+        ("bmw bank", "BMW Bank"),
+        ("paypal", "PayPal"),
+        ("ing-diba", "ING"),
+        ("1822direkt", "1822direkt"),
+        ("miles & more", "Miles & More"),
+        ("american express", "American Express"),
+        ("amex", "American Express"),
+        ("barclay", "Barclays"),
+        ("hanseatic", "Hanseatic Bank"),
+        ("sparkasse", "Sparkasse"),
+        ("deutsche bank", "Deutsche Bank"),
+        ("commerzbank", "Commerzbank"),
+        ("postbank", "Postbank"),
+    ):
+        if kw in hay:
+            return label
+    return ""
+
+
+def _extract_acct_last4(b4_acct: Banking4Account) -> str:
+    iban = _norm_iban(b4_acct.iban)
+    if len(iban) >= 4:
+        return iban[-4:]
+    num = re.sub(r"[^A-Za-z0-9]", "", b4_acct.account_number or "")
+    if len(num) >= 4:
+        return num[-4:]
+    return ""
+
+
+def suggest_b4_account_alias(b4_acct: Banking4Account) -> str:
+    """Build a clear, recognizable account alias from IBAN/BLZ, BIC, description, and last-4."""
+    bank = resolve_b4_institution(b4_acct)
+    raw_name = b4_acct.name.strip()
+    desc = (b4_acct.description or "").strip()
+    last4 = _extract_acct_last4(b4_acct)
+
+    # Check if raw_name is just an account number / IBAN / cryptic placeholder
+    digits_only = re.sub(r"[\s*xX_-]+", "", raw_name)
+    is_numeric_name = bool(digits_only) and (
+        digits_only.isdigit() or _norm_iban(raw_name) == _norm_iban(b4_acct.iban)
+    )
+    base_label = ""
+    if desc and (is_numeric_name or len(raw_name) <= 4):
+        base_label = desc
+    elif not is_numeric_name:
+        base_label = raw_name
+    else:
+        base_label = _KIND_DISPLAY_NAMES.get(b4_acct.kind_name, "Account")
+
+    if bank and bank.lower() not in base_label.lower():
+        label = f"{bank} {base_label}".strip()
+    else:
+        label = base_label or bank or f"Account {b4_acct.oid}"
+
+    if last4 and last4.lower() not in label.lower():
+        label = f"{label} ({last4})"
+    return label[:120]
 
 
 def _text_tokens(text: str) -> set[str]:
@@ -133,37 +338,42 @@ def suggest_target_account(
                 return str(ex["id"]), str(ex["alias"]), "Previously imported Banking4 account"
 
     b4_iban = _norm_iban(b4_acct.iban)
-    b4_last4 = (
-        b4_iban[-4:]
-        if len(b4_iban) >= 4
-        else (
-            b4_acct.account_number[-4:]
-            if b4_acct.account_number and len(b4_acct.account_number) >= 4
-            else ""
-        )
-    )
-    bic_prefix = (b4_acct.bic or "")[:6].upper()
-    inst_hints = _BIC_INSTITUTION_HINTS.get(bic_prefix, ())
-    b4_name_low = b4_acct.name.lower()
+    b4_last4 = _extract_acct_last4(b4_acct)
+    b4_bank = resolve_b4_institution(b4_acct).lower()
+    bic_upper = (b4_acct.bic or "").upper()
+    inst_hints: tuple[str, ...] = ()
+    for prefix, hints in _BIC_INSTITUTION_HINTS.items():
+        if bic_upper.startswith(prefix):
+            inst_hints = hints
+            break
+    if b4_bank and b4_bank not in inst_hints:
+        inst_hints = (*inst_hints, b4_bank)
+    b4_name_low = f"{b4_acct.name} {b4_acct.description or ''} {b4_bank}".lower()
 
-    # 1. Exact IBAN match against external_id
+    # 1. Exact IBAN match against external_id OR finance.account_sources.ibans
     if b4_iban:
         for ex in existing_accounts:
-            if _norm_iban(str(ex.get("external_id") or "")) == b4_iban:
+            src_ibans = [_norm_iban(x) for x in (ex.get("source_ibans") or ())]
+            if _norm_iban(str(ex.get("external_id") or "")) == b4_iban or b4_iban in src_ibans:
                 return str(ex["id"]), str(ex["alias"]), "Exact IBAN match"
 
-    # 2. Last-4 digits match against alias '(XXXX)' + optional institution/currency tie-break
+    # 2. Last-4 digits match against account_sources.card_last4s or alias '(XXXX)' / ' XXXX'
     if b4_last4:
         candidates: list[tuple[int, dict[str, Any]]] = []
         for ex in existing_accounts:
             alias = str(ex.get("alias") or "")
-            m = _LAST4_RE.search(alias)
-            if not m or m.group(1).upper() != b4_last4.upper():
+            src_cards = {str(c).upper() for c in (ex.get("source_card_last4s") or ())}
+            alias_last4s = {
+                (m.group(1) or m.group(2) or "").upper() for m in _LAST4_RE.finditer(alias)
+            }
+            if b4_last4.upper() not in src_cards and b4_last4.upper() not in alias_last4s:
                 continue
             score = 1
             inst_low = f"{ex.get('institution_name') or ''} {alias}".lower()
             if any(h in inst_low for h in inst_hints) or any(
-                w in inst_low for w in ("dkb", "comdirect", "trade republic") if w in b4_name_low
+                w in inst_low
+                for w in ("dkb", "comdirect", "trade republic", "bmw bank", "ing")
+                if w in b4_name_low
             ):
                 score += 5
             if str(ex.get("currency") or "").upper() == b4_acct.currency.upper():
@@ -173,7 +383,7 @@ def suggest_target_account(
             candidates.sort(key=lambda pair: pair[0], reverse=True)
             best_score, best = candidates[0]
             if len(candidates) == 1 or best_score > candidates[1][0]:
-                return str(best["id"]), str(best["alias"]), f"IBAN last-4 ({b4_last4}) match"
+                return str(best["id"]), str(best["alias"]), f"IBAN/card last-4 ({b4_last4}) match"
 
     # 3. Single PayPal account match
     if b4_acct.kind_name == "paypal" or "paypal" in b4_name_low:
@@ -192,6 +402,27 @@ def _amt2(val: Decimal) -> Decimal:
     return val.quantize(Decimal("0.01"))
 
 
+def is_b4_paypal_passthrough_leg(booking: Banking4Booking) -> bool:
+    """Return True for synthetic Banking4 PayPal bank/card funding & FX conversion legs.
+
+    Enable Banking's PayPal feed returns only the merchant purchase/refund rows; Banking4 also
+    stores offsetting '+Credit Card' / '+Bank Account (direct debit)' funding legs and
+    'To U.S. Dollar' / 'From Euro' FX conversion pairs. Excluding them prevents ~50% overlap
+    noise and avoids importing fake inflows that duplicate real bank/card debits.
+    """
+    cp = (booking.counterparty_name or "").strip().lower()
+    purp = (booking.purpose or "").strip().lower()
+    btxt = (booking.booking_text or "").strip().lower()
+    label = cp or purp
+    if booking.amount > 0 and (
+        label in _PAYPAL_FUNDING_LABELS
+        or purp in _PAYPAL_FUNDING_LABELS
+        or btxt in _PAYPAL_FUNDING_LABELS
+    ):
+        return True
+    return bool(_PAYPAL_FX_LEG_RE.match(label) or (purp and _PAYPAL_FX_LEG_RE.match(purp)))
+
+
 def analyze_account_overlap(
     *,
     vault_guid: str,
@@ -203,13 +434,38 @@ def analyze_account_overlap(
     existing_txs: list[ExistingTxView],
 ) -> OverlapAnalysis:
     """Compare Banking4 bookings vs. existing DB transactions to verify overlap & detect gaps."""
-    booked = [b for b in b4_bookings if b.is_counted and b.is_booked and b.booking_date is not None]
+    is_paypal = b4_account.kind_name == "paypal" or "paypal" in b4_account.name.lower()
+    booked = [
+        b
+        for b in b4_bookings
+        if b.is_counted
+        and b.is_booked
+        and b.booking_date is not None
+        and not (is_paypal and is_b4_paypal_passthrough_leg(b))
+    ]
     pending_count = sum(1 for b in b4_bookings if b.is_counted and not b.is_booked)
     master_count = sum(1 for b in b4_bookings if not b.is_counted)
 
     b4_dates = [b.booking_date for b in booked if b.booking_date is not None]
     b4_min = min(b4_dates) if b4_dates else None
     b4_max = max(b4_dates) if b4_dates else None
+
+    recent_booked = sorted(
+        booked,
+        key=lambda b: (b.booking_date or date.min, b.oid),
+        reverse=True,
+    )[:3]
+    samples = [
+        UnmatchedTxSample(
+            tx_date=b.booking_date,
+            amount=_amt2(b.amount),
+            currency=b.currency,
+            counterparty=(b.counterparty_name or "")[:60],
+            description=(b.purpose or b.booking_text or "")[:80],
+        )
+        for b in recent_booked
+        if b.booking_date is not None
+    ]
 
     analysis = OverlapAnalysis(
         b4_account=b4_account,
@@ -222,6 +478,9 @@ def analyze_account_overlap(
         target_label=target_label,
         match_reason=match_reason,
         db_tx_count=len(existing_txs),
+        detected_bank=resolve_b4_institution(b4_account),
+        suggested_alias=suggest_b4_account_alias(b4_account),
+        sample_bookings=samples,
     )
 
     if not booked or b4_min is None or b4_max is None:
@@ -462,18 +721,29 @@ def analyze_account_overlap(
     return analysis
 
 
-def build_new_banking4_account(vault_guid: str, acct: Banking4Account) -> CanonicalAccount:
+def build_new_banking4_account(
+    vault_guid: str,
+    acct: Banking4Account,
+    *,
+    custom_alias: str | None = None,
+) -> CanonicalAccount:
     ext_id = acct.iban if acct.iban else make_b4_account_external_id(vault_guid, acct.oid)
     atype = _KIND_TO_ACCOUNT_TYPE.get(acct.kind_name, AccountType.CHECKING)
+    bank = resolve_b4_institution(acct)
+    alias = (custom_alias or "").strip() or suggest_b4_account_alias(acct)
     return CanonicalAccount(
         provider="banking4",
-        institution_name=acct.name[:80],
+        institution_name=(bank or acct.name)[:80],
         institution_country=(acct.country_code or "DE")[:2],
         external_id=ext_id,
-        alias=acct.name[:120],
+        alias=alias[:120],
         account_type=atype,
         currency=acct.currency[:3],
-        metadata={"import_source": "banking4_sub", "b4_kind": acct.kind_name},
+        metadata={
+            "import_source": "banking4_sub",
+            "b4_kind": acct.kind_name,
+            **({"b4_raw_name": acct.name[:120]} if acct.name else {}),
+        },
     )
 
 

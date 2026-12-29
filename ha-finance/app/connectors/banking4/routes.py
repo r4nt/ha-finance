@@ -21,6 +21,7 @@ from app.connectors.banking4.importer import (
     analyze_account_overlap,
     booking_to_canonical_tx,
     build_new_banking4_account,
+    is_b4_paypal_passthrough_leg,
     suggest_target_account,
 )
 from app.connectors.banking4.sub_reader import (
@@ -48,6 +49,7 @@ class _PendingPreview:
     vault_data: Banking4VaultData
     # account_oid -> target_id ("skip", "create_new", or UUID str)
     mappings: dict[int, str] = field(default_factory=dict)
+    custom_aliases: dict[int, str] = field(default_factory=dict)
     include_unmatched: set[int] = field(default_factory=set)
 
 
@@ -216,6 +218,7 @@ def build_banking4_plugin(*, ingestor_repo: IngestorRepository | None = None) ->
                 "warnings": preview.vault_data.warnings,
                 "analyses": analyses,
                 "existing_accounts": existing_accounts,
+                "custom_aliases": preview.custom_aliases,
                 "include_unmatched": preview.include_unmatched,
                 "total_new_hist": total_new_hist,
                 "gap_count": gap_count,
@@ -232,6 +235,9 @@ def build_banking4_plugin(*, ingestor_repo: IngestorRepository | None = None) ->
         for oid in valid_oids:
             val = str(form.get(f"map_{oid}", "skip")).strip()
             preview.mappings[oid] = val or "skip"
+            raw_alias = str(form.get(f"alias_{oid}", "")).strip()[:120]
+            if raw_alias:
+                preview.custom_aliases[oid] = raw_alias
             if str(form.get(f"inc_unmatched_{oid}", "")).strip() == "1":
                 new_inc.add(oid)
         preview.include_unmatched = new_inc
@@ -273,10 +279,14 @@ def build_banking4_plugin(*, ingestor_repo: IngestorRepository | None = None) ->
                 if tid == "skip" or a.b4_booked_count == 0:
                     continue
                 acct = a.b4_account
+                is_pp = acct.kind_name == "paypal" or "paypal" in acct.name.lower()
                 booked = [
                     b
                     for b in preview.vault_data.bookings_by_account.get(acct.oid, [])
-                    if b.is_counted and b.is_booked and b.booking_date is not None
+                    if b.is_counted
+                    and b.is_booked
+                    and b.booking_date is not None
+                    and not (is_pp and is_b4_paypal_passthrough_leg(b))
                 ]
                 indices = list(a.historical_indices)
                 if acct.oid in preview.include_unmatched:
@@ -285,7 +295,11 @@ def build_banking4_plugin(*, ingestor_repo: IngestorRepository | None = None) ->
                     continue
 
                 if tid == "create_new":
-                    canon_acct = build_new_banking4_account(preview.vault_data.file_guid, acct)
+                    canon_acct = build_new_banking4_account(
+                        preview.vault_data.file_guid,
+                        acct,
+                        custom_alias=preview.custom_aliases.get(acct.oid),
+                    )
                     db_acct_id = await ingestor_repo.upsert_account(canon_acct)
                     target_ext_id = canon_acct.external_id
                     if acct.statement_balance_date is not None:

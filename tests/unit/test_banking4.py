@@ -571,3 +571,116 @@ async def test_banking4_preview_review_and_merge_routes() -> None:
         r_gone = await client.get(review_path)
         assert r_gone.status_code == 303
         assert "/reauth" in r_gone.headers["location"]
+
+
+def test_banking4_iban_blz_institution_resolution_and_alias_suggestions() -> None:
+    from app.connectors.banking4.importer import (
+        build_new_banking4_account,
+        resolve_b4_institution,
+        suggest_b4_account_alias,
+    )
+
+    # Generic vault name + German BLZ in IBAN -> clean bank-prefixed alias
+    dkb_acct = Banking4Account(
+        oid=10,
+        kind_code=0x01,
+        kind_name="bank",
+        name="Girokonto",
+        iban="DE12120300000000004321",
+        bic=None,
+        bank_code="12030000",
+        account_number="00004321",
+        country_code="DE",
+        currency="EUR",
+        statement_balance=Decimal("0"),
+        statement_balance_date=None,
+        has_statements=True,
+        is_hidden=False,
+    )
+    assert resolve_b4_institution(dkb_acct) == "DKB"
+    assert suggest_b4_account_alias(dkb_acct) == "DKB Girokonto (4321)"
+
+    # Numeric-only vault name + description + comdirect BLZ -> uses description + bank
+    cd_card = Banking4Account(
+        oid=11,
+        kind_code=0x04,
+        kind_name="credit_card",
+        name="4111 **** **** 9184",
+        iban=None,
+        bic="COBADEHD044",
+        bank_code="20041144",
+        account_number="4111000000009184",
+        country_code="DE",
+        currency="EUR",
+        statement_balance=Decimal("0"),
+        statement_balance_date=None,
+        has_statements=True,
+        is_hidden=False,
+        description="Visa-Karte",
+    )
+    assert resolve_b4_institution(cd_card) == "comdirect"
+    assert suggest_b4_account_alias(cd_card) == "comdirect Visa-Karte (9184)"
+
+    # Unparenthesized card last-4 and source_ibans both auto-match existing accounts
+    existing = [
+        {
+            "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "alias": "comdirect Visa-Karte 9184",
+            "institution_name": "comdirect",
+            "external_id": "comdirect:visa:9184",
+            "currency": "EUR",
+            "source_ibans": [],
+            "source_card_last4s": ["9184"],
+        },
+        {
+            "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "alias": "DKB Main",
+            "institution_name": "DKB",
+            "external_id": "eb:dkb:uid-1",
+            "currency": "EUR",
+            "source_ibans": ["DE12120300000000004321"],
+            "source_card_last4s": [],
+        },
+    ]
+    tid_card, _, _ = suggest_target_account(cd_card, existing)
+    assert tid_card == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    tid_dkb, _, reason_dkb = suggest_target_account(dkb_acct, existing)
+    assert tid_dkb == "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    assert reason_dkb == "Exact IBAN match"
+
+    # Custom alias overrides default when creating a new historical account
+    new_canon = build_new_banking4_account("guid-1", dkb_acct, custom_alias="My Custom DKB")
+    assert new_canon.alias == "My Custom DKB"
+    assert new_canon.institution_name == "DKB"
+
+    # PayPal pass-through funding & FX legs are excluded cleanly while real refunds stay
+    from app.connectors.banking4.importer import is_b4_paypal_passthrough_leg
+
+    def _pp_bk(amt: str, cp: str) -> Banking4Booking:
+        return Banking4Booking(
+            oid=1,
+            account_oid=2,
+            amount=Decimal(amt),
+            currency="EUR",
+            booking_date=date(2024, 1, 2),
+            value_date=date(2024, 1, 2),
+            counterparty_name=cp,
+            counterparty_account=None,
+            counterparty_bic=None,
+            purpose=cp,
+            booking_text=None,
+            primanota=None,
+            bank_reference=None,
+            end_to_end_id=None,
+            category=None,
+            notes=None,
+            booking_status=0,
+            split_flags=0,
+            batch_oid=0,
+        )
+
+    assert is_b4_paypal_passthrough_leg(_pp_bk("44.48", "Credit Card")) is True
+    assert is_b4_paypal_passthrough_leg(_pp_bk("21.67", "Bank Account (direct debit)")) is True
+    assert is_b4_paypal_passthrough_leg(_pp_bk("-21.67", "To U.S. Dollar")) is True
+    assert is_b4_paypal_passthrough_leg(_pp_bk("25.00", "Example Refund Merchant")) is False
+    assert is_b4_paypal_passthrough_leg(_pp_bk("-44.48", "Example Shop GmbH")) is False

@@ -1595,12 +1595,27 @@ class IngestorRepository:
                 """
                 SELECT a.id, a.provider, a.institution_name, a.external_id, a.alias,
                        a.account_type, a.currency, a.is_tracked,
-                       COUNT(t.id) AS tx_count,
-                       MIN(t.booked_at)::date AS min_date,
-                       MAX(t.booked_at)::date AS max_date
+                       COALESCE(tx.tx_count, 0) AS tx_count,
+                       tx.min_date,
+                       tx.max_date,
+                       COALESCE(src.ibans, ARRAY[]::text[]) AS source_ibans,
+                       COALESCE(src.card_last4s, ARRAY[]::text[]) AS source_card_last4s
                 FROM finance.accounts a
-                LEFT JOIN finance.transactions t ON t.account_id = a.id
-                GROUP BY a.id
+                LEFT JOIN (
+                    SELECT account_id, COUNT(*) AS tx_count,
+                           MIN(booked_at)::date AS min_date,
+                           MAX(booked_at)::date AS max_date
+                    FROM finance.transactions
+                    GROUP BY account_id
+                ) tx ON tx.account_id = a.id
+                LEFT JOIN (
+                    SELECT account_id,
+                           ARRAY_AGG(DISTINCT iban) FILTER (WHERE iban IS NOT NULL) AS ibans,
+                           ARRAY_AGG(DISTINCT card_last4)
+                               FILTER (WHERE card_last4 IS NOT NULL) AS card_last4s
+                    FROM finance.account_sources
+                    GROUP BY account_id
+                ) src ON src.account_id = a.id
                 ORDER BY a.is_tracked DESC, a.provider ASC, a.alias ASC
                 """,
             )

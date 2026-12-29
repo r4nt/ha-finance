@@ -714,8 +714,8 @@ class ComdirectConnector:
             if not _DEPOT_ID_RE.fullmatch(depot_id):
                 continue
             display_id = str(d.get("depotDisplayId") or depot_id).strip()
-            suffix = re.sub(r"[^a-z0-9]+", "_", display_id.lower()).strip("_")[-12:]
-            alias = f"comdirect_depot_{suffix}" if (multiple and suffix) else "comdirect_depot"
+            suffix = re.sub(r"[^A-Za-z0-9]+", "", display_id)[-4:]
+            alias = f"comdirect Depot ({suffix})" if (multiple and suffix) else "comdirect Depot"
             accounts.append(
                 CanonicalAccount(
                     provider=self.provider_name,

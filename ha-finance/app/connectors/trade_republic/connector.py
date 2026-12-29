@@ -1171,11 +1171,11 @@ class TradeRepublicConnector:
         cfg = self._load_config()
         if not cfg or cfg.get("needs_reauth") or not cfg.get("tr_session"):
             return []
-        depot = _tr_account(TR_DEPOT_ACCOUNT_ID, "trade_republic_depot", AccountType.BROKERAGE)
+        depot = _tr_account(TR_DEPOT_ACCOUNT_ID, "Trade Republic Depot", AccountType.BROKERAGE)
         if cfg.get("depot_only"):
             return [depot]
         return [
-            _tr_account(TR_CASH_ACCOUNT_ID, "trade_republic_cash", AccountType.CHECKING),
+            _tr_account(TR_CASH_ACCOUNT_ID, "Trade Republic Cash", AccountType.CHECKING),
             depot,
         ]
 
