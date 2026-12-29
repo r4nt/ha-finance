@@ -1002,6 +1002,7 @@ class IngestorRepository:
         query: str | None = None,
         account_id: UUID | None = None,
         trip_id: UUID | None = None,
+        flow_type: str | None = None,
         direction: str | None = None,
         classified: str | None = None,
         date_from: date | None = None,
@@ -1020,6 +1021,9 @@ class IngestorRepository:
             account_id,
             trip_id,
             trip_id,
+            flow_type,
+            flow_type,
+            flow_type,
             direction,
             direction,
             direction,
@@ -1035,35 +1039,71 @@ class IngestorRepository:
             summary_rows = await _fetchall(
                 conn,
                 """
-                SELECT t.currency,
-                       COUNT(*) AS cnt,
-                       COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0) AS inflows,
-                       COALESCE(SUM(CASE WHEN t.amount < 0 THEN t.amount ELSE 0 END), 0) AS outflows
-                FROM finance.transactions t
-                WHERE (%s::text IS NULL OR COALESCE(t.counterparty_name, '') ILIKE %s
-                       OR COALESCE(t.description, '') ILIKE %s
-                       OR COALESCE(t.merchant_raw, '') ILIKE %s)
-                  AND (%s::uuid IS NULL OR t.account_id = %s)
-                  AND (%s::uuid IS NULL OR EXISTS (
-                       SELECT 1 FROM finance.transaction_allocations al
-                       WHERE al.transaction_id = t.id AND al.trip_id = %s
-                  ))
-                  AND (%s::text IS NULL
-                       OR (%s = 'in' AND t.amount > 0)
-                       OR (%s = 'out' AND t.amount < 0))
-                  AND (%s::text IS NULL
-                       OR (%s = 'yes' AND EXISTS (
+                WITH matched AS (
+                    SELECT t.id, t.currency, t.amount
+                    FROM finance.transactions t
+                    WHERE (%s::text IS NULL OR COALESCE(t.counterparty_name, '') ILIKE %s
+                           OR COALESCE(t.description, '') ILIKE %s
+                           OR COALESCE(t.merchant_raw, '') ILIKE %s)
+                      AND (%s::uuid IS NULL OR t.account_id = %s)
+                      AND (%s::uuid IS NULL OR EXISTS (
                            SELECT 1 FROM finance.transaction_allocations al
-                           WHERE al.transaction_id = t.id
-                       ))
-                       OR (%s = 'no' AND NOT EXISTS (
-                           SELECT 1 FROM finance.transaction_allocations al
-                           WHERE al.transaction_id = t.id
-                       )))
-                  AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date >= %s)
-                  AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date <= %s)
-                GROUP BY t.currency
-                ORDER BY COUNT(*) DESC
+                           WHERE al.transaction_id = t.id AND al.trip_id = %s
+                      ))
+                      AND (%s::text IS NULL
+                           OR (%s = 'real' AND EXISTS (
+                               SELECT 1 FROM finance.transaction_allocations al
+                               WHERE al.transaction_id = t.id
+                                 AND al.flow_type IN (
+                                     'income', 'expense', 'fee_tax', 'refund_offset'
+                                 )
+                           ))
+                           OR EXISTS (
+                               SELECT 1 FROM finance.transaction_allocations al
+                               WHERE al.transaction_id = t.id AND al.flow_type = %s
+                           ))
+                      AND (%s::text IS NULL
+                           OR (%s = 'in' AND t.amount > 0)
+                           OR (%s = 'out' AND t.amount < 0))
+                      AND (%s::text IS NULL
+                           OR (%s = 'yes' AND EXISTS (
+                               SELECT 1 FROM finance.transaction_allocations al
+                               WHERE al.transaction_id = t.id
+                           ))
+                           OR (%s = 'no' AND NOT EXISTS (
+                               SELECT 1 FROM finance.transaction_allocations al
+                               WHERE al.transaction_id = t.id
+                           )))
+                      AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date >= %s)
+                      AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date <= %s)
+                )
+                SELECT
+                    m.currency,
+                    COUNT(DISTINCT m.id) AS cnt,
+                    COUNT(DISTINCT m.id) FILTER (WHERE al.id IS NULL) AS unclassified_cnt,
+                    COUNT(DISTINCT m.id) FILTER (
+                        WHERE al.flow_type IN ('transfer_internal', 'transfer_own_untracked')
+                    ) AS transfers_cnt,
+                    COUNT(DISTINCT m.id) FILTER (
+                        WHERE al.flow_type = 'investment_flow'
+                    ) AS investments_cnt,
+                    COALESCE(SUM(al.amount) FILTER (WHERE al.flow_type = 'income'), 0)
+                        AS real_income,
+                    COALESCE(
+                        SUM(al.amount) FILTER (
+                            WHERE al.flow_type IN ('expense', 'fee_tax', 'refund_offset')
+                        ),
+                        0
+                    ) AS real_spending,
+                    COALESCE(
+                        SUM(al.amount) FILTER (WHERE al.flow_type = 'investment_flow'),
+                        0
+                    ) AS investments_net,
+                    COALESCE(SUM(m.amount) FILTER (WHERE al.id IS NULL), 0) AS unclassified_net
+                FROM matched m
+                LEFT JOIN finance.transaction_allocations al ON al.transaction_id = m.id
+                GROUP BY m.currency
+                ORDER BY COUNT(DISTINCT m.id) DESC
                 """,
                 filter_params,
             )
@@ -1103,6 +1143,18 @@ class IngestorRepository:
                        SELECT 1 FROM finance.transaction_allocations al
                        WHERE al.transaction_id = t.id AND al.trip_id = %s
                   ))
+                  AND (%s::text IS NULL
+                       OR (%s = 'real' AND EXISTS (
+                           SELECT 1 FROM finance.transaction_allocations al
+                           WHERE al.transaction_id = t.id
+                             AND al.flow_type IN (
+                                 'income', 'expense', 'fee_tax', 'refund_offset'
+                             )
+                       ))
+                       OR EXISTS (
+                           SELECT 1 FROM finance.transaction_allocations al
+                           WHERE al.transaction_id = t.id AND al.flow_type = %s
+                       ))
                   AND (%s::text IS NULL
                        OR (%s = 'in' AND t.amount > 0)
                        OR (%s = 'out' AND t.amount < 0))
@@ -1144,19 +1196,35 @@ class IngestorRepository:
             )
 
         total_count = sum(int(r["cnt"]) for r in summary_rows)
-        currency_summary = [
-            {
-                "currency": str(r["currency"]).strip(),
-                "count": int(r["cnt"]),
-                "inflows": Decimal(str(r["inflows"])),
-                "outflows": Decimal(str(r["outflows"])),
-                "net": Decimal(str(r["inflows"])) + Decimal(str(r["outflows"])),
-            }
-            for r in summary_rows
-        ]
+        total_unclassified = sum(int(r["unclassified_cnt"]) for r in summary_rows)
+        total_transfers = sum(int(r["transfers_cnt"]) for r in summary_rows)
+        total_investments = sum(int(r["investments_cnt"]) for r in summary_rows)
+        currency_summary = []
+        for r in summary_rows:
+            real_inc = Decimal(str(r["real_income"]))
+            real_spend = Decimal(str(r["real_spending"]))
+            inv_net = Decimal(str(r["investments_net"]))
+            unc_net = Decimal(str(r["unclassified_net"]))
+            currency_summary.append(
+                {
+                    "currency": str(r["currency"]).strip(),
+                    "count": int(r["cnt"]),
+                    "unclassified_count": int(r["unclassified_cnt"]),
+                    "transfers_count": int(r["transfers_cnt"]),
+                    "investments_count": int(r["investments_cnt"]),
+                    "real_income": real_inc,
+                    "real_spending": real_spend,
+                    "real_net": real_inc + real_spend,
+                    "investments_net": inv_net,
+                    "unclassified_net": unc_net,
+                }
+            )
         return {
             "items": [dict(r) for r in items],
             "total_count": total_count,
+            "total_unclassified": total_unclassified,
+            "total_transfers": total_transfers,
+            "total_investments": total_investments,
             "currency_summary": currency_summary,
             "accounts": [dict(r) for r in accounts],
             "trips": [dict(r) for r in trips],

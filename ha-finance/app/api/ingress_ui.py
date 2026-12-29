@@ -855,6 +855,7 @@ def create_ingress_app(
         q: str | None = None,
         account_id: str | None = None,
         trip_id: str | None = None,
+        flow_type: str | None = None,
         direction: str | None = None,
         classified: str | None = None,
         date_from: str | None = None,
@@ -878,6 +879,8 @@ def create_ingress_app(
                 parsed_trip = UUID(sel_trip)
             except ValueError:
                 sel_trip = ""
+        valid_flows = {"real", *{ft.value for ft in FlowType}}
+        clean_flow = flow_type if flow_type in valid_flows else None
         clean_dir = direction if direction in {"in", "out"} else None
         clean_cls = classified if classified in {"yes", "no"} else None
         parsed_from: date | None = None
@@ -899,6 +902,7 @@ def create_ingress_app(
             query=clean_q,
             account_id=parsed_acct,
             trip_id=parsed_trip,
+            flow_type=clean_flow,
             direction=clean_dir,
             classified=clean_cls,
             date_from=parsed_from,
@@ -917,12 +921,16 @@ def create_ingress_app(
                 "page": "transactions",
                 "txs": res["items"],
                 "total_count": res["total_count"],
+                "total_unclassified": res["total_unclassified"],
+                "total_transfers": res["total_transfers"],
+                "total_investments": res["total_investments"],
                 "currency_summary": res["currency_summary"],
                 "accounts": res["accounts"],
                 "trips": res["trips"],
                 "q": clean_q or "",
                 "sel_acct": sel_acct,
                 "sel_trip": sel_trip,
+                "sel_flow": clean_flow or "",
                 "sel_dir": clean_dir or "",
                 "sel_cls": clean_cls or "",
                 "date_from": parsed_from.isoformat() if parsed_from else "",

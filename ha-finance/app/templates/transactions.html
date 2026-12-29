@@ -10,7 +10,7 @@
 </div>
 
 {# Filter Bar #}
-{% set has_extra_filters = sel_acct or sel_trip or sel_dir or sel_cls or date_from or date_to %}
+{% set has_extra_filters = sel_acct or sel_trip or sel_flow or sel_dir or sel_cls or date_from or date_to %}
 <div class="card" style="padding:0.95rem 1.15rem;">
   <form method="get" action="{{ base }}/transactions">
     <div style="display:flex; gap:0.55rem; align-items:center;">
@@ -43,7 +43,21 @@
           </select>
         </div>
         {% endif %}
-        <div class="field" style="max-width:160px;">
+        <div class="field" style="max-width:210px;">
+          <label for="tx_flow">Flow Type</label>
+          <select id="tx_flow" name="flow_type">
+            <option value="">All flows</option>
+            <option value="real" {% if sel_flow == 'real' %}selected{% endif %}>Real Income &amp; Spending</option>
+            <option value="expense" {% if sel_flow == 'expense' %}selected{% endif %}>Expenses</option>
+            <option value="income" {% if sel_flow == 'income' %}selected{% endif %}>Income</option>
+            <option value="fee_tax" {% if sel_flow == 'fee_tax' %}selected{% endif %}>Fees &amp; Taxes</option>
+            <option value="refund_offset" {% if sel_flow == 'refund_offset' %}selected{% endif %}>Refunds &amp; PKV</option>
+            <option value="investment_flow" {% if sel_flow == 'investment_flow' %}selected{% endif %}>Investments (Buy/Sell)</option>
+            <option value="transfer_internal" {% if sel_flow == 'transfer_internal' %}selected{% endif %}>Internal Transfers</option>
+            <option value="transfer_own_untracked" {% if sel_flow == 'transfer_own_untracked' %}selected{% endif %}>Untracked Own Transfers</option>
+          </select>
+        </div>
+        <div class="field" style="max-width:150px;">
           <label for="tx_dir">Direction</label>
           <select id="tx_dir" name="direction">
             <option value="">All</option>
@@ -75,24 +89,65 @@
   </form>
 </div>
 
-{# Cashflow KPI Strip for Current Selection #}
+{# Accounting-Accurate KPI Strip (excludes internal transfers & investments from spending!) #}
 {% if currency_summary %}
+{% set primary = currency_summary[0] %}
 <div class="kpi-grid">
   <div class="kpi-card">
     <div class="kpi-label">Matching Transactions</div>
     <div class="kpi-value">{{ "{:,}".format(total_count) }}</div>
-    <div class="kpi-sub">Page {{ page_num }} of {{ total_pages }}</div>
-  </div>
-  {% for cs in currency_summary[:3] %}
-  <div class="kpi-card">
-    <div class="kpi-label">Net Cashflow ({{ cs.currency }})</div>
-    <div class="kpi-value {% if cs.net >= 0 %}pos{% else %}neg{% endif %}">{{ cs.net | signed_money }} {{ cs.currency }}</div>
     <div class="kpi-sub">
-      <span class="pos">+{{ cs.inflows | money }}</span> ·
-      <span class="neg">{{ cs.outflows | money }}</span>
+      Page {{ page_num }} of {{ total_pages }}
+      {% if total_unclassified > 0 %}
+        · <a href="{{ base }}/transactions?classified=no">{{ "{:,}".format(total_unclassified) }} unclassified</a>
+      {% endif %}
     </div>
   </div>
-  {% endfor %}
+  {% if sel_cls == 'no' %}
+  <div class="kpi-card">
+    <div class="kpi-label">Unclassified Queue ({{ primary.currency }})</div>
+    <div class="kpi-value">{{ "{:,}".format(primary.unclassified_count) }} txs</div>
+    <div class="kpi-sub">Excluded from income &amp; spending until classified</div>
+  </div>
+  {% elif sel_flow in ['transfer_internal', 'transfer_own_untracked'] %}
+  <div class="kpi-card">
+    <div class="kpi-label">Transfers Selected</div>
+    <div class="kpi-value">{{ "{:,}".format(total_transfers) }} txs</div>
+    <div class="kpi-sub">Neutral own-account movements (excluded from spending)</div>
+  </div>
+  {% elif sel_flow == 'investment_flow' %}
+  <div class="kpi-card">
+    <div class="kpi-label">Net Investment Flows ({{ primary.currency }})</div>
+    <div class="kpi-value">{{ primary.investments_net | signed_money }} {{ primary.currency }}</div>
+    <div class="kpi-sub">{{ "{:,}".format(primary.investments_count) }} brokerage trade(s)</div>
+  </div>
+  {% else %}
+  <div class="kpi-card">
+    <div class="kpi-label">Classified Income &amp; Spending ({{ primary.currency }})</div>
+    <div class="kpi-value {% if primary.real_net >= 0 %}pos{% else %}neg{% endif %}">{{ primary.real_net | signed_money }} {{ primary.currency }}</div>
+    <div class="kpi-sub">
+      <span class="pos">+{{ primary.real_income | money }} income</span> ·
+      <span class="neg">{{ primary.real_spending | money }} net spend</span>
+    </div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Investments ({{ primary.currency }})</div>
+    <div class="kpi-value">{{ primary.investments_net | signed_money }} {{ primary.currency }}</div>
+    <div class="kpi-sub">
+      <a href="{{ base }}/transactions?flow_type=investment_flow">{{ "{:,}".format(primary.investments_count) }} trade(s) excluded from spend</a>
+    </div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Transfers &amp; Unclassified</div>
+    <div class="kpi-value" style="font-size:1.1rem;">{{ "{:,}".format(total_transfers) }} transfers</div>
+    <div class="kpi-sub">
+      Excluded from cashflow
+      {% if total_unclassified > 0 %}
+        · {{ "{:,}".format(total_unclassified) }} unclassified
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
 </div>
 {% endif %}
 
@@ -169,7 +224,7 @@
   </div>
 
   {% if total_count > 0 %}
-  {% set qs_base = "q=" ~ (q|urlencode) ~ "&account_id=" ~ (sel_acct|urlencode) ~ "&trip_id=" ~ (sel_trip|urlencode) ~ "&direction=" ~ (sel_dir|urlencode) ~ "&classified=" ~ (sel_cls|urlencode) ~ "&date_from=" ~ (date_from|urlencode) ~ "&date_to=" ~ (date_to|urlencode) %}
+  {% set qs_base = "q=" ~ (q|urlencode) ~ "&account_id=" ~ (sel_acct|urlencode) ~ "&trip_id=" ~ (sel_trip|urlencode) ~ "&flow_type=" ~ (sel_flow|urlencode) ~ "&direction=" ~ (sel_dir|urlencode) ~ "&classified=" ~ (sel_cls|urlencode) ~ "&date_from=" ~ (date_from|urlencode) ~ "&date_to=" ~ (date_to|urlencode) %}
   <div class="pagination">
     <span>
       Showing {{ ((page_num - 1) * per_page) + 1 }}–{{ [page_num * per_page, total_count] | min }} of {{ "{:,}".format(total_count) }}
