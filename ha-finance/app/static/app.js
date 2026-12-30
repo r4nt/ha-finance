@@ -374,8 +374,11 @@
 
         function doSort() {
           const allRows = Array.from(tbody.rows);
-          const pinnedBottom = allRows.filter((r) => r.classList.contains("row-total"));
-          const sortable = allRows.filter((r) => !r.classList.contains("row-total"));
+          const pinnedSubtotals = allRows.filter((r) => r.classList.contains("row-subtotal"));
+          const pinnedTotals = allRows.filter((r) => r.classList.contains("row-total"));
+          const sortable = allRows.filter(
+            (r) => !r.classList.contains("row-subtotal") && !r.classList.contains("row-total")
+          );
           if (sortable.length < 2) return;
 
           const keyed = sortable.map((row, idx) => ({
@@ -427,7 +430,8 @@
 
           const frag = document.createDocumentFragment();
           keyed.forEach((item) => frag.appendChild(item.row));
-          pinnedBottom.forEach((r) => frag.appendChild(r));
+          pinnedSubtotals.forEach((r) => frag.appendChild(r));
+          pinnedTotals.forEach((r) => frag.appendChild(r));
           tbody.appendChild(frag);
           table.dispatchEvent(new CustomEvent("table-sorted"));
         }

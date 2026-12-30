@@ -2222,7 +2222,7 @@ def create_ingress_app(
                 [
                     r
                     for r in irr_report.by_security
-                    if (not sel_acct or r.account_id == sel_acct)
+                    if (not sel_acct or sel_acct in (r.account_ids or (r.account_id,)))
                     and (not sel_sec or r.security_key == sel_sec)
                 ],
                 key=lambda r: (r.current_value_eur, r.total_invested_eur),

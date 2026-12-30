@@ -310,3 +310,103 @@ def test_twr_timing_independence_and_stock_split_invariance() -> None:
     assert row_s.twr_cumulative_pct == Decimal("10.00")
     assert row_s.twr_annualized_pct == Decimal("10.00")
     assert row_s.xirr_pre_tax_pct == Decimal("10.00")
+
+
+def test_irr_across_depot_transfer_no_bogus_minus_99_or_plus_500() -> None:
+    """Securities transferred via Depotübertrag combine into true lifetime XIRR/TWR."""
+
+    def _fx(ccy: str, d: date) -> tuple[Decimal, date]:
+        return (Decimal("1"), d)
+
+    events = [
+        # Bought 100 shares @ 100 EUR on Broker A (2020-01-01) -> 10,000 EUR
+        {
+            "id": "b1",
+            "account_id": "a1",
+            "account_alias": "Broker A",
+            "provider": "flatex",
+            "event_type": "buy",
+            "isin": "IE00XFER0001",
+            "name": "Example World ETF",
+            "quantity": Decimal("100"),
+            "unit_price": Decimal("100.00"),
+            "gross_amount": Decimal("10000.00"),
+            "fees": Decimal("0"),
+            "net_amount": Decimal("-10000.00"),
+            "trade_currency": "EUR",
+            "settlement_currency": "EUR",
+            "trade_date": date(2020, 1, 1),
+            "tax_year": 2020,
+        },
+        # Tax-neutral Depotübertrag from Broker A -> Broker B on 2021-01-01
+        {
+            "id": "t_out",
+            "account_id": "a1",
+            "account_alias": "Broker A",
+            "provider": "flatex",
+            "event_type": "transfer_out",
+            "isin": "IE00XFER0001",
+            "name": "Example World ETF",
+            "quantity": Decimal("100"),
+            "settlement_currency": "EUR",
+            "trade_date": date(2021, 1, 1),
+            "tax_year": 2021,
+            "raw_payload": {"transfer_kind": "depot_transfer"},
+        },
+        {
+            "id": "t_in",
+            "account_id": "a2",
+            "account_alias": "Broker B",
+            "provider": "comdirect",
+            "event_type": "transfer_in",
+            "isin": "IE00XFER0001",
+            "name": "Example World ETF",
+            "quantity": Decimal("100"),
+            "settlement_currency": "EUR",
+            "trade_date": date(2021, 1, 2),
+            "tax_year": 2021,
+            "raw_payload": {"transfer_kind": "depot_transfer"},
+        },
+        # Sold 100 shares @ 121 EUR on Broker B (2022-01-01) -> 12,100 EUR (+10% p.a. over 2 yrs)
+        {
+            "id": "s1",
+            "account_id": "a2",
+            "account_alias": "Broker B",
+            "provider": "comdirect",
+            "event_type": "sell",
+            "isin": "IE00XFER0001",
+            "name": "Example World ETF",
+            "quantity": Decimal("100"),
+            "unit_price": Decimal("121.00"),
+            "gross_amount": Decimal("12100.00"),
+            "fees": Decimal("0"),
+            "net_amount": Decimal("12100.00"),
+            "trade_currency": "EUR",
+            "settlement_currency": "EUR",
+            "trade_date": date(2022, 1, 1),
+            "tax_year": 2022,
+        },
+    ]
+    rep = compute_fifo_ledger(events, fx_lookup=_fx)
+    irr = compute_irr_vs_fifo(rep, fx_lookup=_fx, as_of_date=date(2022, 1, 1))
+
+    # Single unified cross-depot security row with exact ~+10% p.a. XIRR & TWR
+    assert len(irr.by_security) == 1
+    sec = irr.by_security[0]
+    assert sec.account_alias == "Broker A → Broker B"
+    assert sec.account_ids == ("a1", "a2")
+    assert sec.total_invested_eur == Decimal("10000.00")
+    assert sec.realized_proceeds_eur == Decimal("12100.00")
+    assert sec.xirr_pre_tax_pct is not None
+    assert Decimal("9.50") <= sec.xirr_pre_tax_pct <= Decimal("10.50")
+    assert sec.twr_cumulative_pct == Decimal("21.00")
+
+    # Per-account rows must NOT show bogus -99% on Broker A or infinite on Broker B
+    by_acct = {r.account_alias: r for r in irr.by_account}
+    assert by_acct["Broker A"].xirr_pre_tax_pct == Decimal("0.00")
+    assert by_acct["Broker B"].xirr_pre_tax_pct is not None
+    assert Decimal("20.00") <= by_acct["Broker B"].xirr_pre_tax_pct <= Decimal("22.00")
+
+    # Portfolio matches unified lifetime XIRR
+    assert irr.portfolio is not None
+    assert irr.portfolio.xirr_pre_tax_pct == sec.xirr_pre_tax_pct
