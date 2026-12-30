@@ -214,7 +214,10 @@
       }
 
       input.addEventListener("input", render);
-      table.addEventListener("table-sorted", render);
+      table.addEventListener("table-sorted", () => {
+        visibleLimit = pageSize;
+        render();
+      });
       if (moreBtn) {
         moreBtn.addEventListener("click", () => {
           visibleLimit += pageSize;
@@ -296,6 +299,22 @@
         if (!form) return;
         preserveTabHash(form);
         form.submit();
+      });
+    });
+
+    /* 10.5. CSP-Safe Clickable Drill-Down Table Rows */
+    document.querySelectorAll("tr[data-row-href]").forEach((row) => {
+      row.addEventListener("click", (ev) => {
+        if (ev.target.closest("a, button, input, select, summary, details")) return;
+        const sel = window.getSelection ? window.getSelection().toString() : "";
+        if (sel) return;
+        const href = row.getAttribute("data-row-href");
+        if (!href) return;
+        if (ev.metaKey || ev.ctrlKey) {
+          window.open(href, "_blank", "noopener");
+        } else {
+          window.location.assign(href);
+        }
       });
     });
 

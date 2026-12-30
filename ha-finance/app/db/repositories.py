@@ -11,7 +11,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, sql
 from psycopg import errors as pg_errors
 from psycopg.abc import Params, QueryNoTemplate
 from psycopg.rows import DictRow
@@ -337,6 +337,46 @@ async def _fetch_existing_agent_map(
             if cat_label not in str(entry["category_label"]):
                 entry["category_label"] = f"{entry['category_label']} + {cat_label}"
     return out
+
+
+_TX_SORT_ORDER_SQL: dict[tuple[str, str], str] = {
+    ("date", "desc"): "t.booked_at DESC, t.ingested_at DESC, t.id ASC",
+    ("date", "asc"): "t.booked_at ASC, t.ingested_at ASC, t.id ASC",
+    ("counterparty", "asc"): (
+        "LOWER(COALESCE(NULLIF(t.counterparty_name, ''), NULLIF(t.merchant_raw, ''), "
+        "t.description, '')) ASC, t.booked_at DESC, t.id ASC"
+    ),
+    ("counterparty", "desc"): (
+        "LOWER(COALESCE(NULLIF(t.counterparty_name, ''), NULLIF(t.merchant_raw, ''), "
+        "t.description, '')) DESC, t.booked_at DESC, t.id ASC"
+    ),
+    ("account", "asc"): "LOWER(a.alias) ASC, t.booked_at DESC, t.id ASC",
+    ("account", "desc"): "LOWER(a.alias) DESC, t.booked_at DESC, t.id ASC",
+    ("category", "asc"): (
+        "COALESCE((SELECT MIN(COALESCE(c.name, al.flow_type)) "
+        "FROM finance.transaction_allocations al "
+        "LEFT JOIN finance.categories c ON c.id = al.category_id "
+        "WHERE al.transaction_id = t.id), '') ASC, t.booked_at DESC, t.id ASC"
+    ),
+    ("category", "desc"): (
+        "COALESCE((SELECT MIN(COALESCE(c.name, al.flow_type)) "
+        "FROM finance.transaction_allocations al "
+        "LEFT JOIN finance.categories c ON c.id = al.category_id "
+        "WHERE al.transaction_id = t.id), '') DESC, t.booked_at DESC, t.id ASC"
+    ),
+    ("receipts", "desc"): (
+        "(SELECT COUNT(*) FROM finance.evidence_links el WHERE el.transaction_id = t.id) DESC, "
+        "t.booked_at DESC, t.id ASC"
+    ),
+    ("receipts", "asc"): (
+        "(SELECT COUNT(*) FROM finance.evidence_links el WHERE el.transaction_id = t.id) ASC, "
+        "t.booked_at DESC, t.id ASC"
+    ),
+    ("amount", "desc"): "t.amount DESC, t.booked_at DESC, t.id ASC",
+    ("amount", "asc"): "t.amount ASC, t.booked_at DESC, t.id ASC",
+    ("abs_amount", "desc"): "ABS(t.amount) DESC, t.booked_at DESC, t.id ASC",
+    ("abs_amount", "asc"): "ABS(t.amount) ASC, t.booked_at DESC, t.id ASC",
+}
 
 
 class IngestorRepository:
@@ -2121,40 +2161,72 @@ class IngestorRepository:
         query: str | None = None,
         account_id: UUID | None = None,
         trip_id: UUID | None = None,
+        category_id: UUID | None = None,
+        category_direct: bool = False,
+        uncategorized: bool = False,
         flow_type: str | None = None,
         direction: str | None = None,
         classified: str | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
+        sort_by: str = "date",
+        sort_dir: str = "desc",
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Server-side filtered & paginated transaction explorer for the Ingress UI."""
-        pattern = f"%{query}%" if query else None
-        filter_params: tuple[Any, ...] = (
-            pattern,
-            pattern,
-            pattern,
-            pattern,
-            account_id,
-            account_id,
-            trip_id,
-            trip_id,
-            flow_type,
-            flow_type,
-            flow_type,
-            direction,
-            direction,
-            direction,
-            classified,
-            classified,
-            classified,
-            date_from,
-            date_from,
-            date_to,
-            date_to,
+        """Server-side filtered, sorted & paginated transaction explorer for the Ingress UI."""
+        order_sql = _TX_SORT_ORDER_SQL.get(
+            (sort_by, sort_dir), _TX_SORT_ORDER_SQL[("date", "desc")]
         )
+        pattern = f"%{query}%" if query else None
         async with self._pools.ingestor_conn() as conn:
+            cat_filter_ids: list[UUID] | None = None
+            if category_id is not None:
+                if category_direct:
+                    cat_filter_ids = [category_id]
+                else:
+                    desc_rows = await _fetchall(
+                        conn,
+                        """
+                        WITH RECURSIVE subcats AS (
+                            SELECT id FROM finance.categories WHERE id = %s
+                            UNION ALL
+                            SELECT c.id FROM finance.categories c
+                            JOIN subcats s ON c.parent_id = s.id
+                        )
+                        SELECT id FROM subcats
+                        """,
+                        (category_id,),
+                    )
+                    cat_filter_ids = [UUID(str(r["id"])) for r in desc_rows] or [category_id]
+
+            filter_params: tuple[Any, ...] = (
+                pattern,
+                pattern,
+                pattern,
+                pattern,
+                account_id,
+                account_id,
+                trip_id,
+                trip_id,
+                cat_filter_ids,
+                cat_filter_ids,
+                uncategorized,
+                flow_type,
+                flow_type,
+                flow_type,
+                flow_type,
+                direction,
+                direction,
+                direction,
+                classified,
+                classified,
+                classified,
+                date_from,
+                date_from,
+                date_to,
+                date_to,
+            )
             summary_rows = await _fetchall(
                 conn,
                 """
@@ -2169,12 +2241,27 @@ class IngestorRepository:
                            SELECT 1 FROM finance.transaction_allocations al
                            WHERE al.transaction_id = t.id AND al.trip_id = %s
                       ))
+                      AND (%s::uuid[] IS NULL OR EXISTS (
+                           SELECT 1 FROM finance.transaction_allocations al
+                           WHERE al.transaction_id = t.id AND al.category_id = ANY(%s::uuid[])
+                      ))
+                      AND (NOT %s::boolean OR EXISTS (
+                           SELECT 1 FROM finance.transaction_allocations al
+                           WHERE al.transaction_id = t.id AND al.category_id IS NULL
+                      ))
                       AND (%s::text IS NULL
                            OR (%s = 'real' AND EXISTS (
                                SELECT 1 FROM finance.transaction_allocations al
                                WHERE al.transaction_id = t.id
                                  AND al.flow_type IN (
                                      'income', 'expense', 'fee_tax', 'refund_offset'
+                                 )
+                           ))
+                           OR (%s = 'spending' AND EXISTS (
+                               SELECT 1 FROM finance.transaction_allocations al
+                               WHERE al.transaction_id = t.id
+                                 AND al.flow_type IN (
+                                     'expense', 'fee_tax', 'refund_offset'
                                  )
                            ))
                            OR EXISTS (
@@ -2193,8 +2280,12 @@ class IngestorRepository:
                                SELECT 1 FROM finance.transaction_allocations al
                                WHERE al.transaction_id = t.id
                            )))
-                      AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date >= %s)
-                      AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date <= %s)
+                      AND (%s::date IS NULL OR COALESCE(
+                           t.value_date, (t.booked_at AT TIME ZONE 'UTC')::date
+                      ) >= %s)
+                      AND (%s::date IS NULL OR COALESCE(
+                           t.value_date, (t.booked_at AT TIME ZONE 'UTC')::date
+                      ) <= %s)
                 )
                 SELECT
                     m.currency,
@@ -2228,7 +2319,8 @@ class IngestorRepository:
             )
             items = await _fetchall(
                 conn,
-                """
+                sql.SQL(
+                    """
                 SELECT t.id, t.account_id, t.booked_at, t.value_date, t.amount, t.currency,
                        t.status, t.counterparty_name, t.description, t.merchant_raw,
                        a.alias AS account_alias, a.provider AS account_provider,
@@ -2262,12 +2354,27 @@ class IngestorRepository:
                        SELECT 1 FROM finance.transaction_allocations al
                        WHERE al.transaction_id = t.id AND al.trip_id = %s
                   ))
+                  AND (%s::uuid[] IS NULL OR EXISTS (
+                       SELECT 1 FROM finance.transaction_allocations al
+                       WHERE al.transaction_id = t.id AND al.category_id = ANY(%s::uuid[])
+                  ))
+                  AND (NOT %s::boolean OR EXISTS (
+                       SELECT 1 FROM finance.transaction_allocations al
+                       WHERE al.transaction_id = t.id AND al.category_id IS NULL
+                  ))
                   AND (%s::text IS NULL
                        OR (%s = 'real' AND EXISTS (
                            SELECT 1 FROM finance.transaction_allocations al
                            WHERE al.transaction_id = t.id
                              AND al.flow_type IN (
                                  'income', 'expense', 'fee_tax', 'refund_offset'
+                             )
+                       ))
+                       OR (%s = 'spending' AND EXISTS (
+                           SELECT 1 FROM finance.transaction_allocations al
+                           WHERE al.transaction_id = t.id
+                             AND al.flow_type IN (
+                                 'expense', 'fee_tax', 'refund_offset'
                              )
                        ))
                        OR EXISTS (
@@ -2286,11 +2393,16 @@ class IngestorRepository:
                            SELECT 1 FROM finance.transaction_allocations al
                            WHERE al.transaction_id = t.id
                        )))
-                  AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date >= %s)
-                  AND (%s::date IS NULL OR (t.booked_at AT TIME ZONE 'UTC')::date <= %s)
-                ORDER BY t.booked_at DESC, t.ingested_at DESC
+                  AND (%s::date IS NULL OR COALESCE(
+                       t.value_date, (t.booked_at AT TIME ZONE 'UTC')::date
+                  ) >= %s)
+                  AND (%s::date IS NULL OR COALESCE(
+                       t.value_date, (t.booked_at AT TIME ZONE 'UTC')::date
+                  ) <= %s)
+                ORDER BY {order_by}
                 LIMIT %s OFFSET %s
-                """,
+                """
+                ).format(order_by=sql.SQL(order_sql)),
                 (*filter_params, limit, offset),
             )
             accounts = await _fetchall(
@@ -2311,6 +2423,14 @@ class IngestorRepository:
                 FROM finance.trips
                 WHERE is_archived = false
                 ORDER BY start_date DESC, name ASC
+                """,
+            )
+            categories = await _fetchall(
+                conn,
+                """
+                SELECT id, slug, name, full_path
+                FROM finance.v_category_paths
+                ORDER BY full_path ASC
                 """,
             )
 
@@ -2347,6 +2467,7 @@ class IngestorRepository:
             "currency_summary": currency_summary,
             "accounts": [dict(r) for r in accounts],
             "trips": [dict(r) for r in trips],
+            "categories": [dict(r) for r in categories],
         }
 
     async def get_trips_and_spending_for_ui(

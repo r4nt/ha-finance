@@ -77,12 +77,13 @@
   </div>
 
   {# Tab 1: Categories (sorted highest spend first) & Monthly Trend #}
+  {% set yr_qs = ("&date_from=" ~ analytics.selected_year ~ "-01-01&date_to=" ~ analytics.selected_year ~ "-12-31") if analytics.selected_year else "" %}
   <div data-tab-panel="categories" id="categories">
     <div class="grid">
       <div class="card card-flush">
         <div class="card-head">
           <h2>Spending by Category (Highest First)</h2>
-          <span class="muted" style="font-size:0.78rem;">EUR equiv., net of refunds</span>
+          <span class="muted" style="font-size:0.78rem;">Click any row to view transactions · EUR equiv., net of refunds</span>
         </div>
         <div class="table-wrap">
           <table class="table-compact" data-no-sort>
@@ -96,9 +97,10 @@
             </thead>
             <tbody>
               {% for cat in analytics.categories %}
-              <tr>
+              {% set cat_url = base ~ "/transactions?flow_type=spending&category_id=" ~ (cat.id|urlencode) ~ yr_qs ~ "&sort=amount&sort_dir=asc" %}
+              <tr class="row-clickable" data-row-href="{{ cat_url }}">
                 <td>
-                  <strong>{{ cat.name }}</strong>
+                  <a class="row-cell-link" href="{{ cat_url }}"><strong>{{ cat.name }}</strong></a>
                   {% if cat.share_pct > 0 %}
                   <div style="height:5px; border-radius:4px; background:var(--bg-subtle); margin-top:0.25rem; overflow:hidden;">
                     <div style="height:100%; width:{{ [cat.share_pct, 100] | min }}%; background:var(--accent);"></div>
@@ -110,8 +112,9 @@
                 <td class="num"><strong>€{{ cat.net_spending_eur | money }}</strong></td>
               </tr>
               {% for ch in cat.children %}
-              <tr>
-                <td style="padding-left:1.6rem;" class="muted">&rdsh; {{ ch.name }}</td>
+              {% set ch_url = base ~ "/transactions?flow_type=spending&category_id=" ~ (ch.id|urlencode) ~ ("&category_direct=1" if ch.direct_only else "") ~ yr_qs ~ "&sort=amount&sort_dir=asc" %}
+              <tr class="row-clickable" data-row-href="{{ ch_url }}">
+                <td style="padding-left:1.6rem;" class="muted"><a class="row-cell-link" href="{{ ch_url }}">&rdsh; {{ ch.name }}</a></td>
                 <td class="num muted">{{ "{:,}".format(ch.tx_count) }}</td>
                 <td class="num muted"></td>
                 <td class="num muted">€{{ ch.net_spending_eur | money }}</td>
@@ -147,9 +150,10 @@
             </thead>
             <tbody>
               {% for m in analytics.by_month %}
-              <tr>
+              {% set m_url = base ~ "/transactions?flow_type=real&date_from=" ~ m.month_start ~ "&date_to=" ~ m.month_end %}
+              <tr class="row-clickable" data-row-href="{{ m_url }}">
                 <td>
-                  <a href="{{ base }}/transactions?flow_type=real&amp;date_from={{ m.month }}-01&amp;date_to={{ m.month }}-31"><strong>{{ m.month }}</strong></a>
+                  <a class="row-cell-link" href="{{ m_url }}"><strong>{{ m.month }}</strong></a>
                   <div style="display:flex; flex-direction:column; gap:2px; margin-top:0.2rem; min-width:80px;">
                     <div style="height:4px; border-radius:2px; background:var(--ok); width:{{ m.income_bar_pct }}%;"></div>
                     <div style="height:4px; border-radius:2px; background:var(--err); width:{{ m.spend_bar_pct }}%;"></div>
@@ -290,10 +294,11 @@
           </thead>
           <tbody>
             {% for u in analytics.top_unclassified_outflows %}
-            <tr>
+            {% set u_url = base ~ "/transactions?classified=no&direction=out&q=" ~ (u.counterparty|urlencode) ~ yr_qs ~ "&sort=amount&sort_dir=asc" %}
+            <tr class="row-clickable" data-row-href="{{ u_url }}">
               <td class="muted" style="white-space:nowrap;">{{ u.date }}</td>
               <td style="max-width:320px;">
-                <strong>{{ u.counterparty }}</strong>
+                <a class="row-cell-link" href="{{ u_url }}"><strong>{{ u.counterparty }}</strong></a>
                 {% if u.description %}
                   <div class="muted" style="font-size:0.75rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="{{ u.description }}">{{ u.description }}</div>
                 {% endif %}
@@ -345,10 +350,11 @@
           </thead>
           <tbody>
             {% for u in analytics.top_unclassified_inflows %}
-            <tr>
+            {% set u_url = base ~ "/transactions?classified=no&direction=in&q=" ~ (u.counterparty|urlencode) ~ yr_qs ~ "&sort=amount&sort_dir=desc" %}
+            <tr class="row-clickable" data-row-href="{{ u_url }}">
               <td class="muted" style="white-space:nowrap;">{{ u.date }}</td>
               <td style="max-width:320px;">
-                <strong>{{ u.counterparty }}</strong>
+                <a class="row-cell-link" href="{{ u_url }}"><strong>{{ u.counterparty }}</strong></a>
                 {% if u.description %}
                   <div class="muted" style="font-size:0.75rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="{{ u.description }}">{{ u.description }}</div>
                 {% endif %}

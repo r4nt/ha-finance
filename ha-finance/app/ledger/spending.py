@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -174,12 +175,17 @@ def compute_spending_analytics(
                     "slug": root_slug,
                     "net_spending": Decimal("0"),
                     "tx_ids": set(),
+                    "direct_net_spending": Decimal("0"),
+                    "direct_tx_ids": set(),
                     "children": {},
                 },
             )
             rb["net_spending"] += spend_delta
             rb["tx_ids"].add(str(al["transaction_id"]))
-            if sub_id != root_id:
+            if sub_id == root_id:
+                rb["direct_net_spending"] += spend_delta
+                rb["direct_tx_ids"].add(str(al["transaction_id"]))
+            else:
                 cb = rb["children"].setdefault(
                     sub_id,
                     {
@@ -308,6 +314,8 @@ def compute_spending_analytics(
     by_month_out: list[dict[str, Any]] = []
     for ym in month_keys:
         m = month_stats[ym]
+        y_int, m_int = int(ym[:4]), int(ym[5:7])
+        last_day = calendar.monthrange(y_int, m_int)[1]
         m_inc = m["income"].quantize(Decimal("0.01"))
         m_sp = m["net_spending"].quantize(Decimal("0.01"))
         m_sav = (m_inc - m_sp).quantize(Decimal("0.01"))
@@ -315,6 +323,8 @@ def compute_spending_analytics(
         by_month_out.append(
             {
                 "month": ym,
+                "month_start": f"{ym}-01",
+                "month_end": f"{ym}-{last_day:02d}",
                 "income_eur": m_inc,
                 "net_spending_eur": m_sp,
                 "net_savings_eur": m_sav,
@@ -340,16 +350,32 @@ def compute_spending_analytics(
             if total_pos_spend > 0 and net_val > 0
             else 0.0
         )
-        kids = [
+        kids: list[dict[str, Any]] = [
             {
                 "id": ch["id"],
                 "name": ch["name"],
                 "net_spending_eur": ch["net_spending"].quantize(Decimal("0.01")),
                 "tx_count": len(ch["tx_ids"]),
+                "direct_only": False,
             }
             for ch in sorted(r["children"].values(), key=lambda x: (-x["net_spending"], x["name"]))
             if ch["net_spending"].quantize(Decimal("0.01")) != 0
         ]
+        # When a parent category has both subcategories AND transactions assigned directly to the
+        # parent itself, expose a "Direct / Other" child row so the listed subcategories always
+        # sum up to 100% of the parent category total.
+        direct_val = r["direct_net_spending"].quantize(Decimal("0.01"))
+        if kids and (direct_val != 0 or r["direct_tx_ids"]):
+            kids.append(
+                {
+                    "id": r["id"],
+                    "name": f"Direct / Other ({r['name']})",
+                    "net_spending_eur": direct_val,
+                    "tx_count": len(r["direct_tx_ids"]),
+                    "direct_only": True,
+                }
+            )
+            kids.sort(key=lambda x: (-x["net_spending_eur"], x["name"]))
         cats_out.append(
             {
                 "id": r["id"],

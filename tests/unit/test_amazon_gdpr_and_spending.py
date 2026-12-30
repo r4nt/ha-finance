@@ -429,3 +429,78 @@ def test_amazon_order_record_kv_roundtrip() -> None:
     assert restored.shipment_totals == [(date(2023, 5, 11), Decimal("29.98"))]
     assert len(restored.items) == 1
     assert restored.items[0].product_name == "Example Coffee Beans 1kg"
+
+
+def test_spending_parent_direct_other_child_rollup_and_exact_month_bounds() -> None:
+    """Parent category with both direct & child spend emits Direct/Other so children sum to 100%."""
+    cat_root = str(uuid4())
+    cat_sub = str(uuid4())
+    categories = [
+        {
+            "id": cat_root,
+            "slug": "groceries",
+            "name": "Groceries",
+            "parent_id": None,
+            "root_id": cat_root,
+            "root_name": "Groceries",
+            "root_slug": "groceries",
+            "depth": 0,
+        },
+        {
+            "id": cat_sub,
+            "slug": "groceries_super",
+            "name": "Supermarkets",
+            "parent_id": cat_root,
+            "root_id": cat_root,
+            "root_name": "Groceries",
+            "root_slug": "groceries",
+            "depth": 1,
+        },
+    ]
+    allocations = [
+        # Direct parent allocation in Feb 2026 (28 days)
+        {
+            "transaction_id": str(uuid4()),
+            "amount": Decimal("-120.50"),
+            "flow_type": "expense",
+            "category_id": cat_root,
+            "booked_at": date(2026, 2, 10),
+            "value_date": date(2026, 2, 10),
+            "currency": "EUR",
+        },
+        # Child allocation in Feb 2024 (leap year, 29 days)
+        {
+            "transaction_id": str(uuid4()),
+            "amount": Decimal("-300.00"),
+            "flow_type": "expense",
+            "category_id": cat_sub,
+            "booked_at": date(2024, 2, 15),
+            "value_date": date(2024, 2, 15),
+            "currency": "EUR",
+        },
+    ]
+
+    an = compute_spending_analytics(
+        categories=categories,
+        allocations=allocations,
+        unclassified=[],
+        filter_year=None,
+    )
+    assert len(an.categories) == 1
+    parent = an.categories[0]
+    assert parent["net_spending_eur"] == Decimal("420.50")
+    assert parent["tx_count"] == 2
+    assert len(parent["children"]) == 2
+    assert sum((ch["net_spending_eur"] for ch in parent["children"]), Decimal("0")) == Decimal(
+        "420.50"
+    )
+    by_direct = {ch["direct_only"]: ch for ch in parent["children"]}
+    assert by_direct[False]["name"] == "Supermarkets"
+    assert by_direct[False]["net_spending_eur"] == Decimal("300.00")
+    assert by_direct[True]["name"] == "Direct / Other (Groceries)"
+    assert by_direct[True]["id"] == cat_root
+    assert by_direct[True]["net_spending_eur"] == Decimal("120.50")
+
+    by_m = {m["month"]: (m["month_start"], m["month_end"]) for m in an.by_month}
+    assert by_m["2026-02"] == ("2026-02-01", "2026-02-28")
+    assert by_m["2024-02"] == ("2024-02-01", "2024-02-29")

@@ -847,7 +847,7 @@ def create_ingress_app(
     async def inspector_page(
         request: Request, msg: str | None = None, err: str | None = None
     ) -> HTMLResponse:
-        brokerage = await ingestor_repo.get_brokerage_inspector_data(limit=150)
+        brokerage = await ingestor_repo.get_brokerage_inspector_data(limit=5000)
         positions = brokerage.get("positions") or []
         fx_today = date.today()
         total_mv_eur = Decimal("0")
@@ -947,11 +947,15 @@ def create_ingress_app(
         q: str | None = None,
         account_id: str | None = None,
         trip_id: str | None = None,
+        category_id: str | None = None,
+        category_direct: str | None = None,
         flow_type: str | None = None,
         direction: str | None = None,
         classified: str | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
+        sort: str | None = None,
+        sort_dir: str | None = None,
         page_num: int = 1,
         msg: str | None = None,
         err: str | None = None,
@@ -971,7 +975,21 @@ def create_ingress_app(
                 parsed_trip = UUID(sel_trip)
             except ValueError:
                 sel_trip = ""
-        valid_flows = {"real", *{ft.value for ft in FlowType}}
+        parsed_cat: UUID | None = None
+        sel_cat = (category_id or "").strip()
+        sel_uncat = False
+        if sel_cat == "uncategorized":
+            sel_uncat = True
+        elif sel_cat:
+            try:
+                parsed_cat = UUID(sel_cat)
+            except ValueError:
+                sel_cat = ""
+        sel_cat_direct = bool(
+            parsed_cat is not None
+            and (category_direct or "").strip().lower() in {"1", "true", "yes"}
+        )
+        valid_flows = {"real", "spending", *{ft.value for ft in FlowType}}
         clean_flow = flow_type if flow_type in valid_flows else None
         clean_dir = direction if direction in {"in", "out"} else None
         clean_cls = classified if classified in {"yes", "no"} else None
@@ -988,17 +1006,34 @@ def create_ingress_app(
             except ValueError:
                 parsed_to = None
 
+        valid_sorts = {
+            "date",
+            "counterparty",
+            "account",
+            "category",
+            "receipts",
+            "amount",
+            "abs_amount",
+        }
+        clean_sort = sort if sort in valid_sorts else "date"
+        clean_sort_dir = sort_dir if sort_dir in {"asc", "desc"} else "desc"
+
         per_page = 50
         cur_page = max(1, page_num)
         res = await ingestor_repo.search_transactions(
             query=clean_q,
             account_id=parsed_acct,
             trip_id=parsed_trip,
+            category_id=parsed_cat,
+            category_direct=sel_cat_direct,
+            uncategorized=sel_uncat,
             flow_type=clean_flow,
             direction=clean_dir,
             classified=clean_cls,
             date_from=parsed_from,
             date_to=parsed_to,
+            sort_by=clean_sort,
+            sort_dir=clean_sort_dir,
             limit=per_page,
             offset=(cur_page - 1) * per_page,
         )
@@ -1019,14 +1054,19 @@ def create_ingress_app(
                 "currency_summary": res["currency_summary"],
                 "accounts": res["accounts"],
                 "trips": res["trips"],
+                "categories": res["categories"],
                 "q": clean_q or "",
                 "sel_acct": sel_acct,
                 "sel_trip": sel_trip,
+                "sel_cat": sel_cat,
+                "sel_cat_direct": sel_cat_direct,
                 "sel_flow": clean_flow or "",
                 "sel_dir": clean_dir or "",
                 "sel_cls": clean_cls or "",
                 "date_from": parsed_from.isoformat() if parsed_from else "",
                 "date_to": parsed_to.isoformat() if parsed_to else "",
+                "sort_by": clean_sort,
+                "sort_dir": clean_sort_dir,
                 "page_num": cur_page,
                 "total_pages": total_pages,
                 "per_page": per_page,

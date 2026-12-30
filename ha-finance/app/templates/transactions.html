@@ -10,9 +10,18 @@
 </div>
 
 {# Filter Bar #}
-{% set has_extra_filters = sel_acct or sel_trip or sel_flow or sel_dir or sel_cls or date_from or date_to %}
+{% set has_extra_filters = sel_acct or sel_trip or sel_cat or sel_flow or sel_dir or sel_cls or date_from or date_to %}
+{% set qs_filters = "q=" ~ (q|urlencode) ~ "&account_id=" ~ (sel_acct|urlencode) ~ "&trip_id=" ~ (sel_trip|urlencode) ~ "&category_id=" ~ (sel_cat|urlencode) ~ ("&category_direct=1" if sel_cat_direct else "") ~ "&flow_type=" ~ (sel_flow|urlencode) ~ "&direction=" ~ (sel_dir|urlencode) ~ "&classified=" ~ (sel_cls|urlencode) ~ "&date_from=" ~ (date_from|urlencode) ~ "&date_to=" ~ (date_to|urlencode) %}
+{% macro sort_th(col_key, label, default_dir='desc', extra_class='') %}
+  {% set is_active = (sort_by == col_key) %}
+  {% set aria = ('ascending' if sort_dir == 'asc' else 'descending') if is_active else 'none' %}
+  {% set next_dir = ('asc' if sort_dir == 'desc' else 'desc') if is_active else default_dir %}
+  <th class="sortable{% if extra_class %} {{ extra_class }}{% endif %}" aria-sort="{{ aria }}"><a class="th-sort-link" href="{{ base }}/transactions?{{ qs_filters }}&amp;sort={{ col_key }}&amp;sort_dir={{ next_dir }}&amp;page_num=1">{{ label }}</a></th>
+{% endmacro %}
 <div class="card" style="padding:0.95rem 1.15rem;">
   <form method="get" action="{{ base }}/transactions">
+    <input type="hidden" name="sort" value="{{ sort_by }}">
+    <input type="hidden" name="sort_dir" value="{{ sort_dir }}">
     <div style="display:flex; gap:0.55rem; align-items:center;">
       <input id="tx_q" name="q" type="search" value="{{ q }}" placeholder="Search counterparty, description, merchant..." aria-label="Search transactions" style="flex:1;">
       <button type="submit" class="btn-flat">Search</button>
@@ -43,11 +52,24 @@
           </select>
         </div>
         {% endif %}
+        {% if categories %}
+        <div class="field field-full">
+          <label for="tx_cat">Category{% if sel_cat_direct %} (Direct Only){% endif %}</label>
+          <select id="tx_cat" name="category_id" data-auto-submit>
+            <option value="">All categories</option>
+            <option value="uncategorized" {% if sel_cat == 'uncategorized' %}selected{% endif %}>Uncategorized Spend</option>
+            {% for c in categories %}
+              <option value="{{ c.id }}" {% if sel_cat == (c.id|string) %}selected{% endif %}>{{ c.full_path }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% endif %}
         <div class="field" style="max-width:210px;">
           <label for="tx_flow">Flow Type</label>
           <select id="tx_flow" name="flow_type" data-auto-submit>
             <option value="">All flows</option>
             <option value="real" {% if sel_flow == 'real' %}selected{% endif %}>Real Income &amp; Spending</option>
+            <option value="spending" {% if sel_flow == 'spending' %}selected{% endif %}>Net Spending (Exp + Fees + Refunds)</option>
             <option value="expense" {% if sel_flow == 'expense' %}selected{% endif %}>Expenses</option>
             <option value="income" {% if sel_flow == 'income' %}selected{% endif %}>Income</option>
             <option value="fee_tax" {% if sel_flow == 'fee_tax' %}selected{% endif %}>Fees &amp; Taxes</option>
@@ -151,18 +173,18 @@
 </div>
 {% endif %}
 
-{# Transactions Table (transforms into native mobile banking rows on <= 640px) #}
+{# Transactions Table (server-side sorted across all pages; mobile rows on <= 640px) #}
 <div class="card card-flush">
   <div class="table-wrap">
-    <table class="table-compact tx-mobile-list">
+    <table class="table-compact tx-mobile-list" data-no-sort>
       <thead>
         <tr>
-          <th>Date</th>
-          <th>Counterparty &amp; Description</th>
-          <th>Account</th>
-          <th>Category</th>
-          <th>Receipts</th>
-          <th class="num">Amount</th>
+          {{ sort_th('date', 'Date', 'desc') }}
+          {{ sort_th('counterparty', 'Counterparty & Description', 'asc') }}
+          {{ sort_th('account', 'Account', 'asc') }}
+          {{ sort_th('category', 'Category', 'asc') }}
+          {{ sort_th('receipts', 'Receipts', 'desc') }}
+          {{ sort_th('amount', 'Amount', 'asc' if sel_dir == 'out' else 'desc', 'num') }}
         </tr>
       </thead>
       <tbody>
@@ -224,7 +246,7 @@
   </div>
 
   {% if total_count > 0 %}
-  {% set qs_base = "q=" ~ (q|urlencode) ~ "&account_id=" ~ (sel_acct|urlencode) ~ "&trip_id=" ~ (sel_trip|urlencode) ~ "&flow_type=" ~ (sel_flow|urlencode) ~ "&direction=" ~ (sel_dir|urlencode) ~ "&classified=" ~ (sel_cls|urlencode) ~ "&date_from=" ~ (date_from|urlencode) ~ "&date_to=" ~ (date_to|urlencode) %}
+  {% set qs_base = qs_filters ~ "&sort=" ~ (sort_by|urlencode) ~ "&sort_dir=" ~ (sort_dir|urlencode) %}
   <div class="pagination">
     <span>
       Showing {{ ((page_num - 1) * per_page) + 1 }}–{{ [page_num * per_page, total_count] | min }} of {{ "{:,}".format(total_count) }}
