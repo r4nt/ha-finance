@@ -1044,6 +1044,45 @@ def build_static_match_plan(
                     _sample_entry(ot, reason=note, flow_type="transfer_internal")
                 )
 
+        # 1b. Credit-card replacement balance rollovers (e.g. comdirect 'UMBUCHUNG' moving an
+        # outgoing card's open balance onto the replacement card inside a merged card account)
+        _card_rollover_re = re.compile(
+            r"^\s*(?:umbuchung|saldo[üu]bertrag|kartenumbuchung)\s*$", re.I
+        )
+        for t in unclassified_txs:
+            tid = str(t["id"])
+            if tid in claimed_ids:
+                continue
+            acct = acct_by_id.get(str(t["account_id"]), {})
+            if acct.get("account_type") != "credit_card":
+                continue
+            desc = str(t.get("description") or "").strip()
+            cp = str(t.get("counterparty_name") or "").strip()
+            if _card_rollover_re.match(desc) and (not cp or _card_rollover_re.match(cp)):
+                claimed_ids.add(tid)
+                note = (
+                    f"Credit card internal balance rollover ({acct.get('alias') or 'credit_card'})"
+                )
+                plan.items.append(
+                    ClassifyItemInput(
+                        tx_id=UUID(tid),
+                        allocations=[
+                            AllocationInput(
+                                amount=Decimal(str(t["amount"])),
+                                flow_type=FlowType.TRANSFER_INTERNAL,
+                                counterparty_account_id=UUID(str(t["account_id"])),
+                                tags=["static_matcher", "card_rollover"],
+                                note=note,
+                            )
+                        ],
+                    )
+                )
+                plan.stage_counts["transfers"] += 1
+                if len(plan.samples_by_stage["transfers"]) < sample_limit:
+                    plan.samples_by_stage["transfers"].append(
+                        _sample_entry(t, reason=note, flow_type="transfer_internal")
+                    )
+
     # --- Stage 2: Bidirectional PayPal Pass-Through Bank/Card Deduplication ---
     if "paypal_passthrough" in stages and paypal_acct_ids:
         pp_by_key: dict[tuple[str, Decimal], list[dict[str, Any]]] = {}

@@ -1599,7 +1599,12 @@ class IngestorRepository:
                        tx.min_date,
                        tx.max_date,
                        COALESCE(src.ibans, ARRAY[]::text[]) AS source_ibans,
-                       COALESCE(src.card_last4s, ARRAY[]::text[]) AS source_card_last4s
+                       COALESCE(src.card_last4s, ARRAY[]::text[])
+                           || ARRAY(
+                               SELECT jsonb_array_elements_text(
+                                   COALESCE(a.metadata->'merged_card_last4s', '[]'::jsonb)
+                               )
+                           ) AS source_card_last4s
                 FROM finance.accounts a
                 LEFT JOIN (
                     SELECT account_id, COUNT(*) AS tx_count,

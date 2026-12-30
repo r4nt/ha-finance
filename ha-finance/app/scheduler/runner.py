@@ -332,6 +332,51 @@ class SyncOrchestrator:
             "links_created": links_created,
         }
 
+    async def rematch_stored_amazon_orders(self) -> dict[str, int]:
+        """Re-match cached Amazon GDPR orders from KV against unlinked Amazon transactions.
+
+        Fast (~30-50ms, strictly local SQLite + Postgres, zero network) so it can run
+        automatically during normal static rule application whenever new historical accounts
+        or recent transactions have arrived.
+        """
+        from app.evidence.amazon_gdpr import (
+            AmazonOrderRecord,
+            match_amazon_orders_to_transactions,
+        )
+
+        raw_payloads = self._evidence._kv.iter_items(source_type="amazon_order_csv")  # noqa: SLF001
+        if not raw_payloads:
+            return {"orders_checked": 0, "links_created": 0}
+
+        orders: list[AmazonOrderRecord] = []
+        alias_by_key: dict[str, str] = {}
+        for payload in raw_payloads:
+            rec = AmazonOrderRecord.from_kv_payload(payload)
+            if rec is not None:
+                orders.append(rec)
+                alias_by_key[f"amazon_csv:{rec.order_id}"] = (
+                    str(payload.get("account_alias") or "amazon_gdpr").strip()[:48] or "amazon_gdpr"
+                )
+        if not orders:
+            return {"orders_checked": 0, "links_created": 0}
+
+        amz_txs = await self._repo.get_all_amazon_transactions(limit=12000)
+        matched = match_amazon_orders_to_transactions(orders, amz_txs)
+
+        links_created = 0
+        for tx_id, ev_key, _match_kind in matched:
+            created = await self._repo.link_evidence(
+                transaction_id=tx_id,
+                evidence_key=ev_key,
+                source_account=alias_by_key.get(ev_key, "amazon_gdpr"),
+                match_method="deterministic",
+                evidence_date=None,
+            )
+            if created:
+                links_created += 1
+
+        return {"orders_checked": len(orders), "links_created": links_created}
+
     async def shutdown(self, *, timeout: float = 10.0) -> None:
         """Cancel and await any running background sync before DB pools are closed."""
         task = self._bg_task

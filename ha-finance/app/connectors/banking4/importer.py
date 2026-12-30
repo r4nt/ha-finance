@@ -402,19 +402,22 @@ def _amt2(val: Decimal) -> Decimal:
     return val.quantize(Decimal("0.01"))
 
 
+_CARD_ROLLOVER_RE = re.compile(r"^\s*(?:umbuchung|saldo[üu]bertrag|kartenumbuchung)\s*$", re.I)
+
+
 def is_b4_paypal_passthrough_leg(booking: Banking4Booking) -> bool:
     """Return True for synthetic Banking4 PayPal bank/card funding & FX conversion legs.
 
     Enable Banking's PayPal feed returns only the merchant purchase/refund rows; Banking4 also
-    stores offsetting '+Credit Card' / '+Bank Account (direct debit)' funding legs and
-    'To U.S. Dollar' / 'From Euro' FX conversion pairs. Excluding them prevents ~50% overlap
-    noise and avoids importing fake inflows that duplicate real bank/card debits.
+    stores offsetting '+Credit Card' / '+Bank Account (direct debit)' funding legs, negative
+    '-Credit Card' / '-Bank Account' refund payouts, and 'To U.S. Dollar' / 'From Euro' FX
+    conversion pairs. Excluding them prevents overlap noise and avoids fake transfer rows.
     """
     cp = (booking.counterparty_name or "").strip().lower()
     purp = (booking.purpose or "").strip().lower()
     btxt = (booking.booking_text or "").strip().lower()
     label = cp or purp
-    if booking.amount > 0 and (
+    if (
         label in _PAYPAL_FUNDING_LABELS
         or purp in _PAYPAL_FUNDING_LABELS
         or btxt in _PAYPAL_FUNDING_LABELS
@@ -537,7 +540,19 @@ def analyze_account_overlap(
         for i, b in enumerate(booked)
         if b.booking_date is not None and ov_start <= b.booking_date <= ov_end
     ]
-    db_ov_indices = [j for j, tx in enumerate(existing_txs) if ov_start <= tx.booked_date <= ov_end]
+    db_ov_indices = [
+        j
+        for j, tx in enumerate(existing_txs)
+        if ov_start <= tx.booked_date <= ov_end
+        and not (
+            b4_account.kind_name == "credit_card"
+            and _CARD_ROLLOVER_RE.match(tx.description.strip())
+            and (
+                not tx.counterparty_name.strip()
+                or _CARD_ROLLOVER_RE.match(tx.counterparty_name.strip())
+            )
+        )
+    ]
 
     analysis.overlap_b4_count = len(b4_ov_indices)
     analysis.overlap_db_count = len(db_ov_indices)

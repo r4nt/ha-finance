@@ -662,13 +662,26 @@ class EnableBankingConnector:
                 atype = AccountType(str(acct.get("account_type") or "checking"))
             except ValueError:
                 atype = AccountType.CHECKING
+            raw_alias = str(acct.get("alias") or sess.get("aspsp_name") or "Account")
+            # Normalize legacy cached screaming-snake-case aliases (e.g. PAYPAL_PREMIER_ACCOUNT)
+            if "_" in raw_alias and re.search(r"\b[A-Z]{2,}_[A-Z_]{2,}\b", raw_alias):
+                aspsp_low = str(sess.get("aspsp_name") or "").strip().lower()
+                cleaned = re.sub(r"\s*\(XXX\)\s*$", "", raw_alias).strip()
+
+                def _clean_code(match: re.Match[str], bank: str = aspsp_low) -> str:
+                    return " ".join(
+                        w.title() for w in match.group(1).split("_") if w and w.lower() != bank
+                    )
+
+                cleaned = re.sub(r"\b([A-Z]{2,}(?:_[A-Z0-9]+)+)\b", _clean_code, cleaned)
+                raw_alias = re.sub(r"\s+", " ", cleaned).strip() or raw_alias
             accounts.append(
                 CanonicalAccount(
                     provider=self.provider_name,
                     institution_name=str(sess.get("aspsp_name") or "Enable Banking"),
                     institution_country=str(sess.get("aspsp_country") or "DE")[:2],
                     external_id=f"eb:{acct['uid']}",
-                    alias=str(acct.get("alias") or sess.get("aspsp_name") or "Account"),
+                    alias=raw_alias[:120],
                     account_type=atype,
                     currency=str(acct.get("currency") or "EUR").upper()[:3],
                     iban=str(acct.get("iban") or "") or None,

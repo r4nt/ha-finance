@@ -1374,6 +1374,10 @@ def create_ingress_app(
         if mode == "preview":
             suffix = "&overwrite_agent=1" if ow_flag else ""
             return ingress_redirect(request, f"/rules?preview=1{suffix}")
+        amz_links_created = 0
+        if "amazon_evidence" in stages and orchestrator is not None:
+            amz_res = await orchestrator.rematch_stored_amazon_orders()
+            amz_links_created = int(amz_res.get("links_created") or 0)
         with contextlib.suppress(FxRateError):
             await active_fx_store.ensure_loaded("USD", max_needed_date=date.today())
         res = await ingestor_repo.run_static_matcher_ui(
@@ -1395,7 +1399,19 @@ def create_ingress_app(
             ),
         )
         matched = int(res["matched_transactions"])
+        amz_prefix = (
+            f"Linked {amz_links_created} stored Amazon order(s); " if amz_links_created else ""
+        )
         if matched == 0:
+            if amz_links_created:
+                return ingress_redirect(
+                    request,
+                    "/rules",
+                    msg=(
+                        f"Linked {amz_links_created} stored Amazon order(s) to unlinked "
+                        "transactions (0 new transactions classified)."
+                    ),
+                )
             return ingress_redirect(
                 request, "/rules", msg="Static matcher ran: 0 new transactions matched."
             )
@@ -1407,8 +1423,8 @@ def create_ingress_app(
             request,
             "/rules",
             msg=(
-                f"Classified {matched} transaction(s) deterministically ({detail}{ow_msg}). "
-                f"Rollback anytime on Agent & Audit."
+                f"{amz_prefix}Classified {matched} transaction(s) deterministically "
+                f"({detail}{ow_msg}). Rollback anytime on Agent & Audit."
             ),
         )
 

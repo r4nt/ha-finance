@@ -1038,6 +1038,41 @@ th {
   white-space: nowrap;
 }
 
+th.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+th.sortable:hover,
+th.sortable:focus-visible {
+  color: var(--text);
+  background: var(--bg-hover);
+  outline: none;
+}
+
+th.sortable::after {
+  content: " ↕";
+  opacity: 0.35;
+  font-size: 0.68rem;
+  margin-left: 0.15rem;
+}
+
+th.sortable[aria-sort="ascending"],
+th.sortable[aria-sort="descending"] {
+  color: var(--accent);
+}
+
+th.sortable[aria-sort="ascending"]::after {
+  content: " ▲";
+  opacity: 1;
+}
+
+th.sortable[aria-sort="descending"]::after {
+  content: " ▼";
+  opacity: 1;
+}
+
 tbody tr {
   transition: background 0.1s ease;
 }

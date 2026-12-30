@@ -7,6 +7,7 @@ deterministic static matcher and AI agents over MCP/REST can cross-check and spl
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import re
@@ -132,6 +133,65 @@ class AmazonOrderRecord:
             "items": [it.to_dict() for it in self.items],
             "fetched_at": datetime.now(UTC).isoformat(),
         }
+
+    @classmethod
+    def from_kv_payload(cls, payload: dict[str, Any]) -> AmazonOrderRecord | None:
+        """Reconstruct an AmazonOrderRecord from a stored EvidenceKVStore payload."""
+        order_id = str(payload.get("order_id") or "").strip().upper()
+        raw_date = str(payload.get("date") or "").strip()
+        if not order_id or not raw_date:
+            return None
+        try:
+            order_dt = date.fromisoformat(raw_date[:10])
+        except ValueError:
+            return None
+        ccy = str(payload.get("currency") or "EUR").strip().upper()[:3] or "EUR"
+        items: list[AmazonOrderItem] = []
+        raw_items = payload.get("items")
+        if isinstance(raw_items, list):
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                ship_dt: date | None = None
+                if it.get("ship_date"):
+                    try:
+                        ship_dt = date.fromisoformat(str(it["ship_date"])[:10])
+                    except ValueError:
+                        ship_dt = None
+                try:
+                    owed = Decimal(str(it.get("total_owed") or "0")).quantize(Decimal("0.01"))
+                except InvalidOperation:
+                    owed = Decimal("0.00")
+                upx: Decimal | None = None
+                if it.get("unit_price") is not None:
+                    try:
+                        upx = Decimal(str(it["unit_price"])).quantize(Decimal("0.01"))
+                    except InvalidOperation:
+                        upx = None
+                items.append(
+                    AmazonOrderItem(
+                        product_name=str(it.get("product_name") or "").strip(),
+                        quantity=max(1, int(it.get("quantity") or 1)),
+                        unit_price=upx,
+                        total_owed=owed,
+                        asin=str(it.get("asin") or "").strip(),
+                        ship_date=ship_dt,
+                        currency=str(it.get("currency") or ccy).strip().upper()[:3] or ccy,
+                    )
+                )
+        rec = cls(
+            order_id=order_id,
+            order_date=order_dt,
+            currency=ccy,
+            website=str(payload.get("from") or ""),
+            source_file=str(payload.get("source_file") or ""),
+            items=items,
+        )
+        rec.finalize()
+        if not items and payload.get("total_owed") is not None:
+            with contextlib.suppress(InvalidOperation):
+                rec.total_owed = Decimal(str(payload["total_owed"])).quantize(Decimal("0.01"))
+        return rec
 
 
 def _parse_money(raw: str | None) -> Decimal | None:

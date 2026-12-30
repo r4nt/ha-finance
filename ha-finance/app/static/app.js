@@ -172,13 +172,13 @@
       if (!table) return;
       const tbody = table.querySelector("tbody");
       if (!tbody) return;
-      const rows = Array.from(tbody.querySelectorAll("tr[data-search]"));
       const countEl = document.querySelector(`[data-filter-count="${tableId}"]`);
       const moreBtn = document.querySelector(`[data-filter-more="${tableId}"]`);
       const pageSize = parseInt(table.getAttribute("data-page-size") || "50", 10);
       let visibleLimit = pageSize;
 
       function render() {
+        const rows = Array.from(tbody.querySelectorAll("tr[data-search]"));
         const q = (input.value || "").trim().toLowerCase();
         const terms = q ? q.split(/\s+/).filter(Boolean) : [];
         let matched = 0;
@@ -214,6 +214,7 @@
       }
 
       input.addEventListener("input", render);
+      table.addEventListener("table-sorted", render);
       if (moreBtn) {
         moreBtn.addEventListener("click", () => {
           visibleLimit += pageSize;
@@ -295,6 +296,149 @@
         if (!form) return;
         preserveTabHash(form);
         form.submit();
+      });
+    });
+
+    /* 11. Universal Click-to-Sort on All Flat Tables */
+    const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?/;
+    const NUM_CLEAN_RE = /^([+\-\u2212])?\s*[€$£]?\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:%|€|\$|£|EUR|USD|CHF|GBP|KiB|MiB|sh|txs?|d|days?|yrs?)?$/i;
+
+    function primaryCellText(td) {
+      if (td.hasAttribute("data-sort-value")) {
+        return (td.getAttribute("data-sort-value") || "").trim();
+      }
+      // Clone without nested <details> tables/lists so primary cell value parses cleanly
+      let text = "";
+      if (td.querySelector("details")) {
+        const clone = td.cloneNode(true);
+        clone.querySelectorAll("details").forEach((d) => d.remove());
+        text = clone.textContent || "";
+      } else {
+        text = td.textContent || "";
+      }
+      // Use first non-empty line when a cell stacks primary value + secondary muted subtitle
+      const lines = text
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return (lines[0] || "").replace(/\s+/g, " ").trim();
+    }
+
+    function parseSortKey(td) {
+      const raw = primaryCellText(td);
+      if (!raw || raw === "—" || raw === "-" || raw === "N/A") {
+        return { kind: "empty", v: 0 };
+      }
+      const dm = raw.match(ISO_DATE_RE);
+      if (dm) {
+        return { kind: "date", v: dm[0].replace("T", " ") };
+      }
+      // Normalize Unicode minus & strip leading currency before sign (e.g. "+€1,234.56" -> "+1,234.56")
+      const norm = raw
+        .replace(/\u2212/g, "-")
+        .replace(/^([+\-])\s*[€$£]\s*/, "$1")
+        .replace(/^[€$£]\s*/, "")
+        .trim();
+      const nm = norm.match(NUM_CLEAN_RE);
+      if (nm) {
+        const sign = nm[1] === "-" ? -1 : 1;
+        const val = parseFloat(nm[2].replace(/,/g, ""));
+        if (!Number.isNaN(val)) {
+          return { kind: "num", v: sign * val };
+        }
+      }
+      return { kind: "str", v: raw.toLowerCase() };
+    }
+
+    document.querySelectorAll("table:not([data-no-sort])").forEach((table) => {
+      const thead = table.tHead;
+      const tbody = table.tBodies && table.tBodies[0];
+      if (!thead || !tbody) return;
+      const headerRow = thead.rows[thead.rows.length - 1];
+      if (!headerRow) return;
+      const ths = Array.from(headerRow.cells);
+      if (!ths.length) return;
+
+      const bodyRows = Array.from(tbody.rows);
+      if (bodyRows.length < 2) return;
+      if (bodyRows.some((r) => r.cells.length === 1 && r.cells[0].colSpan > 1)) return;
+
+      ths.forEach((th, colIdx) => {
+        const label = (th.textContent || "").trim().toLowerCase();
+        if (!label || label === "actions" || label === "report" || th.hasAttribute("data-no-sort")) {
+          return;
+        }
+        th.classList.add("sortable");
+        th.setAttribute("aria-sort", "none");
+        th.setAttribute("tabindex", "0");
+
+        function doSort() {
+          const allRows = Array.from(tbody.rows);
+          const pinnedBottom = allRows.filter((r) => r.classList.contains("row-total"));
+          const sortable = allRows.filter((r) => !r.classList.contains("row-total"));
+          if (sortable.length < 2) return;
+
+          const keyed = sortable.map((row, idx) => ({
+            row,
+            idx,
+            key: row.cells[colIdx] ? parseSortKey(row.cells[colIdx]) : { kind: "empty", v: 0 },
+          }));
+
+          const nonEmpty = keyed.filter((k) => k.key.kind !== "empty");
+          const isNumericOrDate =
+            th.classList.contains("num") ||
+            (nonEmpty.length > 0 &&
+              nonEmpty.every((k) => k.key.kind === "num" || k.key.kind === "date"));
+
+          const current = th.getAttribute("aria-sort");
+          let nextDir;
+          if (current === "none" || !current) {
+            nextDir = isNumericOrDate ? "descending" : "ascending";
+          } else {
+            nextDir = current === "ascending" ? "descending" : "ascending";
+          }
+          const mult = nextDir === "ascending" ? 1 : -1;
+
+          ths.forEach((other) => {
+            if (other.classList.contains("sortable")) {
+              other.setAttribute("aria-sort", other === th ? nextDir : "none");
+            }
+          });
+
+          keyed.sort((a, b) => {
+            const ka = a.key;
+            const kb = b.key;
+            if (ka.kind === "empty" && kb.kind === "empty") return a.idx - b.idx;
+            if (ka.kind === "empty") return 1;
+            if (kb.kind === "empty") return -1;
+            let cmp = 0;
+            if (ka.kind === "num" && kb.kind === "num") {
+              cmp = ka.v - kb.v;
+            } else if (ka.kind === "date" && kb.kind === "date") {
+              cmp = ka.v < kb.v ? -1 : ka.v > kb.v ? 1 : 0;
+            } else {
+              cmp = String(ka.v).localeCompare(String(kb.v), undefined, {
+                numeric: true,
+                sensitivity: "base",
+              });
+            }
+            return cmp !== 0 ? cmp * mult : a.idx - b.idx;
+          });
+
+          const frag = document.createDocumentFragment();
+          keyed.forEach((item) => frag.appendChild(item.row));
+          pinnedBottom.forEach((r) => frag.appendChild(r));
+          tbody.appendChild(frag);
+          table.dispatchEvent(new CustomEvent("table-sorted"));
+        }
+
+        th.addEventListener("click", doSort);
+        th.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            doSort();
+          }
+        });
       });
     });
   });

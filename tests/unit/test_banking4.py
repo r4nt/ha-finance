@@ -680,7 +680,42 @@ def test_banking4_iban_blz_institution_resolution_and_alias_suggestions() -> Non
         )
 
     assert is_b4_paypal_passthrough_leg(_pp_bk("44.48", "Credit Card")) is True
+    assert is_b4_paypal_passthrough_leg(_pp_bk("-39.99", "Credit Card")) is True
     assert is_b4_paypal_passthrough_leg(_pp_bk("21.67", "Bank Account (direct debit)")) is True
+    assert is_b4_paypal_passthrough_leg(_pp_bk("-191.25", "Bank Account")) is True
     assert is_b4_paypal_passthrough_leg(_pp_bk("-21.67", "To U.S. Dollar")) is True
     assert is_b4_paypal_passthrough_leg(_pp_bk("25.00", "Example Refund Merchant")) is False
     assert is_b4_paypal_passthrough_leg(_pp_bk("-44.48", "Example Shop GmbH")) is False
+
+    # Credit-card internal replacement UMBUCHUNG in DB does not pollute overlap check
+    card_ov = analyze_account_overlap(
+        vault_guid="guid-1",
+        b4_account=cd_card,
+        b4_bookings=[_pp_bk("-42.49", "Example Box")],
+        target_account_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        target_label="comdirect Visa-Karte 9184",
+        match_reason="IBAN/card last-4 (9184) match",
+        existing_txs=[
+            ExistingTxView(
+                date(2024, 1, 2),
+                date(2024, 1, 2),
+                Decimal("-42.49"),
+                "EUR",
+                "Example Box",
+                "Example Box",
+                "cd:1",
+            ),
+            ExistingTxView(
+                date(2024, 1, 2),
+                date(2024, 1, 2),
+                Decimal("-340.44"),
+                "EUR",
+                "UMBUCHUNG",
+                "UMBUCHUNG",
+                "cd:rollover",
+            ),
+        ],
+    )
+    assert card_ov.status == "verified_exact"
+    assert card_ov.overlap_matched_count == 1
+    assert card_ov.overlap_db_only == []

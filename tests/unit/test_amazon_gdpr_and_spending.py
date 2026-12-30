@@ -395,3 +395,37 @@ def test_spending_analytics_excludes_transfers_and_ranks_biggest_unclassified() 
         "Small Shop",
     ]
     assert len(an.unclassified_by_year) == 2
+
+
+def test_amazon_order_record_kv_roundtrip() -> None:
+    from app.evidence.amazon_gdpr import AmazonOrderItem, AmazonOrderRecord
+
+    orig = AmazonOrderRecord(
+        order_id="304-1111111-2222222",
+        order_date=date(2023, 5, 10),
+        currency="EUR",
+        website="Amazon.de",
+        source_file="Order History.csv",
+        items=[
+            AmazonOrderItem(
+                product_name="Example Coffee Beans 1kg",
+                quantity=2,
+                unit_price=Decimal("14.99"),
+                total_owed=Decimal("29.98"),
+                asin="B000000001",
+                ship_date=date(2023, 5, 11),
+                currency="EUR",
+            )
+        ],
+    )
+    orig.finalize()
+    payload = orig.to_kv_payload(account_alias="amazon_main")
+    restored = AmazonOrderRecord.from_kv_payload(payload)
+    assert restored is not None
+    assert restored.order_id == orig.order_id
+    assert restored.order_date == orig.order_date
+    assert restored.total_owed == Decimal("29.98")
+    assert restored.ship_dates == [date(2023, 5, 11)]
+    assert restored.shipment_totals == [(date(2023, 5, 11), Decimal("29.98"))]
+    assert len(restored.items) == 1
+    assert restored.items[0].product_name == "Example Coffee Beans 1kg"
