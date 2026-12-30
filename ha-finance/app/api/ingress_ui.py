@@ -1287,6 +1287,7 @@ def create_ingress_app(
                 fx_lookup=active_fx_store.lookup_rate,
                 evidence_lookup=_lookup_all_evidence,
             )
+        gmail_backfill = orchestrator.get_gmail_backfill_status()
         return templates.TemplateResponse(
             request,
             "rules.html",
@@ -1303,7 +1304,9 @@ def create_ingress_app(
                 "new_receipt_review_count": new_receipt_review_count,
                 "sel_overwrite_agent": sel_overwrite_agent,
                 "bg_job": orchestrator.get_background_job_status(),
-                "auto_refresh": orchestrator.is_sync_running,
+                "gmail_backfill": gmail_backfill,
+                "auto_refresh": orchestrator.is_sync_running
+                or bool(gmail_backfill.get("running_now")),
                 "dry_run_report": dry_run_report,
                 "flow_types": [ft.value for ft in FlowType],
                 "msg": clean_banner(msg),
@@ -1341,6 +1344,59 @@ def create_ingress_app(
                 "Started paced Gmail Amazon receipt backfill (Order IDs + card date/amount) "
                 "in the background. Refresh Preview Matches shortly."
             ),
+        )
+
+    @app.post("/rules/gmail-backfill/toggle")
+    async def toggle_gmail_backfill_route(
+        request: Request, enable: str = Form(default="1")
+    ) -> RedirectResponse:
+        want = enable.strip().lower() in {"1", "true", "yes", "on"}
+        if want and not orchestrator.get_gmail_backfill_status()["has_gmail"]:
+            return ingress_redirect(
+                request,
+                "/rules",
+                err="Connect a Gmail account on Connections first before enabling backfill.",
+            )
+        orchestrator.set_gmail_backfill_enabled(want)
+        msg_txt = (
+            "Continuous Gmail receipt backfill enabled — sweeping recurring merchants first, "
+            "then walking backwards through time."
+            if want
+            else "Continuous Gmail receipt backfill paused (progress & cursor saved)."
+        )
+        return ingress_redirect(request, "/rules", msg=msg_txt)
+
+    @app.post("/rules/gmail-backfill/step")
+    async def step_gmail_backfill_route(request: Request) -> RedirectResponse:
+        if not orchestrator.get_gmail_backfill_status()["has_gmail"]:
+            return ingress_redirect(
+                request,
+                "/rules",
+                err="Connect a Gmail account on Connections first.",
+            )
+        started = orchestrator.start_background_job(orchestrator.run_gmail_backfill_step)
+        if not started:
+            return ingress_redirect(
+                request,
+                "/rules",
+                err="Another sync or backfill job is already running. Please wait a moment.",
+            )
+        return ingress_redirect(
+            request,
+            "/rules",
+            msg=(
+                "Started 1 paced Gmail backfill batch (local KV rematch + recurring merchant bulk "
+                "sweep / backwards scan). Page will auto-refresh."
+            ),
+        )
+
+    @app.post("/rules/gmail-backfill/reset")
+    async def reset_gmail_backfill_route(request: Request) -> RedirectResponse:
+        orchestrator.reset_gmail_backfill()
+        return ingress_redirect(
+            request,
+            "/rules",
+            msg="Reset Gmail backfill scan cursor (cached Gmail emails preserved).",
         )
 
     @app.post("/rules/import-amazon-csv")
@@ -1419,7 +1475,7 @@ def create_ingress_app(
         ow_flag = bool(overwrite_agent)
         if mode == "preview":
             suffix = "&overwrite_agent=1" if ow_flag else ""
-            return ingress_redirect(request, f"/rules?preview=1{suffix}")
+            return ingress_redirect(request, f"/rules?preview=1{suffix}#dry-run-preview")
         amz_links_created = 0
         if "amazon_evidence" in stages and orchestrator is not None:
             amz_res = await orchestrator.rematch_stored_amazon_orders()
@@ -1601,14 +1657,20 @@ def create_ingress_app(
         )
 
     @app.get("/inspector/tx/{tx_id}", response_class=HTMLResponse)
-    async def inspector_tx_evidence(request: Request, tx_id: UUID) -> HTMLResponse:
+    async def inspector_tx_evidence(
+        request: Request,
+        tx_id: UUID,
+        msg: str | None = None,
+        err: str | None = None,
+    ) -> HTMLResponse:
         tx = await ingestor_repo.get_transaction_evidence_keys(tx_id)
         if tx is None:
             raise HTTPException(status_code=404, detail="Transaction not found")
         gmail_keys = [k for k in tx["evidence_keys"] if k.startswith("gmail:")]
         amz_keys = [k for k in tx["evidence_keys"] if k.startswith("amazon_csv:")]
-        raw_items = kv_store.get_many(gmail_keys, source_type="gmail_receipt") + kv_store.get_many(
-            amz_keys, source_type="amazon_order_csv"
+        # Show structured Amazon GDPR CSV summaries first, above Gmail shipping/delivery emails
+        raw_items = kv_store.get_many(amz_keys, source_type="amazon_order_csv") + kv_store.get_many(
+            gmail_keys, source_type="gmail_receipt"
         )
         evidence_items = []
         for item in raw_items:
@@ -1627,7 +1689,39 @@ def create_ingress_app(
                 "page": "inspector",
                 "tx": tx,
                 "evidence_items": evidence_items,
+                "has_gmail": bool(orchestrator.get_gmail_backfill_status()["has_gmail"]),
+                "msg": clean_banner(msg),
+                "err": clean_banner(err),
             },
+        )
+
+    @app.post("/inspector/tx/{tx_id}/search-gmail")
+    async def search_single_tx_gmail_route(request: Request, tx_id: UUID) -> RedirectResponse:
+        try:
+            res = await orchestrator.search_gmail_for_single_tx(tx_id)
+        except Exception as exc:
+            return ingress_redirect(
+                request, f"/inspector/tx/{tx_id}", err=f"Gmail search failed: {exc}"
+            )
+        if res["linked"] > 0:
+            return ingress_redirect(
+                request,
+                f"/inspector/tx/{tx_id}",
+                msg=f"Found and linked {res['linked']} new Gmail receipt(s).",
+            )
+        if res["found"] > 0:
+            return ingress_redirect(
+                request,
+                f"/inspector/tx/{tx_id}",
+                msg=f"Found {res['found']} matching Gmail email(s) (already linked).",
+            )
+        return ingress_redirect(
+            request,
+            f"/inspector/tx/{tx_id}",
+            msg=(
+                "Searched connected Gmail account(s): no matching receipt found "
+                "for this date & amount."
+            ),
         )
 
     async def _render_agent_admin(

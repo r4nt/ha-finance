@@ -224,7 +224,7 @@
             {% if t.evidence_count > 0 %}
               <a class="pill pill-ok" href="{{ base }}/inspector/tx/{{ t.id }}">{{ t.evidence_count }} receipt{% if t.evidence_count != 1 %}s{% endif %}</a>
             {% else %}
-              <span class="muted">—</span>
+              <a class="muted" href="{{ base }}/inspector/tx/{{ t.id }}" title="Inspect &amp; search Gmail receipt" style="text-decoration:none;">—</a>
             {% endif %}
           </td>
           <td class="num tx-col-amount">

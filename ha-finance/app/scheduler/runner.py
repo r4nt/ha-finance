@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 _MAX_AUTO_GMAIL_MATCHES_PER_RUN = 500
 _MAX_LOOKBACK_DAYS = 3650
 _INITIAL_BACKFILL_DAYS = 3650
+_GMAIL_BACKFILL_META_KEY = "gmail_continuous_backfill"
 
 
 class SyncOrchestrator:
@@ -58,11 +59,222 @@ class SyncOrchestrator:
         self._ha = ha_client
         self._quotes = quote_service or MarketQuoteService()
         self._lock = asyncio.Lock()
+        self._gmail_bf_lock = asyncio.Lock()
+        self._gmail_bf_wake = asyncio.Event()
         self._bg_task: asyncio.Task[None] | None = None
         self._bg_job_status: dict[str, Any] | None = None
 
     def get_background_job_status(self) -> dict[str, Any] | None:
         return dict(self._bg_job_status) if self._bg_job_status is not None else None
+
+    def get_gmail_backfill_status(self) -> dict[str, Any]:
+        """Return persisted + live continuous backwards Gmail backfill status."""
+        kv = self._evidence.kv_store
+        state = kv.get_meta(_GMAIL_BACKFILL_META_KEY) or {}
+        checked_count = len(kv.get_checked_tx_ids())
+        gmail_cached = len(kv.list_keys(source_type="gmail_receipt"))
+        has_gmail = bool(self._gmail.list_account_aliases())
+        return {
+            "enabled": bool(state.get("enabled", False)),
+            "running_now": self._gmail_bf_lock.locked(),
+            "has_gmail": has_gmail,
+            "phase": str(state.get("phase") or ("idle" if has_gmail else "no_gmail")),
+            "cursor_date": state.get("cursor_date"),
+            "checked_count": checked_count,
+            "remaining_merchants": int(state.get("remaining_merchants") or 0),
+            "remaining_txs": state.get("remaining_txs"),
+            "merchants_done_count": len(state.get("done_merchants") or []),
+            "last_merchants": list(state.get("last_merchants") or []),
+            "total_links_created": int(state.get("total_links_created") or 0),
+            "total_emails_cached": gmail_cached,
+            "last_run_at": state.get("last_run_at"),
+            "status_message": str(
+                state.get("status_message")
+                or (
+                    "Off — enable to continuously sweep recurring merchants first, "
+                    "then walk backwards through time."
+                )
+            ),
+        }
+
+    def set_gmail_backfill_enabled(self, enabled: bool) -> dict[str, Any]:
+        kv = self._evidence.kv_store
+        state = kv.get_meta(_GMAIL_BACKFILL_META_KEY) or {}
+        state["enabled"] = bool(enabled)
+        if enabled:
+            state["paused_until"] = None
+            state["status_message"] = (
+                "Enabled — starting recurring merchant bulk sweep + backwards scan..."
+            )
+        else:
+            state["status_message"] = "Paused by user — progress and cursor saved."
+        kv.set_meta(_GMAIL_BACKFILL_META_KEY, state)
+        if enabled:
+            self._gmail_bf_wake.set()
+        return self.get_gmail_backfill_status()
+
+    def reset_gmail_backfill(self) -> dict[str, Any]:
+        kv = self._evidence.kv_store
+        cleared = kv.clear_checked_txs()
+        state = kv.get_meta(_GMAIL_BACKFILL_META_KEY) or {}
+        state["done_merchants"] = []
+        state["cursor_date"] = None
+        state["phase"] = "idle"
+        state["paused_until"] = None
+        state["remaining_merchants"] = 0
+        state["remaining_txs"] = None
+        state["last_merchants"] = []
+        state["status_message"] = (
+            f"Reset scan cursor ({cleared} checked tx markers cleared). "
+            "Cached Gmail emails are preserved."
+        )
+        kv.set_meta(_GMAIL_BACKFILL_META_KEY, state)
+        if state.get("enabled"):
+            self._gmail_bf_wake.set()
+        return self.get_gmail_backfill_status()
+
+    async def run_gmail_backfill_step(
+        self,
+        *,
+        max_merchants: int = 4,
+        max_single_txs: int = 18,
+    ) -> dict[str, Any]:
+        """Run one polite, resumable step of continuous Gmail backfill (local KV + bulk + sweep)."""
+        if not self._gmail.list_account_aliases():
+            return self.get_gmail_backfill_status()
+        async with self._gmail_bf_lock:
+            kv = self._evidence.kv_store
+            state = kv.get_meta(_GMAIL_BACKFILL_META_KEY) or {}
+            started_iso = datetime.now(UTC).isoformat()
+            state["status_message"] = (
+                "Running Gmail backfill batch (local KV + recurring merchants)…"
+            )
+            kv.set_meta(_GMAIL_BACKFILL_META_KEY, state)
+            self._bg_job_status = {
+                "job": "gmail_backfill",
+                "state": "running",
+                "started_at": started_iso,
+                "message": "Running Gmail backfill batch (local KV rematch + recurring merchants)…",
+            }
+            try:
+                done_merchants = set(state.get("done_merchants") or [])
+                unlinked = await self._repo.get_unlinked_txs_for_gmail_backfill(limit=25000)
+
+                step_links_created = 0
+
+                async def _persist_links(
+                    links: list[tuple[UUID, str, str, date | None]],
+                ) -> None:
+                    nonlocal step_links_created
+                    for tx_id, ev_key, alias, ev_date in links:
+                        if await self._repo.link_evidence(
+                            transaction_id=tx_id,
+                            evidence_key=ev_key,
+                            source_account=alias,
+                            match_method="deterministic",
+                            evidence_date=ev_date,
+                        ):
+                            step_links_created += 1
+
+                res = await self._evidence.run_continuous_backfill_step(
+                    unlinked,
+                    done_merchants=done_merchants,
+                    max_merchants=max_merchants,
+                    max_single_txs=max_single_txs,
+                    on_links=_persist_links,
+                )
+            except Exception as exc:
+                state["status_message"] = f"Backfill error ({type(exc).__name__}): {exc}"
+                kv.set_meta(_GMAIL_BACKFILL_META_KEY, state)
+                self._bg_job_status = {
+                    "job": "gmail_backfill",
+                    "state": "error",
+                    "started_at": started_iso,
+                    "finished_at": datetime.now(UTC).isoformat(),
+                    "message": state["status_message"],
+                }
+                raise
+
+            now_iso = datetime.now(UTC).isoformat()
+            state["done_merchants"] = sorted(done_merchants)
+            state["phase"] = res["phase"]
+            if res["cursor_date"]:
+                state["cursor_date"] = res["cursor_date"]
+            state["remaining_merchants"] = res["remaining_merchants"]
+            state["remaining_txs"] = res["remaining_txs"]
+            state["last_merchants"] = res["merchants_swept"]
+            state["total_links_created"] = (
+                int(state.get("total_links_created") or 0) + step_links_created
+            )
+            state["last_run_at"] = now_iso
+
+            if res["rate_limited"]:
+                pause_at = (datetime.now(UTC) + timedelta(minutes=15)).isoformat()
+                state["paused_until"] = pause_at
+                state["status_message"] = (
+                    "Gmail rate limit hit — backing off 15 min before resuming automatically."
+                )
+            elif res["phase"] == "completed":
+                state["paused_until"] = None
+                state["status_message"] = (
+                    f"Completed — all eligible historical transactions scanned "
+                    f"(+{step_links_created} linked this step, "
+                    f"{state['total_links_created']} total)."
+                )
+            elif res["merchants_swept"]:
+                state["paused_until"] = None
+                swept_str = ", ".join(res["merchants_swept"][:4])
+                state["status_message"] = (
+                    f"Phase 1 (Merchant Bulk): swept {swept_str} "
+                    f"(+{step_links_created} linked, {res['remaining_merchants']} recurring "
+                    f"merchants & {res['remaining_txs']} txs left)."
+                )
+            else:
+                state["paused_until"] = None
+                cur_str = f" (at {state['cursor_date']})" if state.get("cursor_date") else ""
+                state["status_message"] = (
+                    f"Phase 2 (Backwards Sweep{cur_str}): checked {res['single_txs_checked']} txs, "
+                    f"+{step_links_created} linked, {res['remaining_txs']} eligible txs left."
+                )
+            kv.set_meta(_GMAIL_BACKFILL_META_KEY, state)
+            self._bg_job_status = {
+                "job": "gmail_backfill",
+                "state": "done",
+                "started_at": started_iso,
+                "finished_at": now_iso,
+                "message": state["status_message"],
+            }
+            return {**self.get_gmail_backfill_status(), "step": res}
+
+    async def search_gmail_for_single_tx(self, tx_id: UUID) -> dict[str, Any]:
+        """On-demand 1-click Gmail receipt search for a single transaction from the UI."""
+        if not self._gmail.list_account_aliases():
+            raise RuntimeError("No Gmail account connected. Connect Gmail on Connections first.")
+        tx = await self._repo.get_transaction_for_gmail_search(tx_id)
+        if tx is None:
+            raise LookupError("Transaction not found")
+        amt = Decimal(str(tx["amount"]))
+        merchant = str(tx.get("counterparty_name") or tx.get("merchant_raw") or "")
+        desc = str(tx.get("description") or "")
+        booked = tx.get("value_date") or tx["booked_at"]
+        matches = await self._evidence.match_for_transaction(
+            booked_at=booked,
+            amount=amt,
+            merchant_text=merchant,
+            description=desc,
+        )
+        linked = 0
+        for msg in matches:
+            if await self._repo.link_evidence(
+                transaction_id=tx_id,
+                evidence_key=str(msg["evidence_key"]),
+                source_account=str(msg.get("account_alias") or "gmail"),
+                match_method="deterministic",
+                evidence_date=parse_evidence_date(msg),
+            ):
+                linked += 1
+        self._evidence.kv_store.mark_txs_checked([(str(tx_id), len(matches))])
+        return {"found": len(matches), "linked": linked}
 
     async def collect_auth_statuses(self) -> list[AuthStatus]:
         statuses: list[AuthStatus] = []
@@ -799,15 +1011,83 @@ class SyncOrchestrator:
                 )
         return matched_count, queries_used
 
+    async def _run_continuous_gmail_backfill_loop(self, stop_event: asyncio.Event) -> None:
+        """Gentle background worker for opt-in continuous backwards Gmail receipt backfill."""
+        while not stop_event.is_set():
+            kv = self._evidence.kv_store
+            state = kv.get_meta(_GMAIL_BACKFILL_META_KEY) or {}
+            enabled = bool(state.get("enabled", False))
+            has_gmail = bool(self._gmail.list_account_aliases())
+
+            if not enabled or not has_gmail:
+                self._gmail_bf_wake.clear()
+                wait_stop = asyncio.create_task(stop_event.wait())
+                wait_wake = asyncio.create_task(self._gmail_bf_wake.wait())
+                try:
+                    await asyncio.wait({wait_stop, wait_wake}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for t in (wait_stop, wait_wake):
+                        t.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await t
+                continue
+
+            # Respect rate-limit backoff window if active
+            paused_until_raw = state.get("paused_until")
+            sleep_sec = 0.0
+            if paused_until_raw:
+                with contextlib.suppress(ValueError):
+                    pu = datetime.fromisoformat(str(paused_until_raw))
+                    if pu.tzinfo is None:
+                        pu = pu.replace(tzinfo=UTC)
+                    sleep_sec = max(0.0, (pu - datetime.now(UTC)).total_seconds())
+
+            if sleep_sec <= 0:
+                try:
+                    step_status = await self.run_gmail_backfill_step()
+                    phase = str(step_status.get("phase") or "")
+                    if phase == "rate_limited":
+                        sleep_sec = 900.0
+                    elif phase == "completed":
+                        sleep_sec = 1800.0
+                    else:
+                        sleep_sec = 45.0
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Continuous Gmail backfill step failed; retrying in 5 min")
+                    sleep_sec = 300.0
+
+            self._gmail_bf_wake.clear()
+            wait_stop = asyncio.create_task(stop_event.wait())
+            wait_wake = asyncio.create_task(self._gmail_bf_wake.wait())
+            try:
+                await asyncio.wait(
+                    {wait_stop, wait_wake},
+                    timeout=sleep_sec,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for t in (wait_stop, wait_wake):
+                    t.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await t
+
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         await self._publish_health(sync_succeeded=False)
+        bf_task = asyncio.create_task(self._run_continuous_gmail_backfill_loop(stop_event))
         interval_sec = max(self._settings.sync_interval_hours, 6) * 3600
-        while not stop_event.is_set():
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
-            except TimeoutError:
-                logger.info("Running scheduled financial sync")
+        try:
+            while not stop_event.is_set():
                 try:
-                    await self.sync_all(lookback_days=None)
-                except Exception:
-                    logger.exception("Scheduled sync cycle failed; continuing")
+                    await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+                except TimeoutError:
+                    logger.info("Running scheduled financial sync")
+                    try:
+                        await self.sync_all(lookback_days=None)
+                    except Exception:
+                        logger.exception("Scheduled sync cycle failed; continuing")
+        finally:
+            bf_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await bf_task

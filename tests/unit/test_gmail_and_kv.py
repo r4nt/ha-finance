@@ -501,3 +501,261 @@ async def test_evidence_service_two_tier_merchant_narrowing_and_fallback(tmp_pat
         assert [m["evidence_key"] for m in m2] == ["gmail:personal:m-fallback"]
         assert len(seen_queries) == 2
         assert '"acme"' in seen_queries[0] and '"acme"' not in seen_queries[1]
+
+
+@pytest.mark.asyncio
+async def test_continuous_gmail_backfill_local_merchant_bulk_and_backwards(tmp_path: Path) -> None:
+    """Verify POS filter, local KV rematch, 1-query merchant bulk sweep, and backwards cursor."""
+    from uuid import uuid4
+
+    from app.evidence.matcher import (
+        extract_bulk_merchant_key,
+        is_likely_offline_pos,
+        match_cached_emails_to_txs,
+    )
+
+    assert is_likely_offline_pos("REWE Markt 1234", "Kartenzahlung") is True
+    assert is_likely_offline_pos("Geldautomat Sparkasse", "Bargeldauszahlung") is True
+    assert is_likely_offline_pos("HelloFresh Deutschland SE", "Meal kit") is False
+    assert is_likely_offline_pos("PayPal Europe", "PP.1234.PP . Takeaway.com") is False
+
+    mk_pp = extract_bulk_merchant_key(
+        {
+            "counterparty_name": "PayPal Europe S.a.r.l.",
+            "description": "PP.1234.PP . Takeaway.com Payments B.V., Ihr Einkauf",
+        }
+    )
+    assert mk_pp == ("takeaway", "takeaway")
+
+    # Amount boundary check: '9,99' must NOT false-match '19,99'
+    tx_999 = {
+        "id": str(uuid4()),
+        "booked_at": date(2026, 3, 10),
+        "amount": Decimal("-9.99"),
+        "counterparty_name": "Netflix.com",
+        "description": "Netflix",
+    }
+    cached_1999 = [
+        {
+            "evidence_key": "gmail:personal:m-1999",
+            "account_alias": "personal",
+            "date": "2026-03-09",
+            "from": "billing@netflix.com",
+            "subject": "Netflix Rechnung",
+            "text_body": "Gesamtbetrag: 19,99 EUR",
+        }
+    ]
+    assert match_cached_emails_to_txs([tx_999], cached_1999) == []
+
+    # End-to-end continuous backfill step: 1 local KV hit + 3 recurring HelloFresh in 1 bulk query
+    vault = SecretVault(tmp_path / "vault_bf")
+    gmail = GmailReadOnlyConnector(vault)
+    gmail.configure_oauth_client(
+        client_id="cid", client_secret="csec", redirect_url="https://localhost/gmail"
+    )
+    vault.set_json(
+        GMAIL_ACCOUNTS_NAMESPACE,
+        {
+            "personal": {
+                "access_token": "tok-bf",
+                "refresh_token": "ref-bf",
+                "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                "scope": GMAIL_READONLY_SCOPE,
+            }
+        },
+    )
+    kv = EvidenceKVStore(tmp_path / "bf_kv.sqlite")
+    kv.put(
+        "gmail:personal:m-cached-spot",
+        {
+            "evidence_key": "gmail:personal:m-cached-spot",
+            "source_type": "gmail_receipt",
+            "account_alias": "personal",
+            "date": "2026-04-01",
+            "from": "no-reply@spotify.com",
+            "subject": "Spotify Receipt",
+            "text_body": "Total charged: 10,99 EUR",
+        },
+    )
+    svc = EvidenceService(gmail, kv)
+
+    tx_spot = str(uuid4())
+    tx_hf1, tx_hf2, tx_hf3 = str(uuid4()), str(uuid4()), str(uuid4())
+    tx_rewe = str(uuid4())
+    tx_oneoff = str(uuid4())
+    unlinked = [
+        {
+            "id": tx_spot,
+            "booked_at": date(2026, 4, 2),
+            "amount": Decimal("-10.99"),
+            "counterparty_name": "Spotify AB",
+            "description": "Spotify",
+        },
+        {
+            "id": tx_hf1,
+            "booked_at": date(2026, 3, 20),
+            "amount": Decimal("-49.99"),
+            "counterparty_name": "HelloFresh SE",
+            "description": "Box 1",
+        },
+        {
+            "id": tx_hf2,
+            "booked_at": date(2026, 2, 20),
+            "amount": Decimal("-54.99"),
+            "counterparty_name": "HelloFresh SE",
+            "description": "Box 2",
+        },
+        {
+            "id": tx_hf3,
+            "booked_at": date(2026, 1, 20),
+            "amount": Decimal("-44.99"),
+            "counterparty_name": "HelloFresh SE",
+            "description": "Box 3",
+        },
+        {
+            "id": tx_rewe,
+            "booked_at": date(2026, 3, 18),
+            "amount": Decimal("-62.10"),
+            "counterparty_name": "REWE Markt",
+            "description": "Kartenzahlung",
+        },
+        {
+            "id": tx_oneoff,
+            "booked_at": date(2025, 11, 5),
+            "amount": Decimal("-189.00"),
+            "counterparty_name": "Alpine Hotel GmbH",
+            "description": "Booking 123",
+        },
+    ]
+
+    queries: list[str] = []
+
+    def _list_cb(request: httpx.Request) -> httpx.Response:
+        q = request.url.params.get("q", "")
+        queries.append(q)
+        if '"hellofresh"' in q:
+            return httpx.Response(
+                200,
+                json={"messages": [{"id": "m-hf1"}, {"id": "m-hf2"}, {"id": "m-hf3"}]},
+            )
+        if '"alpine"' in q:
+            return httpx.Response(200, json={"messages": [{"id": "m-hotel"}]})
+        return httpx.Response(200, json={"messages": []})
+
+    def _mk_msg(mid: str, dt: str, subj: str, body: str) -> httpx.Response:
+        b64 = base64.urlsafe_b64encode(body.encode()).decode()
+        return httpx.Response(
+            200,
+            json={
+                "id": mid,
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [
+                        {"name": "Date", "value": dt},
+                        {"name": "Subject", "value": subj},
+                    ],
+                    "body": {"data": b64},
+                },
+            },
+        )
+
+    persisted: list[tuple[str, str]] = []
+
+    async def _on_links(links: list[tuple[object, str, str, date | None]]) -> None:
+        for tid, key, _, _ in links:
+            persisted.append((str(tid), key))
+
+    done_merchants: set[str] = set()
+    with respx.mock() as mock_api:
+        mock_api.get("https://gmail.googleapis.com/gmail/v1/users/me/messages").mock(
+            side_effect=_list_cb
+        )
+        mock_api.get("https://gmail.googleapis.com/gmail/v1/users/me/messages/m-hf1").mock(
+            return_value=_mk_msg("m-hf1", "2026-03-19", "HelloFresh", "Summe: 49,99 EUR")
+        )
+        mock_api.get("https://gmail.googleapis.com/gmail/v1/users/me/messages/m-hf2").mock(
+            return_value=_mk_msg("m-hf2", "2026-02-19", "HelloFresh", "Summe: 54,99 EUR")
+        )
+        mock_api.get("https://gmail.googleapis.com/gmail/v1/users/me/messages/m-hf3").mock(
+            return_value=_mk_msg("m-hf3", "2026-01-19", "HelloFresh", "Summe: 44,99 EUR")
+        )
+        mock_api.get("https://gmail.googleapis.com/gmail/v1/users/me/messages/m-hotel").mock(
+            return_value=_mk_msg("m-hotel", "2025-11-04", "Alpine Hotel", "Invoice 189.00 EUR")
+        )
+
+        res = await svc.run_continuous_backfill_step(
+            unlinked,
+            done_merchants=done_merchants,
+            max_merchants=4,
+            min_merchant_txs=3,
+            max_single_txs=10,
+            pause_seconds=0.0,
+            per_msg_pause=0.0,
+            on_links=_on_links,
+        )
+
+    assert res["local_links"] == 1  # Spotify matched locally with 0 Gmail queries!
+    assert res["merchant_links"] == 3  # All 3 HelloFresh txs matched via ONE bulk query!
+    assert res["single_txs_checked"] == 1  # Alpine Hotel swept in Phase 2; REWE skipped!
+    assert res["single_links"] == 1
+    assert res["phase"] == "completed"
+    assert "hellofresh:2026" in done_merchants
+    assert len(queries) == 2  # Only 1 query for 3 HelloFresh txs + 1 for Alpine Hotel!
+    assert (tx_spot, "gmail:personal:m-cached-spot") in persisted
+    assert (tx_hf1, "gmail:personal:m-hf1") in persisted
+    assert (tx_hf2, "gmail:personal:m-hf2") in persisted
+    assert (tx_hf3, "gmail:personal:m-hf3") in persisted
+    assert (tx_oneoff, "gmail:personal:m-hotel") in persisted
+    assert tx_rewe not in kv.get_checked_tx_ids()
+
+
+def test_bulk_merchant_stopwords_offline_pos_and_receipt_cues() -> None:
+    """Exclude generic words, offline POS/pharmacies, and fees; add cues to unknown brands."""
+    from app.evidence.matcher import (
+        build_merchant_bulk_gmail_query,
+        extract_bulk_merchant_key,
+        is_likely_offline_pos,
+    )
+
+    # Offline POS, dotted DM, pharmacies, fast food, parking, and bank fees are skipped
+    assert is_likely_offline_pos("DM.DROGERIE.SAGT.DANKE/Muenchen", "") is True
+    assert is_likely_offline_pos("Sonnen-Apotheke", "Kartenzahlung") is True
+    assert is_likely_offline_pos("DocMorris NV", "Online pharmacy") is False
+    assert is_likely_offline_pos("Kontoführungse ntgelt", "") is True
+    assert is_likely_offline_pos("Starbucks Airport", "") is True
+
+    # Generic non-brand words / banking terms produce no bulk merchant key
+    for cp in (
+        "Game Store",
+        "Airport Park",
+        "Zinsen",
+        "Lastschrift",
+        "Visa-Kartenabrechnung",
+        "Kontoführungse ntgelt",
+        "Your Plan Service",
+    ):
+        assert extract_bulk_merchant_key({"counterparty_name": cp, "description": ""}) is None
+
+    # Curated brands work cleanly (including dotted PayPal descriptors)
+    assert extract_bulk_merchant_key(
+        {"counterparty_name": "PAYPAL..NABU.CASA/4029357733", "description": ""}
+    ) == ("nabu casa", "nabu casa")
+    assert extract_bulk_merchant_key(
+        {"counterparty_name": "buecher.de GmbH & Co. KG", "description": ""}
+    ) == ("buecher.de", "buecher.de")
+
+    # Curated specific brands stay concise; broad & uncurated brands get receipt keyword cues
+    q_hf = build_merchant_bulk_gmail_query(
+        "hellofresh", min_date=date(2025, 1, 1), max_date=date(2025, 12, 31)
+    )
+    assert '"hellofresh"' in q_hf and "rechnung" not in q_hf
+
+    q_google = build_merchant_bulk_gmail_query(
+        "google", min_date=date(2025, 1, 1), max_date=date(2025, 12, 31)
+    )
+    assert '"google"' in q_google and "rechnung" in q_google
+
+    q_custom = build_merchant_bulk_gmail_query(
+        "acmewidgets", min_date=date(2025, 1, 1), max_date=date(2025, 12, 31)
+    )
+    assert '"acmewidgets"' in q_custom and "rechnung" in q_custom

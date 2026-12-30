@@ -35,7 +35,7 @@
     <div style="margin-top:0.15rem;">{{ bg_job.message }}</div>
   </div>
   {% if bg_job.state == 'done' %}
-    <a class="btn btn-secondary btn-sm" href="{{ base }}/rules?preview=1">Preview Matches</a>
+    <a class="btn btn-secondary btn-sm" href="{{ base }}/rules?preview=1#dry-run-preview">Preview Matches</a>
   {% endif %}
 </div>
 {% endif %}
@@ -50,7 +50,7 @@
       Preview static matching with <strong>Overwrite LLM agent matches</strong> enabled (or re-review with an agent) to upgrade them with receipt evidence.
     </div>
   </div>
-  <a class="btn btn-secondary btn-sm" href="{{ base }}/rules?preview=1&amp;overwrite_agent=1">Preview Upgrade</a>
+  <a class="btn btn-secondary btn-sm" href="{{ base }}/rules?preview=1&amp;overwrite_agent=1#dry-run-preview">Preview Upgrade</a>
 </div>
 {% endif %}
 
@@ -130,7 +130,7 @@
 
 {# Dry-Run Preview Results #}
 {% if dry_run_report %}
-<div class="card" style="border-color: var(--accent);">
+<div class="card" id="dry-run-preview" style="border-color: var(--accent);">
   <div class="card-head">
     <div>
       <h2>Dry-Run Preview — {{ "{:,}".format(dry_run_report.matched_transactions) }} of {{ "{:,}".format(dry_run_report.total_unclassified_scanned) }} Candidate Transactions Matched</h2>
@@ -222,6 +222,74 @@
     </details>
     {% endif %}
   {% endfor %}
+</div>
+{% endif %}
+
+{# Continuous Backwards Gmail Receipt Backfill #}
+{% if gmail_backfill %}
+<div class="card">
+  <div class="card-head">
+    <div>
+      <h2>Continuous Gmail Receipt Backfill</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
+        Opt-in polite background worker: first matches already-cached receipts locally, then sweeps recurring merchants in bulk (1 Gmail query &rarr; dozens of receipts for subscriptions, delivery, travel), then walks backwards through time until done.
+      </p>
+    </div>
+    <div style="display:flex; gap:0.4rem; align-items:center;">
+      {% if gmail_backfill.running_now %}
+        <span class="pill pill-warn">Running Batch…</span>
+      {% elif gmail_backfill.enabled and gmail_backfill.phase == 'completed' %}
+        <span class="pill pill-ok">Completed (Watching New)</span>
+      {% elif gmail_backfill.enabled %}
+        <span class="pill pill-ok">Active</span>
+      {% else %}
+        <span class="pill pill-muted">Paused / Off</span>
+      {% endif %}
+    </div>
+  </div>
+
+  <p style="margin:0 0 0.75rem; font-size:0.85rem;">
+    {{ gmail_backfill.status_message }}
+  </p>
+
+  <div style="display:flex; flex-wrap:wrap; gap:0.5rem 1.25rem; margin-bottom:0.85rem; font-size:0.8rem;" class="muted">
+    <span><strong>Checked:</strong> {{ "{:,}".format(gmail_backfill.checked_count) }} txs</span>
+    {% if gmail_backfill.remaining_txs is not none %}
+      <span><strong>Remaining:</strong> {{ "{:,}".format(gmail_backfill.remaining_txs) }} eligible txs{% if gmail_backfill.remaining_merchants %} ({{ gmail_backfill.remaining_merchants }} recurring merchants){% endif %}</span>
+    {% endif %}
+    <span><strong>Bulk Merchants Swept:</strong> {{ gmail_backfill.merchants_done_count }}</span>
+    <span><strong>Backfill Links:</strong> {{ "{:,}".format(gmail_backfill.total_links_created) }}</span>
+    <span><strong>Cached Emails:</strong> {{ "{:,}".format(gmail_backfill.total_emails_cached) }}</span>
+    {% if gmail_backfill.cursor_date %}
+      <span><strong>Cursor Date:</strong> <code>{{ gmail_backfill.cursor_date }}</code></span>
+    {% endif %}
+  </div>
+
+  {% if gmail_backfill.has_gmail %}
+  <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;">
+    {% if gmail_backfill.enabled %}
+      <form method="post" action="{{ base }}/rules/gmail-backfill/toggle" style="margin:0;">
+        <input type="hidden" name="enable" value="0">
+        <button type="submit" class="btn-secondary btn-flat">Pause Continuous Backfill</button>
+      </form>
+    {% else %}
+      <form method="post" action="{{ base }}/rules/gmail-backfill/toggle" style="margin:0;">
+        <input type="hidden" name="enable" value="1">
+        <button type="submit" class="btn-flat">Enable Continuous Backfill</button>
+      </form>
+      <form method="post" action="{{ base }}/rules/gmail-backfill/step" style="margin:0;">
+        <button type="submit" class="btn-secondary btn-flat">Run 1 Batch Now</button>
+      </form>
+    {% endif %}
+    {% if gmail_backfill.checked_count > 0 or gmail_backfill.merchants_done_count > 0 %}
+      <form method="post" action="{{ base }}/rules/gmail-backfill/reset" style="margin:0;">
+        <button type="submit" class="btn-ghost btn-sm">Reset Scan Cursor</button>
+      </form>
+    {% endif %}
+  </div>
+  {% else %}
+    <p class="muted" style="margin:0; font-size:0.82rem;">Connect a read-only Gmail account in <a href="{{ base }}/reauth#conn-gmail">Connections &rarr; Gmail</a> to enable receipt backfill.</p>
+  {% endif %}
 </div>
 {% endif %}
 

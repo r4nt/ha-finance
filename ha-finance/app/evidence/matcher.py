@@ -15,6 +15,7 @@ from uuid import UUID
 from app.connectors.gmail import GmailConnectorError, GmailReadOnlyConnector
 from app.domain.models import EvidenceSearchRequest
 from app.evidence.kv_store import EvidenceKVStore
+from app.ledger.discovery import extract_effective_counterparty, is_opaque_merchant
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ _STRICT_AMAZON_ORDER_ID_RE = re.compile(r"^(?:\d{3}|D\d{2})-\d{7}-\d{7}$", re.IG
 _CARD_DATE_VOM_RE = re.compile(r"\bvom\s+(\d{2})\.(\d{2})\.(\d{4})\b", re.IGNORECASE)
 _MERCHANT_NOISE_TOKENS = frozenset(
     {
+        # Legal forms & corporate fillers
         "gmbh",
         "inc",
         "ltd",
@@ -75,6 +77,234 @@ _MERCHANT_NOISE_TOKENS = frozenset(
         "com",
         "net",
         "org",
+        # Banks, card rails & payment processors
+        "deutsche",
+        "kreditbank",
+        "sparkasse",
+        "stadtsparkasse",
+        "kreissparkasse",
+        "volksbank",
+        "commerzbank",
+        "postbank",
+        "comdirect",
+        "sparda",
+        "targobank",
+        "hypovereinsbank",
+        "unicredit",
+        "santander",
+        "consorsbank",
+        "flatex",
+        "scalable",
+        "schwab",
+        "barclays",
+        "hanseatic",
+        "bank",
+        "visa",
+        "mastercard",
+        "girocard",
+        "credit",
+        "debit",
+        "sepa",
+        "iban",
+        "nexi",
+        "logpay",
+        "payone",
+        "adyen",
+        "stripe",
+        "sumup",
+        "concardis",
+        "worldline",
+        # Bank statement & accounting terms
+        "auslandseinsatz",
+        "auslandseinsatzentgelt",
+        "entgelt",
+        "entgelte",
+        "kontofuehrung",
+        "kontoführung",
+        "kontoführungse",
+        "gebuehr",
+        "gebühr",
+        "gebuehren",
+        "gebühren",
+        "lastschrift",
+        "ueberweisung",
+        "überweisung",
+        "gutschrift",
+        "dauerauftrag",
+        "abbuchung",
+        "abrechnung",
+        "monatsabrechnung",
+        "kartenabrechnung",
+        "kreditkartenabrechnung",
+        "rechnungsabschluss",
+        "zinsen",
+        "kupon",
+        "dividende",
+        "wertpapiere",
+        "devisen",
+        "summe",
+        "betrag",
+        "beitrag",
+        "beitraege",
+        "beiträge",
+        "abschlag",
+        "saldo",
+        "auszahlung",
+        "einzahlung",
+        # Public sector, utilities & cities
+        "bundesagentur",
+        "arbeit",
+        "familienkasse",
+        "kindergeld",
+        "finanzamt",
+        "finanzkasse",
+        "stadt",
+        "gemeinde",
+        "landeshauptstadt",
+        "stadtwerke",
+        "stadtentwaesserung",
+        "stadtentwässerung",
+        "versorgungs",
+        "infrastruktur",
+        "muenchen",
+        "münchen",
+        "muenchner",
+        "münchner",
+        "muemchen",
+        "berlin",
+        "hamburg",
+        "frankfurt",
+        "bayern",
+        "bayerische",
+        # Generic English / German non-brand words that match random emails
+        "your",
+        "best",
+        "next",
+        "plan",
+        "game",
+        "games",
+        "park",
+        "parken",
+        "airport",
+        "flughafen",
+        "hotel",
+        "handy",
+        "ticket",
+        "ticketshop",
+        "health",
+        "music",
+        "musik",
+        "core",
+        "home",
+        "house",
+        "haus",
+        "life",
+        "live",
+        "love",
+        "time",
+        "city",
+        "center",
+        "centre",
+        "world",
+        "auto",
+        "food",
+        "cafe",
+        "coffee",
+        "grill",
+        "pizza",
+        "market",
+        "markt",
+        "supermarkt",
+        "drogerie",
+        "drogeriemarkt",
+        "apotheke",
+        "praxis",
+        "arzt",
+        "tierarzt",
+        "tierarztpraxis",
+        "labor",
+        "klinik",
+        "krankenhaus",
+        "schule",
+        "kita",
+        "kindergarten",
+        "verein",
+        "club",
+        "sport",
+        "sportpark",
+        "fitness",
+        "schloss",
+        "berg",
+        "sonnen",
+        "rats",
+        "großer",
+        "grosser",
+        "kleiner",
+        "alter",
+        "neuer",
+        "vielen",
+        "danke",
+        "sagt",
+        "rente",
+        "versicherung",
+        "kranken",
+        "krankenversicherung",
+        "post",
+        "paket",
+        "schuh",
+        "mode",
+        "fashion",
+        "style",
+        "beauty",
+        "nails",
+        "hair",
+        "friseur",
+        "optik",
+        "buch",
+        "buecher",
+        "bücher",
+        "media",
+        "press",
+        "zeitung",
+        "canteen",
+        "kantine",
+        "mensa",
+        "parc",
+        "planet",
+        "universal",
+        "chess",
+        "amigo",
+        "star",
+        "gold",
+        "silver",
+        "blue",
+        "green",
+        "black",
+        "white",
+        "first",
+        "prime",
+        "plus",
+        "smart",
+        "easy",
+        "fast",
+        "direct",
+        "express",
+        "euro",
+        "deutsch",
+        "german",
+        "suedost",
+        "südost",
+        "nord",
+        "sued",
+        "süd",
+        "west",
+        "ost",
+        "mitte",
+        "land",
+        "kreis",
+        "signal",
+        "sbahn",
+        "ubahn",
     }
 )
 
@@ -226,6 +456,263 @@ def build_deterministic_gmail_query(
     return " ".join(parts)
 
 
+_OFFLINE_POS_RE = re.compile(
+    r"(?:\brewe\b|rewemarkt\w*|\bedeka\b|\baldi\b|\blidl\b|\bpenny\b|"
+    r"netto\s+marken|\bkaufland\b|\balnatura\b|\bvollcorner\b|basic\s+bio|"
+    r"denn'?s\s+bio|\bsimmel\b|\bhit\b.*(?:elv|markt|vielen)|"
+    r"dm[\-.\s]?drogerie|drogeriemarkt|\brossmann\b|\bbudni\b|"
+    r"m(?:ue|ü)ller[\-.\s]+(?:drogerie|sagt|\d)|"
+    r"b(?:ae|ä)ckerei|konditorei|landb(?:ae|ä)ckerei|backstube|\bbackhaus?\b|"
+    r"metzgerei|landmetzgerei|\bapothek\w*\b|"
+    r"\bstarbucks\b|\bmcdonald'?s\b|burger\s+king|le[\s._]crobag|"
+    r"bargeld\s*auszahlung|geldautomat|barauszahlung|\batm\b|cashgroup|"
+    r"\baral\b|\bshell\b|\besso\b|total\s*energies?|jet\s+tank|\bomv\b|"
+    r"\bagip\b|eni\s+tank|hem\s+tank|tankstelle|"
+    r"parkhaus|parkplatz|tiefgarage|\bapcoa\b|park[\-.\s]+ride|\bparken\b|"
+    r"rundfunk|ard\s+zdf|beitragsservice|stadtentw(?:ae|ä)sserung|"
+    r"tierarztpraxis|arztpraxis|zahnarzt|\bdr\.\s*med\.|"
+    r"krankenversicherung|krankenkasse|\bbkk\s+beitrag\b|"
+    r"auslandseinsatzentgelt|kontof(?:ue|ü)hrungs?e?\s*ntgelt|entgeltabschluss|"
+    r"rechnungsabschluss|monatsabrechnung|kartenabrechnung|kreditkartenabrechnung|"
+    r"bundesagentur\s+f(?:ue|ü|u)r\s+arbeit|familienkasse|"
+    r"^\s*(?:zinsen|kupon|lastschrift|entgelte|devisen|wertpapiere)\s*$)",
+    re.IGNORECASE,
+)
+
+_BULK_MERCHANT_ALIASES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"takeaway|lieferando", re.I), "takeaway"),
+    (re.compile(r"hellofresh", re.I), "hellofresh"),
+    (re.compile(r"lieferheld", re.I), "lieferheld"),
+    (re.compile(r"pizza\.de", re.I), "pizza.de"),
+    (re.compile(r"knuspr", re.I), "knuspr"),
+    (re.compile(r"netflix", re.I), "netflix"),
+    (re.compile(r"prime[\s._-]+video", re.I), "prime video"),
+    (re.compile(r"lufthansa", re.I), "lufthansa"),
+    (re.compile(r"eurowings", re.I), "eurowings"),
+    (re.compile(r"expedia", re.I), "expedia"),
+    (re.compile(r"deutsche\s+bahn|db\s+vertrieb", re.I), "bahn"),
+    (re.compile(r"\bikea\b", re.I), "ikea"),
+    (re.compile(r"zalando", re.I), "zalando"),
+    (re.compile(r"blizzard|battle\.?net", re.I), "blizzard"),
+    (re.compile(r"spiegel", re.I), "spiegel"),
+    (re.compile(r"s(?:ue|ü)ddeutsche\s+zeitung", re.I), "süddeutsche"),
+    (re.compile(r"spotify", re.I), "spotify"),
+    (re.compile(r"disney", re.I), "disney"),
+    (re.compile(r"\bwowtv\b|\bsky\s+deutschland\b", re.I), "wow"),
+    (re.compile(r"nabu[\s._-]+casa", re.I), "nabu casa"),
+    (re.compile(r"\bgoogle\b", re.I), "google"),
+    (re.compile(r"apple\.com|\bitunes\b", re.I), "apple"),
+    (re.compile(r"microsoft", re.I), "microsoft"),
+    (re.compile(r"anthropic", re.I), "anthropic"),
+    (re.compile(r"openai", re.I), "openai"),
+    (re.compile(r"github", re.I), "github"),
+    (re.compile(r"hetzner", re.I), "hetzner"),
+    (re.compile(r"cloudflare", re.I), "cloudflare"),
+    (re.compile(r"domainfactory", re.I), "domainfactory"),
+    (re.compile(r"booking\.com", re.I), "booking"),
+    (re.compile(r"airbnb", re.I), "airbnb"),
+    (re.compile(r"\buber\b", re.I), "uber"),
+    (re.compile(r"zooplus", re.I), "zooplus"),
+    (re.compile(r"eventim", re.I), "eventim"),
+    (re.compile(r"mediamarkt|\bsaturn\b", re.I), "mediamarkt"),
+    (re.compile(r"alternate", re.I), "alternate"),
+    (re.compile(r"computeruniverse", re.I), "computeruniverse"),
+    (re.compile(r"buecher\.de", re.I), "buecher.de"),
+    (re.compile(r"docmorris", re.I), "docmorris"),
+    (re.compile(r"nespresso", re.I), "nespresso"),
+    (re.compile(r"tchibo", re.I), "tchibo"),
+    (re.compile(r"smyths", re.I), "smyths"),
+    (re.compile(r"j[\s._]*p[\s._]*boden|jpboden", re.I), "boden"),
+    (re.compile(r"otto\s+(?:gmbh|payments)", re.I), "otto"),
+    (re.compile(r"\bebay\b", re.I), "ebay"),
+    (re.compile(r"octopus\s+energy", re.I), "octopus"),
+    (re.compile(r"congstar", re.I), "congstar"),
+    (re.compile(r"vodafone", re.I), "vodafone"),
+    (re.compile(r"telekom", re.I), "telekom"),
+    (re.compile(r"audible", re.I), "audible"),
+    (re.compile(r"headspace", re.I), "headspace"),
+    (re.compile(r"runtastic", re.I), "runtastic"),
+    (re.compile(r"unblockus", re.I), "unblockus"),
+    (re.compile(r"steam\s*games|\bsteampowered\b", re.I), "steam"),
+    (re.compile(r"nintendo", re.I), "nintendo"),
+    (re.compile(r"playstation", re.I), "playstation"),
+]
+
+
+def is_likely_offline_pos(merchant_text: str, description: str) -> bool:
+    """Return True for brick-and-mortar groceries, bakeries, pharmacies, ATMs, fuel, & fees."""
+    hay = f"{merchant_text} {description}"
+    # Keep online delivery / online pharmacies even if text happens to mention a store keyword
+    if re.search(
+        r"(?:amazon|amzn|knuspr|flink|lieferando|takeaway|hellofresh|docmorris|shop[\-\s]?apotheke)",
+        hay,
+        re.I,
+    ):
+        return False
+    return bool(_OFFLINE_POS_RE.search(hay))
+
+
+_BULK_ONLY_NOISE_TOKENS = frozenset({"bakery"})
+
+
+def extract_bulk_merchant_key(tx: dict[str, Any]) -> tuple[str, str] | None:
+    """Return (brand_key, query_phrase) for recurring merchant bulk Gmail search, or None."""
+    cp = str(tx.get("counterparty_name") or "")
+    mraw = str(tx.get("merchant_raw") or "")
+    desc = str(tx.get("description") or "")
+    eff_cp, _ = extract_effective_counterparty(cp, mraw, desc)
+    combined = f"{eff_cp} {cp} {desc}"
+    if is_likely_offline_pos(eff_cp or cp, desc):
+        return None
+    if is_opaque_merchant(eff_cp or cp):
+        return None
+    for pat, canonical in _BULK_MERCHANT_ALIASES:
+        if pat.search(combined):
+            return canonical, canonical
+    if not eff_cp:
+        return None
+    for raw_tok in re.findall(r"[A-Za-zäöüÄÖÜß]{4,}", eff_cp):
+        low = raw_tok.lower()
+        if (
+            low in _MERCHANT_NOISE_TOKENS
+            or low in _BULK_ONLY_NOISE_TOKENS
+            or low in _GMAIL_RESERVED_OPERATORS
+        ):
+            continue
+        return low, low
+    return None
+
+
+_BROAD_BRANDS_NEED_RECEIPT_CUE = frozenset(
+    {"google", "apple", "microsoft", "uber", "wow", "boden", "otto", "ebay"}
+)
+_CURATED_SPECIFIC_BRANDS = frozenset(
+    canonical
+    for _, canonical in _BULK_MERCHANT_ALIASES
+    if canonical not in _BROAD_BRANDS_NEED_RECEIPT_CUE
+)
+
+
+def build_merchant_bulk_gmail_query(brand_phrase: str, *, min_date: date, max_date: date) -> str:
+    """Build a safe, date-bounded merchant bulk Gmail query (1 search for many recurring txs)."""
+    quoted = _sanitize_keyword_phrase(brand_phrase)
+    if not quoted:
+        raise ValueError(f"Invalid merchant phrase for bulk Gmail search: {brand_phrase!r}")
+    start = (min_date - timedelta(days=10)).strftime("%Y/%m/%d")
+    end = (max_date + timedelta(days=5)).strftime("%Y/%m/%d")
+    low = brand_phrase.strip().lower()
+    if low not in _CURATED_SPECIFIC_BRANDS:
+        cue = (
+            "(receipt OR invoice OR rechnung OR beleg OR zahlung OR payment"
+            " OR bestellung OR order OR buchung OR confirmation OR bestätigung)"
+        )
+        return f"after:{start} before:{end} {quoted} {cue} -category:promotions -category:social"
+    return f"after:{start} before:{end} {quoted} -category:promotions -category:social"
+
+
+def _tx_effective_date(tx: dict[str, Any]) -> date:
+    desc = str(tx.get("description") or "")
+    m = _CARD_DATE_VOM_RE.search(desc)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            pass
+    vd = tx.get("value_date")
+    if isinstance(vd, date) and not isinstance(vd, datetime):
+        return vd
+    if isinstance(vd, str) and len(vd) >= 10:
+        try:
+            return date.fromisoformat(vd[:10])
+        except ValueError:
+            pass
+    ba = tx["booked_at"]
+    if isinstance(ba, datetime):
+        return ba.date()
+    if isinstance(ba, date):
+        return ba
+    return date.fromisoformat(str(ba)[:10])
+
+
+def _amount_in_text(variants: list[str], text: str) -> bool:
+    return any(v in text and re.search(rf"(?<!\d){re.escape(v)}(?!\d)", text) for v in variants)
+
+
+def match_cached_emails_to_txs(
+    txs: list[dict[str, Any]],
+    cached_emails: list[dict[str, Any]],
+    *,
+    require_merchant_overlap: bool = True,
+    max_links_per_tx: int = 3,
+) -> list[tuple[UUID, str, str, date | None]]:
+    """Pure in-memory matcher: links transactions to cached Gmail receipts by date+amount+brand."""
+    if not txs or not cached_emails:
+        return []
+    prepared: list[tuple[str, str, date | None, str, str]] = []
+    for msg in cached_emails:
+        key = str(msg.get("evidence_key") or "").strip()
+        if not key:
+            continue
+        alias = str(msg.get("account_alias") or "gmail")
+        ev_d = parse_evidence_date(msg)
+        raw = (
+            f"{msg.get('from') or ''} "
+            f"{msg.get('subject') or ''} "
+            f"{msg.get('snippet') or ''} "
+            f"{msg.get('text_body') or ''}"
+        )
+        prepared.append((key, alias, ev_d, raw, raw.lower()))
+
+    links: list[tuple[UUID, str, str, date | None]] = []
+    seen_pairs: set[tuple[UUID, str]] = set()
+    for tx in txs:
+        tx_id = UUID(str(tx["id"]))
+        amt = Decimal(str(tx["amount"]))
+        if amt == 0:
+            continue
+        eff_d = _tx_effective_date(tx)
+        variants = format_amount_variants(amt)
+        cp = str(tx.get("counterparty_name") or "")
+        mraw = str(tx.get("merchant_raw") or "")
+        desc = str(tx.get("description") or "")
+        eff_cp, _ = extract_effective_counterparty(cp, mraw, desc)
+        bulk_key = extract_bulk_merchant_key(tx)
+        anchor = _extract_opaque_platform_anchor(cp or mraw, desc)
+        brand_needle = bulk_key[0] if bulk_key else (anchor or "")
+        order_m = _AMAZON_ORDER_ID_RE.search(f"{cp} {desc}")
+        order_id = order_m.group(1) if order_m else None
+
+        tx_hits = 0
+        for key, alias, ev_d, raw, low in prepared:
+            if tx_hits >= max_links_per_tx:
+                break
+            if order_id and order_id in raw:
+                pair = (tx_id, key)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    links.append((tx_id, key, alias, ev_d))
+                    tx_hits += 1
+                continue
+            if ev_d is not None and not (-4 <= (eff_d - ev_d).days <= 10):
+                continue
+            if require_merchant_overlap:
+                if not brand_needle:
+                    continue
+                if brand_needle not in low:
+                    # Also allow full effective counterparty leading token
+                    eff_tok = _extract_merchant_brand_token(eff_cp)
+                    clean_tok = eff_tok.strip('"').lower() if eff_tok else ""
+                    if not clean_tok or clean_tok not in low:
+                        continue
+            if _amount_in_text(variants, raw):
+                pair = (tx_id, key)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    links.append((tx_id, key, alias, ev_d))
+                    tx_hits += 1
+    return links
+
+
 class EvidenceService:
     """Coordinates deterministic intake matching and rate-limited transaction-scoped search."""
 
@@ -249,6 +736,10 @@ class EvidenceService:
         self._max_global_hour = max_searches_global_hour
         self._global_hits: deque[float] = deque()
         self._per_tx_hits: dict[str, deque[float]] = {}
+
+    @property
+    def kv_store(self) -> EvidenceKVStore:
+        return self._kv
 
     def _enforce_rate_limit(self, tx_key: str, *, account_count: int = 1) -> None:
         now = time.monotonic()
@@ -676,5 +1167,276 @@ class EvidenceService:
             "emails_cached": emails_cached,
             "matched_orders": len(matched_order_ids),
             "matched_links": matched_links,
+            "errors": errors,
+        }
+
+    async def run_continuous_backfill_step(
+        self,
+        unlinked_txs: list[dict[str, Any]],
+        *,
+        done_merchants: set[str],
+        max_merchants: int = 4,
+        min_merchant_txs: int = 3,
+        max_single_txs: int = 18,
+        pause_seconds: float = 1.0,
+        per_msg_pause: float = 0.08,
+        on_links: Any = None,
+    ) -> dict[str, Any]:
+        """Run one resumable, quota-polite step of the continuous backwards Gmail backfill.
+
+        1. Local KV rematch against all already-cached Gmail receipts (0 API calls).
+        2. Phase 1 — Recurring merchant bulk sweep (1 paginated Gmail search -> many txs).
+        3. Phase 2 — Backwards-in-time single-tx sweep (newest -> oldest) for remaining txs.
+        """
+        import asyncio
+
+        eligible = [
+            tx
+            for tx in unlinked_txs
+            if Decimal(str(tx["amount"])) != 0
+            and not is_likely_offline_pos(
+                str(tx.get("counterparty_name") or tx.get("merchant_raw") or ""),
+                str(tx.get("description") or ""),
+            )
+        ]
+
+        # --- Step 0: Zero-API-cost local KV rematch ---
+        cached_all = self._kv.iter_items(source_type="gmail_receipt")
+        known_keys = {
+            str(m.get("evidence_key") or "").strip() for m in cached_all if m.get("evidence_key")
+        }
+        local_links = match_cached_emails_to_txs(
+            eligible, cached_all, require_merchant_overlap=True
+        )
+        local_linked_ids = {tid for tid, _, _, _ in local_links}
+        if local_links and on_links is not None:
+            await on_links(local_links)
+        if local_linked_ids:
+            self._kv.mark_txs_checked([(str(tid), 1) for tid in local_linked_ids])
+
+        checked_ids = self._kv.get_checked_tx_ids()
+        remaining = [
+            tx
+            for tx in eligible
+            if UUID(str(tx["id"])) not in local_linked_ids and str(tx["id"]) not in checked_ids
+        ]
+        aliases = self._gmail.list_account_aliases()
+        if not aliases or not remaining:
+            return {
+                "phase": "completed" if not remaining else "no_gmail",
+                "local_links": len(local_links),
+                "merchants_swept": [],
+                "merchant_links": 0,
+                "single_txs_checked": 0,
+                "single_links": 0,
+                "emails_cached": 0,
+                "gmail_queries": 0,
+                "remaining_merchants": 0,
+                "remaining_txs": len(remaining),
+                "cursor_date": None,
+                "rate_limited": False,
+                "errors": 0,
+            }
+
+        # --- Phase 1: Recurring Merchant Bulk Sweep (merchant+year shards, newest -> oldest) ---
+        # Sharding by calendar year ensures multi-year merchants (e.g. 580 Takeaway or 400
+        # HelloFresh orders across 8 years) never get truncated by the 150-message page cap.
+        merchant_groups: dict[str, tuple[str, int, list[dict[str, Any]]]] = {}
+        for tx in remaining:
+            mk = extract_bulk_merchant_key(tx)
+            if mk is None:
+                continue
+            bkey, bphrase = mk
+            yr = _tx_effective_date(tx).year
+            shard_key = f"{bkey}:{yr}"
+            if shard_key in done_merchants or bkey in done_merchants:
+                continue
+            entry = merchant_groups.setdefault(shard_key, (bphrase, yr, []))
+            entry[2].append(tx)
+
+        ranked_merchants = [
+            (shard_key, bphrase, yr, mtxs)
+            for shard_key, (bphrase, yr, mtxs) in merchant_groups.items()
+            if len(mtxs) >= min_merchant_txs
+        ]
+        # Walk backwards by year first, then highest tx count within each year
+        ranked_merchants.sort(key=lambda item: (-item[2], -len(item[3]), item[0]))
+
+        merchants_swept: list[str] = []
+        merchant_links_total = 0
+        emails_cached = 0
+        gmail_queries = 0
+        errors = 0
+        rate_limited = False
+        newly_linked_ids: set[UUID] = set()
+
+        for m_idx, (shard_key, bphrase, _yr, mtxs) in enumerate(ranked_merchants[:max_merchants]):
+            if m_idx > 0 and pause_seconds > 0:
+                await asyncio.sleep(pause_seconds)
+            bkey = shard_key.split(":", 1)[0]
+            dates = [_tx_effective_date(t) for t in mtxs]
+            min_d, max_d = min(dates), max(dates)
+            try:
+                query = build_merchant_bulk_gmail_query(bphrase, min_date=min_d, max_date=max_d)
+            except ValueError:
+                done_merchants.add(shard_key)
+                continue
+
+            fetched_for_merchant: list[dict[str, Any]] = []
+            merchant_failed = False
+            for alias in aliases:
+                gmail_queries += 1
+                try:
+                    msgs = await self._gmail.search_and_fetch_paginated(
+                        account_alias=alias,
+                        query=query,
+                        max_results=150,
+                        skip_keys=known_keys,
+                        per_msg_pause=per_msg_pause,
+                    )
+                except GmailConnectorError as exc:
+                    errors += 1
+                    msg_txt = str(exc).lower()
+                    if "429" in msg_txt or "rate" in msg_txt or "403" in msg_txt:
+                        rate_limited = True
+                    merchant_failed = True
+                    logger.warning(
+                        "Merchant bulk Gmail sweep failed for %r (%s): %s", shard_key, alias, exc
+                    )
+                    break
+                for msg in msgs:
+                    key = str(msg.get("evidence_key") or "").strip()
+                    if not key:
+                        continue
+                    self._kv.put(key, msg)
+                    known_keys.add(key)
+                    cached_all.append(msg)
+                    fetched_for_merchant.append(msg)
+                    emails_cached += 1
+            if rate_limited:
+                break
+            if merchant_failed:
+                continue
+
+            # Match ALL cached + freshly fetched emails for this merchant against its txs!
+            brand_pool = [
+                m
+                for m in cached_all
+                if bkey
+                in (
+                    f"{m.get('from') or ''} {m.get('subject') or ''} "
+                    f"{m.get('snippet') or ''} {m.get('text_body') or ''}"
+                ).lower()
+            ]
+            m_links = match_cached_emails_to_txs(
+                mtxs, brand_pool or fetched_for_merchant, require_merchant_overlap=False
+            )
+            if m_links and on_links is not None:
+                await on_links(m_links)
+            merchant_links_total += len(m_links)
+            m_linked_txs = {tid for tid, _, _, _ in m_links}
+            newly_linked_ids.update(m_linked_txs)
+            # Mark ALL txs in this (merchant, year) shard as checked so Phase 2 doesn't re-query
+            self._kv.mark_txs_checked(
+                [(str(t["id"]), 1 if UUID(str(t["id"])) in m_linked_txs else 0) for t in mtxs]
+            )
+            done_merchants.add(shard_key)
+            merchants_swept.append(f"{shard_key} ({len(m_linked_txs)}/{len(mtxs)})")
+
+        rem_merchants = max(0, len(ranked_merchants) - len(merchants_swept))
+
+        # --- Phase 2: Backwards-in-Time Single-Tx Sweep (only when Phase 1 is caught up) ---
+        single_txs_checked = 0
+        single_links_total = 0
+        cursor_date: str | None = None
+        checked_now = self._kv.get_checked_tx_ids()
+        remaining_single = [
+            tx
+            for tx in remaining
+            if UUID(str(tx["id"])) not in newly_linked_ids and str(tx["id"]) not in checked_now
+        ]
+        # Ensure strictly newest -> oldest backwards sweep
+        remaining_single.sort(key=lambda t: (_tx_effective_date(t), str(t["id"])), reverse=True)
+
+        if not rate_limited and rem_merchants == 0 and remaining_single and max_single_txs > 0:
+            batch_single = remaining_single[:max_single_txs]
+            for s_idx, tx in enumerate(batch_single):
+                if s_idx > 0 and pause_seconds > 0:
+                    await asyncio.sleep(pause_seconds)
+                tx_id = UUID(str(tx["id"]))
+                eff_d = _tx_effective_date(tx)
+                cursor_date = eff_d.isoformat()
+                amt = Decimal(str(tx["amount"]))
+                merchant = str(tx.get("counterparty_name") or tx.get("merchant_raw") or "")
+                desc = str(tx.get("description") or "")
+                gmail_queries += len(aliases)
+                try:
+                    msgs = await self.match_for_transaction(
+                        booked_at=eff_d,
+                        amount=amt,
+                        merchant_text=merchant,
+                        description=desc,
+                    )
+                except GmailConnectorError as exc:
+                    errors += 1
+                    msg_txt = str(exc).lower()
+                    if "429" in msg_txt or "rate" in msg_txt or "403" in msg_txt:
+                        rate_limited = True
+                        break
+                    self._kv.mark_txs_checked([(str(tx_id), 0)])
+                    single_txs_checked += 1
+                    continue
+
+                tx_links: list[tuple[UUID, str, str, date | None]] = []
+                for msg in msgs:
+                    key = str(msg.get("evidence_key") or "").strip()
+                    if not key:
+                        continue
+                    known_keys.add(key)
+                    emails_cached += 1
+                    tx_links.append(
+                        (
+                            tx_id,
+                            key,
+                            str(msg.get("account_alias") or "gmail"),
+                            parse_evidence_date(msg),
+                        )
+                    )
+                if tx_links and on_links is not None:
+                    await on_links(tx_links)
+                single_links_total += len(tx_links)
+                self._kv.mark_txs_checked([(str(tx_id), len(tx_links))])
+                single_txs_checked += 1
+
+        final_checked = self._kv.get_checked_tx_ids()
+        final_remaining = [
+            tx
+            for tx in eligible
+            if UUID(str(tx["id"])) not in local_linked_ids
+            and UUID(str(tx["id"])) not in newly_linked_ids
+            and str(tx["id"]) not in final_checked
+        ]
+        if rate_limited:
+            phase = "rate_limited"
+        elif rem_merchants > 0:
+            phase = "merchant_bulk"
+        elif final_remaining:
+            phase = "backwards_sweep"
+        else:
+            phase = "completed"
+
+        return {
+            "phase": phase,
+            "local_links": len(local_links),
+            "merchants_swept": merchants_swept,
+            "merchant_links": merchant_links_total,
+            "single_txs_checked": single_txs_checked,
+            "single_links": single_links_total,
+            "emails_cached": emails_cached,
+            "gmail_queries": gmail_queries,
+            "remaining_merchants": rem_merchants,
+            "remaining_txs": len(final_remaining),
+            "cursor_date": cursor_date,
+            "rate_limited": rate_limited,
             "errors": errors,
         }

@@ -1473,6 +1473,60 @@ class IngestorRepository:
             )
             return int(row["cnt"]) if row else 0
 
+    async def get_unlinked_txs_for_gmail_backfill(
+        self, *, limit: int = 25000
+    ) -> list[dict[str, Any]]:
+        """Return tracked non-transfer transactions lacking a Gmail link (newest -> oldest)."""
+        capped = max(1, min(limit, 50000))
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, t.booked_at, t.value_date, t.amount, t.currency,
+                       t.counterparty_name, t.merchant_raw, t.description
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND a.account_type <> 'brokerage'
+                  AND t.amount <> 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.evidence_links el
+                      WHERE el.transaction_id = t.id AND el.evidence_key LIKE 'gmail:%%'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                        AND al.flow_type IN (
+                            'transfer_internal',
+                            'transfer_own_untracked',
+                            'investment_flow',
+                            'fee_tax'
+                        )
+                  )
+                ORDER BY COALESCE(t.value_date, (t.booked_at AT TIME ZONE 'UTC')::date) DESC,
+                         t.booked_at DESC,
+                         t.id ASC
+                LIMIT %s
+                """,
+                (capped,),
+            )
+        return [dict(r) for r in rows]
+
+    async def get_transaction_for_gmail_search(self, tx_id: UUID) -> dict[str, Any] | None:
+        """Fetch a single transaction for on-demand Gmail receipt search from the UI."""
+        async with self._pools.ingestor_conn() as conn:
+            row = await _fetchone(
+                conn,
+                """
+                SELECT t.id, t.account_id, t.booked_at, t.value_date, t.amount, t.currency,
+                       t.counterparty_name, t.merchant_raw, t.description
+                FROM finance.transactions t
+                WHERE t.id = %s
+                """,
+                (tx_id,),
+            )
+        return dict(row) if row else None
+
     async def get_unlinked_amazon_order_txs(self, *, limit: int = 1200) -> list[dict[str, Any]]:
         """Return unclassified Amazon transactions carrying an Order ID without Gmail evidence."""
         capped = max(1, min(limit, 5000))

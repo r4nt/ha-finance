@@ -64,6 +64,24 @@ class EvidenceKVStore:
                     ON evidence_items (created_at);
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kv_meta (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gmail_checked_txs (
+                    tx_id TEXT PRIMARY KEY,
+                    checked_at TEXT NOT NULL,
+                    matched_count INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
         self._chmod_db_files()
 
     def put(self, evidence_key: str, payload: dict[str, Any]) -> None:
@@ -124,3 +142,56 @@ class EvidenceKVStore:
                 (source_type,),
             ).fetchall()
         return [json.loads(r["payload_json"]) for r in rows]
+
+    def get_meta(self, key: str) -> dict[str, Any] | None:
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute("SELECT value_json FROM kv_meta WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return None
+        data = json.loads(str(row["value_json"]))
+        return data if isinstance(data, dict) else None
+
+    def set_meta(self, key: str, value: dict[str, Any]) -> None:
+        now = datetime.now(UTC).isoformat()
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO kv_meta (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, encoded, now),
+            )
+        self._chmod_db_files()
+
+    def get_checked_tx_ids(self) -> set[str]:
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute("SELECT tx_id FROM gmail_checked_txs").fetchall()
+        return {str(r["tx_id"]) for r in rows}
+
+    def mark_txs_checked(self, results: list[tuple[str, int]]) -> None:
+        if not results:
+            return
+        now = datetime.now(UTC).isoformat()
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.executemany(
+                """
+                INSERT INTO gmail_checked_txs (tx_id, checked_at, matched_count)
+                VALUES (?, ?, ?)
+                ON CONFLICT(tx_id) DO UPDATE SET
+                    checked_at = excluded.checked_at,
+                    matched_count = MAX(gmail_checked_txs.matched_count, excluded.matched_count)
+                """,
+                [(tid, now, int(cnt)) for tid, cnt in results],
+            )
+        self._chmod_db_files()
+
+    def clear_checked_txs(self) -> int:
+        with contextlib.closing(self._connect()) as conn, conn:
+            cur = conn.execute("DELETE FROM gmail_checked_txs")
+            deleted = cur.rowcount or 0
+        self._chmod_db_files()
+        return int(deleted)

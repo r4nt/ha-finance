@@ -486,6 +486,97 @@ class GmailReadOnlyConnector:
                 fetched.append(self._parse_message(account_alias, raw_msg, pdf_texts=pdf_texts))
         return fetched
 
+    async def search_and_fetch_paginated(
+        self,
+        *,
+        account_alias: str,
+        query: str,
+        max_results: int = 150,
+        skip_keys: set[str] | None = None,
+        per_msg_pause: float = 0.08,
+    ) -> list[dict[str, Any]]:
+        """Paginated read-only Gmail search for merchant bulk sweeps (skips already-cached IDs)."""
+        token = await self._get_access_token(account_alias)
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        clamped = max(1, min(max_results, 250))
+        known = skip_keys or set()
+        msg_ids: list[str] = []
+
+        async with self._http() as client:
+            page_token: str | None = None
+            while len(msg_ids) < clamped:
+                page_size = min(100, clamped - len(msg_ids))
+                params: dict[str, Any] = {"q": query, "maxResults": page_size}
+                if page_token:
+                    params["pageToken"] = page_token
+                list_resp: httpx.Response | None = None
+                for delay in (0.0, 1.5, 4.0, 8.0):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    list_resp = await client.get(
+                        f"{GMAIL_API_BASE}/messages",
+                        headers=headers,
+                        params=params,
+                    )
+                    is_rl = list_resp.status_code == 429 or (
+                        list_resp.status_code == 403
+                        and "ratelimitexceeded" in list_resp.text.lower()
+                    )
+                    if not is_rl:
+                        break
+                assert list_resp is not None
+                if list_resp.status_code == 401:
+                    async with self._token_lock:
+                        self._mark_account_needs_reauth(
+                            account_alias, "Gmail API rejected access token (401)"
+                        )
+                if list_resp.status_code >= 400:
+                    raise GmailConnectorError(f"Gmail search failed ({list_resp.status_code})")
+                data = list_resp.json()
+                for ref in data.get("messages") or []:
+                    mid = str(ref.get("id") or "")
+                    if mid:
+                        msg_ids.append(mid)
+                page_token = data.get("nextPageToken")
+                if not page_token or not (data.get("messages") or []):
+                    break
+
+            fetched: list[dict[str, Any]] = []
+            for idx, msg_id in enumerate(msg_ids[:clamped]):
+                ev_key = f"gmail:{account_alias}:{msg_id}"
+                if ev_key in known:
+                    continue
+                if idx > 0 and per_msg_pause > 0:
+                    await asyncio.sleep(per_msg_pause)
+                safe_id = quote(msg_id, safe="")
+                msg_resp: httpx.Response | None = None
+                for delay in (0.0, 1.5, 4.0):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    msg_resp = await client.get(
+                        f"{GMAIL_API_BASE}/messages/{safe_id}",
+                        headers=headers,
+                        params={"format": "full"},
+                    )
+                    is_rl = msg_resp.status_code == 429 or (
+                        msg_resp.status_code == 403 and "ratelimitexceeded" in msg_resp.text.lower()
+                    )
+                    if not is_rl:
+                        break
+                if msg_resp is None or msg_resp.status_code >= 400:
+                    continue
+                raw_msg = msg_resp.json()
+                pdf_texts = await self._fetch_pdf_attachments(
+                    client,
+                    headers=headers,
+                    safe_msg_id=safe_id,
+                    raw_msg_id=msg_id,
+                    account_alias=account_alias,
+                    payload=raw_msg.get("payload"),
+                )
+                fetched.append(self._parse_message(account_alias, raw_msg, pdf_texts=pdf_texts))
+        return fetched
+
     async def _fetch_pdf_attachments(
         self,
         client: httpx.AsyncClient,

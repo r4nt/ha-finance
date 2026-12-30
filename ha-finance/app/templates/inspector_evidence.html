@@ -11,6 +11,11 @@
     </p>
   </div>
   <div class="page-actions">
+    {% if has_gmail %}
+    <form method="post" action="{{ base }}/inspector/tx/{{ tx.id }}/search-gmail" style="margin:0;">
+      <button type="submit" class="btn-flat">Search Gmail Now</button>
+    </form>
+    {% endif %}
     <a class="btn btn-secondary btn-flat" href="{{ base }}/transactions">&larr; Back to Transactions</a>
   </div>
 </div>
