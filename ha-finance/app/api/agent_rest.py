@@ -5,8 +5,10 @@ Structurally mounts ZERO admin, re-auth, vault, or sync-mutation routes.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import date
 from typing import Any
 from uuid import UUID
 
@@ -37,7 +39,7 @@ from app.domain.models import (
     UntrackedAccountUpsertRequest,
 )
 from app.evidence.matcher import EvidenceRateLimitError, EvidenceService
-from app.fx.bundesbank import BundesbankFxStore
+from app.fx.bundesbank import BundesbankFxStore, FxRateError
 from app.ledger.trips import ClusterBy, YearMode, compute_trip_analytics
 from app.security.auth import AgentBearerAuthMiddleware
 from app.security.vault import AgentTokenManager
@@ -241,6 +243,10 @@ def create_agent_app(
 
     @app.post("/api/v1/static-match/run")
     async def run_static_matcher(req: StaticMatchRunRequest) -> dict[str, Any]:
+        if fx_store is not None:
+            for ccy in await agent_repo.list_non_eur_tx_currencies():
+                with contextlib.suppress(FxRateError):
+                    await fx_store.ensure_loaded(ccy, max_needed_date=date.today())
         fx_fn = fx_store.lookup_rate if fx_store is not None else None
         return await agent_repo.run_static_matcher(
             req,

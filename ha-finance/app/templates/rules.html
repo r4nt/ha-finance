@@ -225,6 +225,119 @@
 </div>
 {% endif %}
 
+{# Untracked Own Accounts (IBANs) #}
+<div class="card">
+  <div class="card-head">
+    <div>
+      <h2>Untracked Own Accounts (IBANs)</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
+        Register closed or unsynced personal IBANs (e.g. broker clearing accounts, external savings). Stage 1 automatically classifies transfers to/from them as <code>transfer_own_untracked</code>. Stored ingestor-only (never exposed to AI agents or exported configs).
+      </p>
+    </div>
+  </div>
+  <form method="post" action="{{ base }}/rules/untracked-iban/add" style="display:flex; flex-wrap:wrap; gap:0.6rem; align-items:flex-end; margin-bottom:0.85rem;">
+    <div style="flex:1 1 200px;">
+      <label for="u_alias" style="margin-top:0;">Account Name</label>
+      <input id="u_alias" name="alias" placeholder="e.g. Flatex Verrechnungskonto" required style="margin-bottom:0;">
+    </div>
+    <div style="flex:1 1 240px;">
+      <label for="u_iban" style="margin-top:0;">IBAN</label>
+      <input id="u_iban" name="iban" placeholder="e.g. DE00 1000 0000 1234 5678 90" required style="margin-bottom:0;">
+    </div>
+    <div style="flex:0 1 160px;">
+      <label for="u_inst" style="margin-top:0;">Bank (optional)</label>
+      <input id="u_inst" name="institution_name" placeholder="e.g. flatex" style="margin-bottom:0;">
+    </div>
+    <button type="submit" class="btn-secondary btn-flat">Add Own IBAN</button>
+  </form>
+  {% if untracked_own_accounts %}
+  <div class="table-wrap">
+    <table class="table-compact">
+      <thead>
+        <tr>
+          <th>Account</th>
+          <th>Bank</th>
+          <th>IBAN (masked)</th>
+          <th class="num">Matched Txs</th>
+          <th>Controls</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ua in untracked_own_accounts %}
+        <tr>
+          <td><strong>{{ ua.alias }}</strong></td>
+          <td class="muted">{{ ua.institution_name or '—' }}</td>
+          <td><code>{{ ua.iban_masked }}</code></td>
+          <td class="num">{{ ua.matched_tx_count }}</td>
+          <td>
+            <form method="post" action="{{ base }}/rules/untracked-iban/{{ ua.id }}/delete" style="display:inline; margin:0;">
+              <button type="submit" class="btn-ghost btn-sm">Remove</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  {% if suggested_own_ibans %}
+  <details class="advanced" style="margin-top:0.85rem;" {% if not untracked_own_accounts %}open{% endif %}>
+    <summary>Suggested Untracked Own / Household IBANs ({{ suggested_own_ibans | length }} detected from unclassified transfers)</summary>
+    <p class="muted" style="margin:0.35rem 0 0.6rem; font-size:0.8rem;">
+      Detected locally from counterparty IBANs matching your account-holder name or surname. Review each row before registering (skip relatives/friends who only send gifts).
+    </p>
+    <div class="table-wrap">
+      <table class="table-compact">
+        <thead>
+          <tr>
+            <th>Match</th>
+            <th>IBAN (masked)</th>
+            <th>Sample Counterparty / Text</th>
+            <th>Date Span</th>
+            <th class="num">Txs</th>
+            <th class="num">Gross</th>
+            <th>Quick Register</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for sug in suggested_own_ibans %}
+          <tr>
+            <td>
+              {% if sug.match_tier == 'own_exact' %}
+                <span class="pill pill-ok">Own Name</span>
+              {% else %}
+                <span class="pill pill-warn">Same Surname</span>
+              {% endif %}
+            </td>
+            <td>
+              <code>{{ sug.iban_masked }}</code>
+              {% if sug.bank_name %}<div class="muted" style="font-size:0.74rem;">{{ sug.bank_name }}</div>{% endif %}
+            </td>
+            <td style="max-width:240px;">
+              <strong>{{ sug.sample_counterparty }}</strong>
+              {% if sug.sample_description %}<div class="muted" style="font-size:0.74rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{{ sug.sample_description }}</div>{% endif %}
+            </td>
+            <td class="muted" style="white-space:nowrap; font-size:0.78rem;">{{ sug.first_date }} &rarr; {{ sug.last_date }}</td>
+            <td class="num">{{ sug.tx_count }}</td>
+            <td class="num"><strong>&euro;{{ sug.gross_amount }}</strong></td>
+            <td style="white-space:nowrap;">
+              <form method="post" action="{{ base }}/rules/untracked-iban/add" style="display:inline-flex; gap:0.35rem; align-items:center; margin:0;">
+                <input type="hidden" name="iban" value="{{ sug.iban }}">
+                <input type="hidden" name="institution_name" value="{{ sug.bank_name }}">
+                <input name="alias" value="{{ sug.suggested_alias }}" required style="width:170px; margin:0; padding:0.25rem 0.45rem; font-size:0.78rem;">
+                <button type="submit" class="btn-secondary btn-sm">Register</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+</div>
+
 {# Rules Table #}
 <div class="card card-flush">
   <div class="card-head">

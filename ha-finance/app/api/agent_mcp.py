@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from datetime import date, datetime
@@ -36,7 +37,7 @@ from app.domain.models import (
     UntrackedAccountUpsertRequest,
 )
 from app.evidence.matcher import EvidenceService
-from app.fx.bundesbank import BundesbankFxStore
+from app.fx.bundesbank import BundesbankFxStore, FxRateError
 from app.ledger.trips import ClusterBy, YearMode, compute_trip_analytics
 
 logger = logging.getLogger(__name__)
@@ -592,6 +593,10 @@ def build_agent_mcp_server(
         sample_limit: Annotated[int, Field(ge=1, le=100)] = 25,
     ) -> dict[str, Any]:
         """Preview/apply static stages; set overwrite_agent=True to upgrade prior LLM matches."""
+        if fx_store is not None:
+            for ccy in await repo.list_non_eur_tx_currencies():
+                with contextlib.suppress(FxRateError):
+                    await fx_store.ensure_loaded(ccy, max_needed_date=date.today())
         fx_fn = fx_store.lookup_rate if fx_store is not None else None
         req = StaticMatchRunRequest(
             stages=stages

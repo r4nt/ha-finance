@@ -1047,8 +1047,9 @@ def create_ingress_app(
             y_val = int(year.strip())
             if 1990 <= y_val <= 2100:
                 sel_year = y_val
-        with contextlib.suppress(FxRateError):
-            await active_fx_store.ensure_loaded("USD", max_needed_date=date.today())
+        for ccy in await ingestor_repo.list_non_eur_tx_currencies():
+            with contextlib.suppress(FxRateError):
+                await active_fx_store.ensure_loaded(ccy, max_needed_date=date.today())
         inputs = await ingestor_repo.get_spending_analytics_inputs()
         analytics = compute_spending_analytics(
             categories=inputs["categories"],
@@ -1230,10 +1231,13 @@ def create_ingress_app(
             await ingestor_repo.get_unlinked_amazon_order_txs(limit=2000)
         ) + len(await ingestor_repo.get_unlinked_amazon_card_txs(limit=2000))
         accounts = (await ingestor_repo.get_dashboard_summary()).get("accounts") or []
+        untracked_own_accounts = await ingestor_repo.list_untracked_own_accounts_ui()
+        suggested_own_ibans = await ingestor_repo.suggest_untracked_own_ibans_ui()
         dry_run_report: dict[str, Any] | None = None
         if preview in {"1", "true", "yes"}:
-            with contextlib.suppress(FxRateError):
-                await active_fx_store.ensure_loaded("USD", max_needed_date=date.today())
+            for ccy in await ingestor_repo.list_non_eur_tx_currencies():
+                with contextlib.suppress(FxRateError):
+                    await active_fx_store.ensure_loaded(ccy, max_needed_date=date.today())
             dry_run_report = await ingestor_repo.run_static_matcher_ui(
                 StaticMatchRunRequest(
                     dry_run=True,
@@ -1252,6 +1256,8 @@ def create_ingress_app(
                 "rules": rules,
                 "categories": categories,
                 "accounts": accounts,
+                "untracked_own_accounts": untracked_own_accounts,
+                "suggested_own_ibans": suggested_own_ibans,
                 "unclassified_count": unclassified_count,
                 "unlinked_amazon_count": unlinked_amazon_count,
                 "new_receipt_review_count": new_receipt_review_count,
@@ -1378,8 +1384,9 @@ def create_ingress_app(
         if "amazon_evidence" in stages and orchestrator is not None:
             amz_res = await orchestrator.rematch_stored_amazon_orders()
             amz_links_created = int(amz_res.get("links_created") or 0)
-        with contextlib.suppress(FxRateError):
-            await active_fx_store.ensure_loaded("USD", max_needed_date=date.today())
+        for ccy in await ingestor_repo.list_non_eur_tx_currencies():
+            with contextlib.suppress(FxRateError):
+                await active_fx_store.ensure_loaded(ccy, max_needed_date=date.today())
         res = await ingestor_repo.run_static_matcher_ui(
             StaticMatchRunRequest(
                 stages=stages,
@@ -1486,6 +1493,35 @@ def create_ingress_app(
     async def delete_rule_route(request: Request, rule_id: UUID) -> RedirectResponse:
         await ingestor_repo.delete_rule_ui(rule_id)
         return ingress_redirect(request, "/rules", msg="Rule deleted.")
+
+    @app.post("/rules/untracked-iban/add")
+    async def add_untracked_iban_route(
+        request: Request,
+        alias: str = Form(...),
+        iban: str = Form(...),
+        institution_name: str = Form(default=""),
+    ) -> RedirectResponse:
+        try:
+            res = await ingestor_repo.upsert_untracked_own_iban_ui(
+                alias=alias,
+                iban=iban,
+                institution_name=institution_name,
+            )
+        except ValueError as exc:
+            return ingress_redirect(request, "/rules", err=str(exc))
+        return ingress_redirect(
+            request,
+            "/rules",
+            msg=(
+                f"Registered untracked own IBAN '{res['alias']}' ({res['iban_masked']}). "
+                "Run Preview / Apply Static Matches to classify its transfers."
+            ),
+        )
+
+    @app.post("/rules/untracked-iban/{account_id}/delete")
+    async def delete_untracked_iban_route(request: Request, account_id: UUID) -> RedirectResponse:
+        await ingestor_repo.delete_untracked_own_account_ui(account_id)
+        return ingress_redirect(request, "/rules", msg="Untracked own IBAN removed.")
 
     @app.get("/rules/export.json")
     async def export_portable_config_route() -> Response:

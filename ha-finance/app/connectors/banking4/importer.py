@@ -54,6 +54,7 @@ _GERMAN_BLZ_NAMES: dict[str, str] = {
     "70040041": "Commerzbank",
     "37040044": "Commerzbank",
     "70090500": "Sparda-Bank",
+    "76090500": "Sparda-Bank Nürnberg",
     "20130600": "Barclays",
     "20120700": "Hanseatic Bank",
     "50010700": "Bank of Scotland",
@@ -212,6 +213,14 @@ class OverlapAnalysis:
 
 def _norm_iban(val: str | None) -> str:
     return "".join((val or "").split()).upper()
+
+
+def resolve_bank_name_from_iban(iban: str | None) -> str:
+    """Resolve a human-readable German bank name from a DE IBAN's embedded 8-digit BLZ."""
+    norm = _norm_iban(iban)
+    if len(norm) >= 12 and norm.startswith("DE") and norm[4:12].isdigit():
+        return _GERMAN_BLZ_NAMES.get(norm[4:12], "")
+    return ""
 
 
 def _extract_blz(b4_acct: Banking4Account) -> str:

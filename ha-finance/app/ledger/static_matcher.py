@@ -7,9 +7,10 @@ classification batch path so every static run supports one-click rollback.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -174,8 +175,37 @@ _TRANSFER_CUE_RE = re.compile(
     r"(?:uebertrag|übertrag|umbuchung|eigenuebertrag|eigenübertrag|"
     r"kreditkartenabrechnung|visa[\-\s]?abrechnung|abrechnung\s+visa|visa[\-\s]?karte|"
     r"verrechnungskonto|tagesgeld|einzahlung|auszahlung|einlage|clearing|"
-    r"paypal|trade\s*republic|comdirect|dkb\b|deutsche\s+kreditbank|"
+    r"trade\s*republic|comdirect|dkb\b|deutsche\s+kreditbank|"
     r"girokonto|kontoausgleich|ausgleich\s+visa|abbuchung\s+vom\s+girokonto)",
+    re.IGNORECASE,
+)
+
+_CARD_SETTLEMENT_CUE_RE = re.compile(
+    r"(?:kreditkartenabrechnung|monatsabrechnung|visa[\-\s]?abr\.?|"
+    r"visa[\-\s]?abrechnung|abrechnung\s+visa|abbuchung\s+vom\s+girokonto|"
+    r"einzug\s+vom\s+girokonto|ausgleich\s+(?:visa|kreditkarte|konto)|"
+    r"(?:uebertrag|übertrag|ueberweisung|überweisung)\s+(?:von\s+girokonto\s+)?auf\s+"
+    r"(?:visa|kreditkarte|mastercard)|"
+    r"lastschr(?:ift|\.)?\s*kreditkarte|credit\s+card\s+(?:payment|settlement|bill))",
+    re.IGNORECASE,
+)
+_CARD_STANDALONE_CREDIT_RE = re.compile(
+    r"^\s*(?:lastschrift|abbuchung\s+vom\s+girokonto|summe\s+monatsabrechnung\s+visa|"
+    r"einzug\s+vom\s+girokonto|ausgleich\s+(?:visa|kreditkarte))\s*$",
+    re.IGNORECASE,
+)
+_CARD_SURPLUS_PAYOUT_RE = re.compile(
+    r"(?:guthabenauszahlung|kreditkartenabrechnung|monatsabrechnung|"
+    r"umbuchung|überweisung\s+vom\s+kreditkartenkonto|ueberweisung\s+vom\s+kreditkartenkonto)",
+    re.IGNORECASE,
+)
+_PAYPAL_WALLET_TRANSFER_RE = re.compile(
+    r"(?:transfer\s+(?:to|from)\s+bank|abbuchung\s+auf\s+bankkonto|"
+    r"guthaben\s*(?:auflad|abbuch|auszahl)|bank\s+account\s+(?:transfer|withdrawal|top[\-\s]?up))",
+    re.IGNORECASE,
+)
+_PAYPAL_MERCHANT_BANK_RE = re.compile(
+    r"(?:ihr\s+einkauf\s+bei|pp\.\d{4}\.pp|paypal\.\.)",
     re.IGNORECASE,
 )
 
@@ -704,44 +734,108 @@ def _is_paypal_account(acct: dict[str, Any]) -> bool:
     return "paypal" in hay
 
 
+def _account_known_ibans(acct: dict[str, Any]) -> set[str]:
+    ibans: set[str] = set()
+    ext = _norm_iban(acct.get("external_id"))
+    if len(ext) >= 15 and re.match(r"^[A-Z]{2}\d{2}", ext):
+        ibans.add(ext)
+    for raw in acct.get("known_ibans") or ():
+        norm = _norm_iban(str(raw))
+        if len(norm) >= 15:
+            ibans.add(norm)
+    return ibans
+
+
+def _same_holder_name_signal(out_tx: dict[str, Any], in_tx: dict[str, Any]) -> bool:
+    cp_out = re.sub(r"[^a-z0-9]+", " ", str(out_tx.get("counterparty_name") or "").lower()).strip()
+    cp_in = re.sub(r"[^a-z0-9]+", " ", str(in_tx.get("counterparty_name") or "").lower()).strip()
+    if len(cp_out) < 5 or len(cp_in) < 5:
+        return False
+    if cp_out == cp_in or cp_out in cp_in or cp_in in cp_out:
+        return True
+    toks_out = {w for w in cp_out.split() if len(w) >= 3}
+    toks_in = {w for w in cp_in.split() if len(w) >= 3}
+    return len(toks_out & toks_in) >= 2
+
+
+def _has_strong_self_transfer_signal(
+    out_tx: dict[str, Any],
+    in_tx: dict[str, Any],
+    out_acct: dict[str, Any],
+    in_acct: dict[str, Any],
+) -> bool:
+    """True when legs match via tracked IBAN or shared account-holder name."""
+    out_iban = _norm_iban(out_tx.get("counterparty_iban"))
+    in_iban = _norm_iban(in_tx.get("counterparty_iban"))
+    if (out_iban and out_iban in _account_known_ibans(in_acct)) or (
+        in_iban and in_iban in _account_known_ibans(out_acct)
+    ):
+        return True
+    return _same_holder_name_signal(out_tx, in_tx)
+
+
 def _pair_has_transfer_signal(
     out_tx: dict[str, Any],
     in_tx: dict[str, Any],
     out_acct: dict[str, Any],
     in_acct: dict[str, Any],
 ) -> bool:
-    # 1. Credit card settlement (Girokonto <-> Visa/Mastercard) is always deterministic
-    if (
-        out_acct.get("account_type") == "credit_card"
-        or in_acct.get("account_type") == "credit_card"
-    ):
+    out_type = str(out_acct.get("account_type") or "")
+    in_type = str(in_acct.get("account_type") or "")
+    out_is_pp = _is_paypal_account(out_acct)
+    in_is_pp = _is_paypal_account(in_acct)
+    out_txt = _full_text(out_tx)
+    in_txt = _full_text(in_tx)
+
+    # 0. PayPal accounts: pass-through merchant purchases/refunds are SAME-SIGN and handled by
+    # Stage 2. In Stage 1 (opposite-sign), ONLY allow explicit wallet top-up / bank withdrawal legs,
+    # never merchant purchases or refunds (which otherwise collide with unrelated bank debits).
+    if out_is_pp or in_is_pp:
+        if out_type == "credit_card" or in_type == "credit_card":
+            return False
+        pp_txt = out_txt if out_is_pp else in_txt
+        bank_txt = in_txt if out_is_pp else out_txt
+        if _PAYPAL_MERCHANT_BANK_RE.search(bank_txt):
+            return False
+        return bool(_PAYPAL_WALLET_TRANSFER_RE.search(pp_txt))
+
+    # 1. Credit card settlement: strictly between checking/savings and credit_card with explicit
+    # settlement wording (never card<->card, never arbitrary equal-amount merchant refunds).
+    if out_type == "credit_card" or in_type == "credit_card":
+        other_type = out_type if in_type == "credit_card" else in_type
+        if other_type not in {"checking", "savings"}:
+            return False
+        if in_type == "credit_card":
+            # Normal monthly card payoff: checking outflow -> credit_card inflow
+            in_desc = str(in_tx.get("description") or "").strip()
+            in_cp = str(in_tx.get("counterparty_name") or "").strip()
+            return bool(
+                _CARD_SETTLEMENT_CUE_RE.search(out_txt)
+                or _CARD_SETTLEMENT_CUE_RE.search(in_txt)
+                or (
+                    _CARD_STANDALONE_CREDIT_RE.match(in_desc)
+                    and (not in_cp or _CARD_STANDALONE_CREDIT_RE.match(in_cp))
+                )
+            )
+        # Reverse direction: credit_card surplus payout -> checking inflow
+        return bool(
+            _CARD_SURPLUS_PAYOUT_RE.search(out_txt) or _CARD_SURPLUS_PAYOUT_RE.search(in_txt)
+        )
+
+    # 2. Exact counterparty IBAN matches any known IBAN of the other tracked account
+    if _has_strong_self_transfer_signal(out_tx, in_tx, out_acct, in_acct):
         return True
-    # 2. Exact counterparty IBAN matches the other tracked account's external_id
-    out_iban = _norm_iban(out_tx.get("counterparty_iban"))
-    in_iban = _norm_iban(in_tx.get("counterparty_iban"))
-    out_ext = _norm_iban(out_acct.get("external_id"))
-    in_ext = _norm_iban(in_acct.get("external_id"))
-    if (len(in_ext) >= 15 and out_iban == in_ext) or (len(out_ext) >= 15 and in_iban == out_ext):
-        return True
-    # 3. Self-transfer signature: both legs carry the same counterparty name (account holder)
-    cp_out = re.sub(r"[^a-z0-9]+", " ", str(out_tx.get("counterparty_name") or "").lower()).strip()
-    cp_in = re.sub(r"[^a-z0-9]+", " ", str(in_tx.get("counterparty_name") or "").lower()).strip()
-    if len(cp_out) >= 5 and len(cp_in) >= 5:
-        if cp_out == cp_in or cp_out in cp_in or cp_in in cp_out:
-            return True
-        toks_out = {w for w in cp_out.split() if len(w) >= 3}
-        toks_in = {w for w in cp_in.split() if len(w) >= 3}
-        if len(toks_out & toks_in) >= 2:
-            return True
-    # 4. Own-transfer cue or the partner institution name appears on either leg
-    txt = f"{_full_text(out_tx)} {_full_text(in_tx)}"
+
+    # 3. Own-transfer cue or the PARTNER institution name appearing on the opposite leg
+    # (never match an account's own institution name inside its own booking text, e.g. DKB card!)
+    txt = f"{out_txt} {in_txt}"
     if _TRANSFER_CUE_RE.search(txt):
         return True
-    for inst in (out_acct.get("institution_name"), in_acct.get("institution_name")):
-        clean_inst = str(inst or "").strip()
-        if len(clean_inst) >= 3 and clean_inst.lower() in txt.lower():
-            return True
-    return False
+    out_inst = str(out_acct.get("institution_name") or "").strip().lower()
+    in_inst = str(in_acct.get("institution_name") or "").strip().lower()
+    if len(out_inst) >= 3 and out_inst in in_txt.lower():
+        return True
+    return len(in_inst) >= 3 and in_inst in out_txt.lower()
 
 
 def _extract_invoice_refs(text: str) -> set[str]:
@@ -928,6 +1022,50 @@ def _classify_amazon_item(item_title: str) -> str | None:
     return None
 
 
+def _paypal_fx_merchant_overlap(bank_tx: dict[str, Any], pp_tx: dict[str, Any]) -> bool:
+    """Strict merchant overlap for FX-converted PayPal pass-through matching.
+
+    Strips whitespace/punctuation so German SEPA line-wrapped merchant names (e.g.
+    'Expressc o Services, LLC' or 'PAYPAL..BLAKEELEARN') still match PayPal's counterparty name.
+    """
+    pp_cp = str(pp_tx.get("counterparty_name") or pp_tx.get("merchant_raw") or "").strip()
+    if not pp_cp:
+        return False
+    b_full = _full_text(bank_tx)
+    p_compact = re.sub(r"[^a-z0-9]+", "", pp_cp.lower())
+    b_compact = re.sub(r"[^a-z0-9]+", "", b_full.lower())
+    if len(p_compact) >= 5 and (p_compact in b_compact or p_compact[:7] in b_compact):
+        return True
+    # Leading meaningful token (handles truncated PayPal Visa descriptors like 'SEEEDDENWGW')
+    p_toks = [
+        w
+        for w in re.findall(r"[a-z0-9]{5,}", pp_cp.lower())
+        if w not in _REFUND_GENERIC_TOKENS and not w.isdigit()
+    ]
+    return bool(p_toks and p_toks[0] in b_compact)
+
+
+def _matches_own_iban_or_de_blz_kto(tx: dict[str, Any], known_ibans: set[str]) -> str | None:
+    """Match a tx against known own IBANs by exact counterparty_iban or German BLZ+Kto in text."""
+    if not known_ibans:
+        return None
+    cp_iban = _norm_iban(tx.get("counterparty_iban"))
+    if cp_iban and cp_iban in known_ibans:
+        return cp_iban
+    # Fallback for German closing/legacy wires where banks omit counterparty_iban and print
+    # 'BLZ <8-digit> Kto <acct-no>' (often line-wrapped across counterparty + description).
+    compact = re.sub(r"\s+", "", _full_text(tx))
+    if not compact:
+        return None
+    for iban in sorted(known_ibans):
+        if len(iban) == 22 and iban.startswith("DE") and iban[4:].isdigit():
+            blz = iban[4:12]
+            kto = iban[12:22].lstrip("0")
+            if len(kto) >= 6 and blz in compact and kto in compact:
+                return iban
+    return None
+
+
 def build_static_match_plan(
     *,
     unclassified_txs: list[dict[str, Any]],
@@ -942,6 +1080,8 @@ def build_static_match_plan(
     category_ids_by_slug: dict[str, UUID] | None = None,
     evidence_by_tx_id: dict[str, list[dict[str, Any]]] | None = None,
     existing_agent_by_tx_id: dict[str, dict[str, Any]] | None = None,
+    untracked_wire_outs: list[dict[str, Any]] | None = None,
+    untracked_own_accounts: list[dict[str, Any]] | None = None,
     sample_limit: int = 25,
 ) -> StaticMatchPlan:
     """Build a deterministic, conflict-free classification plan across enabled stages."""
@@ -982,7 +1122,16 @@ def build_static_match_plan(
                     o_acct.get("account_type") == "credit_card"
                     or i_acct.get("account_type") == "credit_card"
                 )
-                pair_max_sec = (days_window + 3) * 86400 if is_card_pair else max_delta_sec
+                strong_self = not is_card_pair and _has_strong_self_transfer_signal(
+                    ot, it, o_acct, i_acct
+                )
+                if is_card_pair:
+                    pair_max_sec = (days_window + 3) * 86400
+                elif strong_self:
+                    # Clearing/brokerage self-transfers occasionally settle 6-10 calendar days apart
+                    pair_max_sec = max(days_window + 5, 10) * 86400
+                else:
+                    pair_max_sec = max_delta_sec
                 delta = abs((_to_dt(it["booked_at"]) - o_dt).total_seconds())
                 if delta > pair_max_sec:
                     continue
@@ -1083,6 +1232,159 @@ def build_static_match_plan(
                         _sample_entry(t, reason=note, flow_type="transfer_internal")
                     )
 
+        # 1c. Standalone pre-history credit card payoff credits (e.g. monthly 'Lastschrift' on a
+        # credit card older than the corresponding checking account's tracked history)
+        checking_min_by_inst: dict[str, date] = {}
+        for a in accounts:
+            if a.get("account_type") not in {"checking", "savings"} or _is_paypal_account(a):
+                continue
+            inst_key = str(a.get("institution_name") or "").strip().lower()
+            raw_min = a.get("min_booked_at")
+            if not inst_key or raw_min is None:
+                continue
+            min_d = (
+                raw_min.date()
+                if isinstance(raw_min, datetime)
+                else (raw_min if isinstance(raw_min, date) else _to_dt(raw_min).date())
+            )
+            prev_min = checking_min_by_inst.get(inst_key)
+            if prev_min is None or min_d < prev_min:
+                checking_min_by_inst[inst_key] = min_d
+
+        for t in unclassified_txs:
+            tid = str(t["id"])
+            if tid in claimed_ids:
+                continue
+            amt = Decimal(str(t["amount"]))
+            if amt <= 0:
+                continue
+            acct = acct_by_id.get(str(t["account_id"]), {})
+            if acct.get("account_type") != "credit_card":
+                continue
+            desc = str(t.get("description") or "").strip()
+            cp = str(t.get("counterparty_name") or "").strip()
+            if not (
+                _CARD_STANDALONE_CREDIT_RE.match(desc)
+                and (not cp or _CARD_STANDALONE_CREDIT_RE.match(cp))
+            ):
+                continue
+            inst_key = str(acct.get("institution_name") or "").strip().lower()
+            min_chk = checking_min_by_inst.get(inst_key)
+            tx_date = _to_dt(t["booked_at"]).date()
+            # Only classify as untracked when there is NO tracked checking history covering this
+            # date for the card's institution (prevents swallowing missed tracked settlements).
+            if min_chk is not None and tx_date >= min_chk:
+                continue
+            claimed_ids.add(tid)
+            note = (
+                f"Pre-history credit card payoff ({acct.get('alias') or 'credit_card'}, "
+                f"checking side outside tracked history)"
+            )
+            plan.items.append(
+                ClassifyItemInput(
+                    tx_id=UUID(tid),
+                    allocations=[
+                        AllocationInput(
+                            amount=amt,
+                            flow_type=FlowType.TRANSFER_OWN_UNTRACKED,
+                            tags=["static_matcher", "card_settlement_untracked"],
+                            note=note,
+                        )
+                    ],
+                )
+            )
+            plan.stage_counts["transfers"] += 1
+            if len(plan.samples_by_stage["transfers"]) < sample_limit:
+                plan.samples_by_stage["transfers"].append(
+                    _sample_entry(t, reason=note, flow_type="transfer_own_untracked")
+                )
+
+        # 1d. Transfers to/from registered untracked own IBANs (e.g. closed broker clearing
+        # account, external savings account) OR to/from a tracked account outside its synced range
+        untracked_iban_targets: list[tuple[dict[str, Any], set[str]]] = [
+            (ua, ibans)
+            for ua in (untracked_own_accounts or ())
+            if (ibans := _account_known_ibans(ua))
+        ]
+        tracked_bounds: list[tuple[dict[str, Any], set[str], date | None, date | None]] = []
+        for a in accounts:
+            ibans = _account_known_ibans(a)
+            if not ibans:
+                continue
+            rmin, rmax = a.get("min_booked_at"), a.get("max_booked_at")
+            dmin = (
+                rmin.date()
+                if isinstance(rmin, datetime)
+                else (rmin if isinstance(rmin, date) else (_to_dt(rmin).date() if rmin else None))
+            )
+            dmax = (
+                rmax.date()
+                if isinstance(rmax, datetime)
+                else (rmax if isinstance(rmax, date) else (_to_dt(rmax).date() if rmax else None))
+            )
+            tracked_bounds.append((a, ibans, dmin, dmax))
+
+        if untracked_iban_targets or tracked_bounds:
+            for t in unclassified_txs:
+                tid = str(t["id"])
+                if tid in claimed_ids:
+                    continue
+                t_aid = str(t["account_id"])
+                tx_date = _to_dt(t["booked_at"]).date()
+                matched_target: dict[str, Any] | None = None
+                match_label = ""
+
+                for ua, ibans in untracked_iban_targets:
+                    if str(ua["id"]) == t_aid:
+                        continue
+                    if _matches_own_iban_or_de_blz_kto(t, ibans):
+                        matched_target = ua
+                        match_label = (
+                            f"Own untracked account transfer ({ua.get('alias') or 'untracked'})"
+                        )
+                        break
+
+                if matched_target is None:
+                    cp_iban = _norm_iban(t.get("counterparty_iban"))
+                    if cp_iban:
+                        for ta, ibans, dmin, dmax in tracked_bounds:
+                            if str(ta["id"]) == t_aid or cp_iban not in ibans:
+                                continue
+                            # Outside tracked account's synced history (Stage 1a already paired
+                            # transfers whose opposite leg fell inside [dmin, dmax]).
+                            if (dmin is not None and tx_date < dmin - timedelta(days=1)) or (
+                                dmax is not None and tx_date > dmax
+                            ):
+                                matched_target = ta
+                                match_label = (
+                                    f"Transfer with own account ({ta.get('alias') or 'account'}, "
+                                    f"outside tracked date range)"
+                                )
+                                break
+
+                if matched_target is None:
+                    continue
+                claimed_ids.add(tid)
+                plan.items.append(
+                    ClassifyItemInput(
+                        tx_id=UUID(tid),
+                        allocations=[
+                            AllocationInput(
+                                amount=Decimal(str(t["amount"])),
+                                flow_type=FlowType.TRANSFER_OWN_UNTRACKED,
+                                counterparty_account_id=UUID(str(matched_target["id"])),
+                                tags=["static_matcher", "own_iban_untracked"],
+                                note=match_label,
+                            )
+                        ],
+                    )
+                )
+                plan.stage_counts["transfers"] += 1
+                if len(plan.samples_by_stage["transfers"]) < sample_limit:
+                    plan.samples_by_stage["transfers"].append(
+                        _sample_entry(t, reason=match_label, flow_type="transfer_own_untracked")
+                    )
+
     # --- Stage 2: Bidirectional PayPal Pass-Through Bank/Card Deduplication ---
     if "paypal_passthrough" in stages and paypal_acct_ids:
         pp_by_key: dict[tuple[str, Decimal], list[dict[str, Any]]] = {}
@@ -1113,6 +1415,7 @@ def build_static_match_plan(
                 continue
             b_ccy = str(bt.get("currency") or "EUR").strip().upper()
             b_eff_d = _effective_tx_date(bt)
+            b_booked_d = _to_dt(bt["booked_at"]).date()
             b_toks = {
                 w
                 for w in re.findall(r"[a-z0-9]{4,}", b_full.lower())
@@ -1121,7 +1424,8 @@ def build_static_match_plan(
             max_fwd = days_window + 2 if b_amt > 0 else days_window + 1
             for pt in pp_by_key.get((b_ccy, b_amt), []):
                 p_eff_d = _effective_tx_date(pt)
-                diff_days = (b_eff_d - p_eff_d).days
+                diff_eff = (b_eff_d - p_eff_d).days
+                diff_booked = (b_booked_d - p_eff_d).days
                 p_toks = {
                     w
                     for w in re.findall(r"[a-z0-9]{4,}", _full_text(pt).lower())
@@ -1129,15 +1433,23 @@ def build_static_match_plan(
                 }
                 token_overlap = bool(b_toks & p_toks)
                 if has_pp_mention:
-                    if not (-1 <= diff_days <= max_fwd):
+                    eff_ok = -1 <= diff_eff <= max_fwd
+                    # Card-funded PayPal purchases: card value_date/'vom' is often the order
+                    # authorization date (2-6d BEFORE PayPal captures on shipment), while the
+                    # card booked_at posts 0-6d AFTER PayPal capture.
+                    booked_ok = -1 <= diff_booked <= max_fwd and -7 <= diff_eff <= max_fwd
+                    if not (eff_ok or booked_ok):
                         continue
                 else:
                     # Credit card leg without 'PAYPAL' text: require tight +-3d window AND
                     # explicit merchant token overlap (e.g. Visa 'LUFTHANSA' <-> PayPal 'Lufthansa')
-                    if not (-3 <= diff_days <= 3 and token_overlap):
+                    if not (-3 <= diff_eff <= 3 and token_overlap):
                         continue
                 mismatch_rank = 0 if token_overlap else 1
-                pp_candidates.append((mismatch_rank, float(abs(diff_days)), bt, pt))
+                best_diff = (
+                    min(abs(diff_eff), abs(diff_booked)) if has_pp_mention else abs(diff_eff)
+                )
+                pp_candidates.append((mismatch_rank, float(best_diff), bt, pt))
 
         pp_candidates.sort(key=lambda c: (c[0], c[1], str(c[2]["id"])))
         used_pp_ids: set[str] = set()
@@ -1175,19 +1487,134 @@ def build_static_match_plan(
                     _sample_entry(bt, reason=note, flow_type="transfer_internal")
                 )
 
+        # 2b. Cross-currency PayPal pass-throughs (e.g. PayPal USD/GBP charge -> Bank/Card EUR)
+        # Requires explicit 'PayPal' mention on bank leg, strict merchant overlap, and FX match
+        # within 8% (covers PayPal's ~3.5-4.5% currency conversion spread over ECB rates).
+        if fx_lookup is not None:
+            fx_pp_non_eur = [
+                pt
+                for pt in all_paypal_outflows
+                if str(pt["id"]) not in used_pp_ids
+                and Decimal(str(pt["amount"])) != 0
+                and str(pt["account_id"]) in paypal_acct_ids
+                and str(pt.get("currency") or "EUR").strip().upper() != "EUR"
+            ]
+            if fx_pp_non_eur:
+                fx_pp_candidates: list[tuple[Decimal, float, dict[str, Any], dict[str, Any]]] = []
+                for bt in unclassified_txs:
+                    bid = str(bt["id"])
+                    if bid in claimed_ids:
+                        continue
+                    baid = str(bt["account_id"])
+                    if baid in paypal_acct_ids:
+                        continue
+                    b_acct = acct_by_id.get(baid, {})
+                    if b_acct.get("account_type") not in {"checking", "savings", "credit_card"}:
+                        continue
+                    b_amt = Decimal(str(bt["amount"]))
+                    if b_amt == 0:
+                        continue
+                    if str(bt.get("currency") or "EUR").strip().upper() != "EUR":
+                        continue
+                    if not _PAYPAL_RE.search(_full_text(bt)):
+                        continue
+                    b_eff_d = _effective_tx_date(bt)
+                    b_booked_d = _to_dt(bt["booked_at"]).date()
+                    max_fwd = days_window + 2 if b_amt > 0 else days_window + 1
+                    for pt in fx_pp_non_eur:
+                        p_amt = Decimal(str(pt["amount"]))
+                        if (b_amt < 0) != (p_amt < 0):
+                            continue
+                        p_eff_d = _effective_tx_date(pt)
+                        diff_eff = (b_eff_d - p_eff_d).days
+                        diff_booked = (b_booked_d - p_eff_d).days
+                        eff_ok = -1 <= diff_eff <= max_fwd
+                        booked_ok = -1 <= diff_booked <= max_fwd and -7 <= diff_eff <= max_fwd
+                        if not (eff_ok or booked_ok):
+                            continue
+                        if not _paypal_fx_merchant_overlap(bt, pt):
+                            continue
+                        p_ccy = str(pt.get("currency") or "").strip().upper()
+                        try:
+                            rate, _ = fx_lookup(p_ccy, p_eff_d)
+                        except Exception:  # noqa: BLE001
+                            rate = Decimal("0")
+                        if rate <= 0:
+                            continue
+                        expected_eur = abs(p_amt) / rate
+                        rel_diff = abs(abs(b_amt) - expected_eur) / expected_eur
+                        if rel_diff <= Decimal("0.08"):
+                            best_diff = min(abs(diff_eff), abs(diff_booked))
+                            fx_pp_candidates.append((rel_diff, float(best_diff), bt, pt))
+
+                fx_pp_candidates.sort(key=lambda c: (c[0], c[1], str(c[2]["id"])))
+                for _, _, bt, pt in fx_pp_candidates:
+                    bid, pid = str(bt["id"]), str(pt["id"])
+                    if bid in claimed_ids or pid in used_pp_ids:
+                        continue
+                    claimed_ids.add(bid)
+                    used_pp_ids.add(pid)
+                    b_amt = Decimal(str(bt["amount"]))
+                    p_ccy = str(pt.get("currency") or "").strip().upper()
+                    pp_merchant = str(
+                        pt.get("counterparty_name") or pt.get("description") or "PayPal"
+                    )[:50]
+                    note = (
+                        f"PayPal FX pass-through ({p_ccy}→EUR) for {pp_merchant} "
+                        f"(tracked on PayPal account)"
+                    )
+                    tags = ["static_matcher", "paypal_passthrough", "paypal_fx_passthrough"]
+                    if b_amt > 0:
+                        tags.append("paypal_refund_passthrough")
+                    plan.items.append(
+                        ClassifyItemInput(
+                            tx_id=UUID(bid),
+                            allocations=[
+                                AllocationInput(
+                                    amount=b_amt,
+                                    flow_type=FlowType.TRANSFER_INTERNAL,
+                                    counterparty_account_id=UUID(str(pt["account_id"])),
+                                    tags=tags,
+                                    note=note,
+                                )
+                            ],
+                        )
+                    )
+                    plan.stage_counts["paypal_passthrough"] += 1
+                    if len(plan.samples_by_stage["paypal_passthrough"]) < sample_limit:
+                        plan.samples_by_stage["paypal_passthrough"].append(
+                            _sample_entry(bt, reason=note, flow_type="transfer_internal")
+                        )
+
     # --- Stage 3: Cross-Currency Brokerage Wire Transfers (e.g. Schwab USD -> DE Bank EUR) ---
     if "fx_wires" in stages and fx_lookup is not None:
-        wire_outs = [
-            t
-            for t in unclassified_txs
-            if str(t["id"]) not in claimed_ids
-            and Decimal(str(t["amount"])) < 0
-            and str(t.get("currency") or "EUR").strip().upper() != "EUR"
-            and (
-                acct_by_id.get(str(t["account_id"]), {}).get("account_type") == "brokerage"
-                or _WIRE_OUT_RE.search(_full_text(t))
-            )
-        ]
+        seen_wire_out_ids: set[str] = set()
+        wire_outs: list[dict[str, Any]] = []
+        for t in unclassified_txs:
+            tid = str(t["id"])
+            if (
+                tid not in claimed_ids
+                and Decimal(str(t["amount"])) < 0
+                and str(t.get("currency") or "EUR").strip().upper() != "EUR"
+                and (
+                    acct_by_id.get(str(t["account_id"]), {}).get("account_type") == "brokerage"
+                    or _WIRE_OUT_RE.search(_full_text(t))
+                )
+            ):
+                seen_wire_out_ids.add(tid)
+                wire_outs.append(t)
+        # Also include previously classified transfer_own_untracked brokerage wires so importing
+        # historical checking data later automatically upgrades them to paired transfer_internal!
+        for t in untracked_wire_outs or ():
+            tid = str(t["id"])
+            if (
+                tid not in claimed_ids
+                and tid not in seen_wire_out_ids
+                and Decimal(str(t["amount"])) < 0
+                and str(t.get("currency") or "EUR").strip().upper() != "EUR"
+            ):
+                seen_wire_out_ids.add(tid)
+                wire_outs.append(t)
         eur_ins = [
             t
             for t in unclassified_txs
@@ -1756,7 +2183,13 @@ def build_static_match_plan(
             a0 = item.allocations[0]
             tid = str(item.tx_id)
             alloc_tags = set(a0.tags)
-            if "internal_transfer" in alloc_tags or "card_settlement" in alloc_tags:
+            if (
+                "internal_transfer" in alloc_tags
+                or "card_settlement" in alloc_tags
+                or "card_rollover" in alloc_tags
+                or "card_settlement_untracked" in alloc_tags
+                or "own_iban_untracked" in alloc_tags
+            ):
                 tx_stage_by_id[tid] = "transfers"
             elif "paypal_passthrough" in alloc_tags:
                 tx_stage_by_id[tid] = "paypal_passthrough"
@@ -1846,3 +2279,160 @@ def build_static_match_plan(
             plan.samples_by_stage[st_name] = updated_samps
 
     return plan
+
+
+_HOLDER_TOKEN_STOP = frozenset(
+    {
+        "bank",
+        "giro",
+        "konto",
+        "girokonto",
+        "visa",
+        "karte",
+        "kreditkarte",
+        "comdirect",
+        "dkb",
+        "trade",
+        "republic",
+        "consorsbank",
+        "flatex",
+        "paypal",
+        "oder",
+        "und",
+        "herr",
+        "frau",
+        "iban",
+        "end",
+        "ref",
+        "nicht",
+        "angegeben",
+        "uebertrag",
+        "übertrag",
+        "umbuchung",
+        "ausgleich",
+        "kontoaufloesung",
+        "kontoauflösung",
+        "kontoschliessung",
+        "kontoschließung",
+        "gmbh",
+        "ag",
+        "einzug",
+        "fuer",
+        "für",
+        "vom",
+        "auszahlung",
+        "einzahlung",
+    }
+)
+_LOAN_DESC_RE = re.compile(r"\b(?:tilg|zins\s+\d|darlehen|hypothek)\b", re.IGNORECASE)
+
+
+def _holder_name_tokens(text: str | None) -> list[str]:
+    return [
+        w for w in re.findall(r"[a-zäöüß]{3,}", (text or "").lower()) if w not in _HOLDER_TOKEN_STOP
+    ]
+
+
+def _is_valid_iban(iban: str) -> bool:
+    if not re.match(r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$", iban):
+        return False
+    # German IBANs are strictly 22 characters (DE + 2 check + 8 BLZ + 10 Kto)
+    return not (iban.startswith("DE") and len(iban) != 22)
+
+
+def suggest_untracked_own_ibans(
+    *,
+    holder_seed_names: list[str],
+    unclassified_iban_groups: list[dict[str, Any]],
+    known_ibans: set[str],
+    bank_resolver: Callable[[str], str] | None = None,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """Suggest unregistered own/household IBANs from unclassified transactions.
+
+    Pure, deterministic helper: learns the account holder's name tokens from already-confirmed
+    internal transfers / tracked-IBAN counterparties (zero hardcoded names), then ranks unknown
+    counterparty IBANs whose counterparty name matches the holder or household surname.
+    """
+    tok_counts: Counter[str] = Counter()
+    for name in holder_seed_names:
+        for tok in set(_holder_name_tokens(name)):
+            tok_counts[tok] += 1
+    if not tok_counts:
+        return []
+    min_freq = max(2, int(len(holder_seed_names) * 0.15))
+    holder_tokens = {t for t, c in tok_counts.items() if c >= min_freq}
+    if not holder_tokens:
+        # Small dataset bootstrap: take top 2 tokens
+        holder_tokens = {t for t, _ in tok_counts.most_common(2)}
+
+    norm_known = {_norm_iban(i) for i in known_ibans if i}
+    suggestions: list[dict[str, Any]] = []
+
+    for grp in unclassified_iban_groups:
+        iban = _norm_iban(grp.get("iban"))
+        if not iban or iban in norm_known or not _is_valid_iban(iban):
+            continue
+        n_tx = int(grp.get("tx_count") or 0)
+        gross = Decimal(str(grp.get("gross_amount") or "0"))
+        if n_tx < 2 and gross < Decimal("100"):
+            continue
+        descs = [str(d or "") for d in (grp.get("sample_descriptions") or ())]
+        if any(_LOAN_DESC_RE.search(d) for d in descs[:5]):
+            continue
+        cps = [str(c or "") for c in (grp.get("counterparty_names") or ()) if c]
+        if not cps:
+            continue
+
+        full_matches = 0
+        surname_matches = 0
+        for cp in cps:
+            toks = set(_holder_name_tokens(cp))
+            overlap = toks & holder_tokens
+            if len(overlap) >= 2:
+                full_matches += 1
+            elif len(overlap) == 1 and len(toks) <= 3:
+                surname_matches += 1
+
+        if full_matches > 0:
+            match_tier = "own_exact"
+        elif surname_matches > 0 and (n_tx >= 3 or gross >= Decimal("1000")):
+            match_tier = "household_surname"
+        else:
+            continue
+
+        bank = bank_resolver(iban) if bank_resolver is not None else ""
+        last4 = iban[-4:]
+        if match_tier == "household_surname":
+            # Use the distinct person's name + bank for household suggestions
+            clean_cp = re.sub(r"\s+", " ", cps[0]).strip().title()[:32]
+            suggested_alias = f"{clean_cp} ({bank or last4})"
+        elif bank:
+            suggested_alias = f"{bank} ({last4})"
+        else:
+            suggested_alias = f"Own Account ({last4})"
+
+        suggestions.append(
+            {
+                "iban": iban,
+                "iban_masked": f"{iban[:6]}…{last4}",
+                "bank_name": bank,
+                "suggested_alias": suggested_alias,
+                "match_tier": match_tier,
+                "tx_count": n_tx,
+                "gross_amount": str(gross.quantize(Decimal("0.01"))),
+                "first_date": str(grp.get("first_date") or ""),
+                "last_date": str(grp.get("last_date") or ""),
+                "sample_counterparty": cps[0][:40],
+                "sample_description": (descs[0] if descs else "")[:65],
+            }
+        )
+
+    suggestions.sort(
+        key=lambda s: (
+            0 if s["match_tier"] == "own_exact" else 1,
+            -Decimal(s["gross_amount"]),
+            -int(s["tx_count"]),
+        )
+    )
+    return suggestions[:limit]

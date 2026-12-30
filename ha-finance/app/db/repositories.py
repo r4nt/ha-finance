@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -16,6 +17,7 @@ from psycopg.abc import Params, QueryNoTemplate
 from psycopg.rows import DictRow
 from psycopg.types.json import Jsonb
 
+from app.connectors.banking4.importer import resolve_bank_name_from_iban
 from app.db.pool import DualRolePools
 from app.domain.models import (
     AccountType,
@@ -43,6 +45,7 @@ from app.domain.models import (
     validate_allocation_sum,
     validate_transfer_pair,
 )
+from app.fx.bundesbank import SUPPORTED_FX_CURRENCIES
 from app.ledger.account_linking import (
     extract_card_last4,
     find_cross_source_duplicate,
@@ -59,6 +62,7 @@ from app.ledger.static_matcher import (
     STARTER_RULES,
     FxLookup,
     build_static_match_plan,
+    suggest_untracked_own_ibans,
 )
 
 EvidenceLookup = Callable[[list[str]], list[dict[str, Any]]]
@@ -2652,6 +2656,258 @@ class IngestorRepository:
             )
             return row is not None
 
+    async def list_non_eur_tx_currencies(self) -> list[str]:
+        """Return supported Bundesbank non-EUR currencies in transactions (always incl. USD)."""
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT DISTINCT upper(trim(currency)) AS ccy
+                FROM finance.transactions
+                WHERE upper(trim(currency)) <> 'EUR'
+                """,
+            )
+        ccys = {"USD"}
+        for r in rows:
+            c = str(r.get("ccy") or "").strip().upper()
+            if c in SUPPORTED_FX_CURRENCIES:
+                ccys.add(c)
+        return sorted(ccys)
+
+    async def list_untracked_own_accounts_ui(self) -> list[dict[str, Any]]:
+        """List untracked own accounts with masked IBANs from ingestor-only account_sources."""
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT a.id, a.alias, a.institution_name, a.currency,
+                       s.iban,
+                       (
+                           SELECT COUNT(DISTINCT al.transaction_id)
+                           FROM finance.transaction_allocations al
+                           WHERE al.counterparty_account_id = a.id
+                       ) AS matched_tx_count
+                FROM finance.accounts a
+                JOIN finance.account_sources s
+                  ON s.account_id = a.id AND s.iban IS NOT NULL
+                WHERE a.is_tracked = false AND a.is_active = true
+                ORDER BY a.alias ASC
+                """,
+            )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            iban = str(r.get("iban") or "").strip().upper()
+            masked = f"{iban[:6]}…{iban[-4:]}" if len(iban) >= 12 else iban
+            out.append(
+                {
+                    "id": str(r["id"]),
+                    "alias": str(r["alias"]),
+                    "institution_name": str(r.get("institution_name") or ""),
+                    "currency": str(r.get("currency") or "EUR"),
+                    "iban_masked": masked,
+                    "iban_last4": iban[-4:] if len(iban) >= 4 else iban,
+                    "matched_tx_count": int(r.get("matched_tx_count") or 0),
+                }
+            )
+        return out
+
+    async def suggest_untracked_own_ibans_ui(self, *, limit: int = 12) -> list[dict[str, Any]]:
+        """Auto-suggest unregistered own/household IBANs from unclassified txs (ingestor-only)."""
+        async with self._pools.ingestor_conn() as conn:
+            known_rows = await _fetchall(
+                conn,
+                """
+                SELECT iban FROM finance.account_sources WHERE iban IS NOT NULL
+                UNION
+                SELECT external_id AS iban
+                FROM finance.accounts
+                WHERE external_id ~ '^[A-Z]{2}[0-9]{2}'
+                """,
+            )
+            known_ibans = {
+                str(r["iban"]).replace(" ", "").upper() for r in known_rows if r.get("iban")
+            }
+
+            seed_rows = await _fetchall(
+                conn,
+                """
+                SELECT t.counterparty_name
+                FROM finance.transaction_allocations al
+                JOIN finance.transactions t ON t.id = al.transaction_id
+                WHERE al.flow_type = 'transfer_internal'
+                  AND al.tags @> ARRAY['internal_transfer']
+                  AND t.counterparty_name IS NOT NULL
+                UNION ALL
+                SELECT t.counterparty_name
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND t.counterparty_name IS NOT NULL
+                  AND t.counterparty_iban IS NOT NULL
+                  AND upper(replace(t.counterparty_iban, ' ', '')) IN (
+                      SELECT upper(replace(s.iban, ' ', ''))
+                      FROM finance.account_sources s
+                      JOIN finance.accounts ta ON ta.id = s.account_id
+                      WHERE ta.is_tracked = true AND s.iban IS NOT NULL
+                  )
+                """,
+            )
+            holder_seed_names = [
+                str(r["counterparty_name"]) for r in seed_rows if r.get("counterparty_name")
+            ]
+
+            grp_rows = await _fetchall(
+                conn,
+                """
+                SELECT upper(replace(t.counterparty_iban, ' ', '')) AS iban,
+                       COUNT(*) AS tx_count,
+                       MIN(t.booked_at)::date AS first_date,
+                       MAX(t.booked_at)::date AS last_date,
+                       SUM(ABS(t.amount)) AS gross_amount,
+                       array_agg(DISTINCT t.counterparty_name)
+                           FILTER (WHERE t.counterparty_name IS NOT NULL) AS counterparty_names,
+                       (array_agg(COALESCE(t.description, '') ORDER BY t.booked_at DESC))[1:5]
+                           AS sample_descriptions
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND t.counterparty_iban IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM finance.transaction_allocations al
+                      WHERE al.transaction_id = t.id
+                  )
+                GROUP BY 1
+                """,
+            )
+
+        return suggest_untracked_own_ibans(
+            holder_seed_names=holder_seed_names,
+            unclassified_iban_groups=[dict(r) for r in grp_rows],
+            known_ibans=known_ibans,
+            bank_resolver=resolve_bank_name_from_iban,
+            limit=limit,
+        )
+
+    async def upsert_untracked_own_iban_ui(
+        self,
+        *,
+        alias: str,
+        iban: str,
+        institution_name: str = "",
+    ) -> dict[str, Any]:
+        """Register an untracked own IBAN (ingestor-only) for Stage 1d static transfer matching."""
+        clean_alias = alias.strip()[:80]
+        if not clean_alias:
+            raise ValueError("Account name / alias is required.")
+        norm_iban = normalize_iban(iban)
+        if not norm_iban or not re.match(r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$", norm_iban):
+            raise ValueError("Invalid IBAN format (expected e.g. DE00100000001234567890).")
+        inst = institution_name.strip()[:80] or "Untracked Own Account"
+        slug = re.sub(r"[^a-z0-9]+", "_", clean_alias.lower()).strip("_")[:48] or "own_iban"
+        ext_id = f"untracked_iban:{norm_iban[-8:].lower()}:{slug}"
+
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            existing_src = await _fetchone(
+                conn,
+                """
+                SELECT a.id, a.alias, a.is_tracked
+                FROM finance.account_sources s
+                JOIN finance.accounts a ON a.id = s.account_id
+                WHERE s.iban = %s
+                LIMIT 1
+                """,
+                (norm_iban,),
+            )
+            if existing_src is not None:
+                if bool(existing_src["is_tracked"]):
+                    raise ValueError(
+                        f"This IBAN is already attached to tracked account "
+                        f"'{existing_src['alias']}'."
+                    )
+                acct_id = UUID(str(existing_src["id"]))
+                await conn.execute(
+                    """
+                    UPDATE finance.accounts
+                    SET alias = %s, institution_name = %s, is_active = true, updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (clean_alias, inst, acct_id),
+                )
+            else:
+                row = await _fetchone(
+                    conn,
+                    """
+                    INSERT INTO finance.accounts (
+                        provider, institution_name, external_id, alias,
+                        account_type, currency, is_tracked, is_active
+                    )
+                    VALUES ('manual_untracked', %s, %s, %s, 'checking', 'EUR', false, true)
+                    ON CONFLICT (provider, institution_name, external_id) DO UPDATE SET
+                        alias = EXCLUDED.alias,
+                        is_active = true,
+                        updated_at = NOW()
+                    RETURNING id
+                    """,
+                    (inst, ext_id, clean_alias),
+                )
+                assert row is not None
+                acct_id = UUID(str(row["id"]))
+                await conn.execute(
+                    """
+                    INSERT INTO finance.account_sources (
+                        account_id, provider, institution_name, external_id, iban, source_alias
+                    )
+                    VALUES (%s, 'manual_untracked', %s, %s, %s, %s)
+                    ON CONFLICT (provider, institution_name, external_id) DO UPDATE SET
+                        account_id = EXCLUDED.account_id,
+                        iban = EXCLUDED.iban,
+                        source_alias = EXCLUDED.source_alias,
+                        updated_at = NOW()
+                    """,
+                    (acct_id, inst, norm_iban, norm_iban, clean_alias),
+                )
+        return {
+            "id": str(acct_id),
+            "alias": clean_alias,
+            "iban_masked": f"{norm_iban[:6]}…{norm_iban[-4:]}",
+        }
+
+    async def delete_untracked_own_account_ui(self, account_id: UUID) -> bool:
+        """Remove an untracked own IBAN source (deactivates account if still referenced)."""
+        async with self._pools.ingestor_conn() as conn, conn.transaction():
+            acct = await _fetchone(
+                conn,
+                """
+                SELECT id FROM finance.accounts
+                WHERE id = %s AND is_tracked = false AND provider = 'manual_untracked'
+                """,
+                (account_id,),
+            )
+            if acct is None:
+                return False
+            await conn.execute(
+                "DELETE FROM finance.account_sources WHERE account_id = %s",
+                (account_id,),
+            )
+            ref = await _fetchone(
+                conn,
+                """
+                SELECT 1 FROM finance.transaction_allocations
+                WHERE counterparty_account_id = %s
+                LIMIT 1
+                """,
+                (account_id,),
+            )
+            if ref is None:
+                await conn.execute("DELETE FROM finance.accounts WHERE id = %s", (account_id,))
+            else:
+                await conn.execute(
+                    "UPDATE finance.accounts SET is_active = false, updated_at = NOW() "
+                    "WHERE id = %s",
+                    (account_id,),
+                )
+            return True
+
     async def get_new_receipt_review_count(self) -> int:
         """Count agent_api-classified txs lacking evidence_keys that now have a linked receipt."""
         async with self._pools.ingestor_conn() as conn:
@@ -2670,10 +2926,38 @@ class IngestorRepository:
             accounts = await _fetchall(
                 conn,
                 """
-                SELECT id, alias, provider, institution_name, external_id, account_type,
-                       currency, is_tracked
-                FROM finance.accounts
-                WHERE is_tracked = true
+                SELECT a.id, a.alias, a.provider, a.institution_name, a.external_id,
+                       a.account_type, a.currency, a.is_tracked,
+                       (
+                           SELECT array_agg(DISTINCT s.iban)
+                           FROM finance.account_sources s
+                           WHERE s.account_id = a.id AND s.iban IS NOT NULL
+                       ) AS known_ibans,
+                       (
+                           SELECT MIN(t.booked_at)
+                           FROM finance.transactions t
+                           WHERE t.account_id = a.id
+                       ) AS min_booked_at,
+                       (
+                           SELECT MAX(t.booked_at)
+                           FROM finance.transactions t
+                           WHERE t.account_id = a.id
+                       ) AS max_booked_at
+                FROM finance.accounts a
+                WHERE a.is_tracked = true
+                """,
+            )
+            untracked_own_accounts = await _fetchall(
+                conn,
+                """
+                SELECT a.id, a.alias, a.provider, a.institution_name, a.external_id,
+                       a.account_type, a.currency,
+                       array_agg(DISTINCT s.iban) AS known_ibans
+                FROM finance.accounts a
+                JOIN finance.account_sources s
+                  ON s.account_id = a.id AND s.iban IS NOT NULL
+                WHERE a.is_tracked = false AND a.is_active = true
+                GROUP BY a.id
                 """,
             )
             existing_agent_by_tx_id = (
@@ -2730,6 +3014,30 @@ class IngestorRepository:
                   AND (a.institution_name ILIKE '%paypal%' OR a.alias ILIKE '%paypal%')
                 """,
             )
+            if "fx_wires" in req.stages:
+                untracked_wire_outs = await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.account_id, a.alias AS account_alias,
+                           t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                           t.description, t.merchant_raw
+                    FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND a.account_type = 'brokerage'
+                      AND t.amount < 0
+                      AND upper(trim(t.currency)) <> 'EUR'
+                      AND EXISTS (
+                          SELECT 1 FROM finance.transaction_allocations al
+                          WHERE al.transaction_id = t.id
+                            AND al.flow_type = 'transfer_own_untracked'
+                            AND al.transfer_group_id IS NULL
+                      )
+                    ORDER BY t.booked_at DESC, t.id ASC
+                    """,
+                )
+            else:
+                untracked_wire_outs = []
             rules = await _fetchall(
                 conn,
                 """
@@ -2811,6 +3119,8 @@ class IngestorRepository:
             category_ids_by_slug=category_ids_by_slug,
             evidence_by_tx_id=evidence_by_tx_id,
             existing_agent_by_tx_id=existing_agent_by_tx_id or None,
+            untracked_wire_outs=[dict(r) for r in untracked_wire_outs] or None,
+            untracked_own_accounts=[dict(r) for r in untracked_own_accounts] or None,
             sample_limit=req.sample_limit,
         )
         summary = plan.to_summary_dict()
@@ -4462,6 +4772,24 @@ class AgentRepository:
             ],
         }
 
+    async def list_non_eur_tx_currencies(self) -> list[str]:
+        """Return supported Bundesbank non-EUR currencies in transactions (always incl. USD)."""
+        async with self._pools.agent_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT DISTINCT upper(trim(currency)) AS ccy
+                FROM finance.transactions
+                WHERE upper(trim(currency)) <> 'EUR'
+                """,
+            )
+        ccys = {"USD"}
+        for r in rows:
+            c = str(r.get("ccy") or "").strip().upper()
+            if c in SUPPORTED_FX_CURRENCIES:
+                ccys.add(c)
+        return sorted(ccys)
+
     async def run_static_matcher(
         self,
         req: StaticMatchRunRequest,
@@ -4475,9 +4803,15 @@ class AgentRepository:
             accounts = await _fetchall(
                 conn,
                 """
-                SELECT id, alias, provider, institution_name, account_type, currency, is_tracked
-                FROM finance.accounts
-                WHERE is_tracked = true
+                SELECT a.id, a.alias, a.provider, a.institution_name, a.account_type,
+                       a.currency, a.is_tracked,
+                       (
+                           SELECT MIN(t.booked_at)
+                           FROM finance.transactions t
+                           WHERE t.account_id = a.id
+                       ) AS min_booked_at
+                FROM finance.accounts a
+                WHERE a.is_tracked = true
                 """,
             )
             existing_agent_by_tx_id = (
@@ -4534,6 +4868,30 @@ class AgentRepository:
                   AND (a.institution_name ILIKE '%paypal%' OR a.alias ILIKE '%paypal%')
                 """,
             )
+            if "fx_wires" in req.stages:
+                untracked_wire_outs = await _fetchall(
+                    conn,
+                    """
+                    SELECT t.id, t.account_id, a.alias AS account_alias,
+                           t.booked_at, t.value_date, t.amount, t.currency, t.counterparty_name,
+                           t.description, t.merchant_raw
+                    FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
+                    WHERE a.is_tracked = true
+                      AND a.account_type = 'brokerage'
+                      AND t.amount < 0
+                      AND upper(trim(t.currency)) <> 'EUR'
+                      AND EXISTS (
+                          SELECT 1 FROM finance.transaction_allocations al
+                          WHERE al.transaction_id = t.id
+                            AND al.flow_type = 'transfer_own_untracked'
+                            AND al.transfer_group_id IS NULL
+                      )
+                    ORDER BY t.booked_at DESC, t.id ASC
+                    """,
+                )
+            else:
+                untracked_wire_outs = []
             rules = await _fetchall(
                 conn,
                 """
@@ -4615,6 +4973,7 @@ class AgentRepository:
             category_ids_by_slug=category_ids_by_slug,
             evidence_by_tx_id=evidence_by_tx_id,
             existing_agent_by_tx_id=existing_agent_by_tx_id or None,
+            untracked_wire_outs=[dict(r) for r in untracked_wire_outs] or None,
             sample_limit=req.sample_limit,
         )
         summary = plan.to_summary_dict()
