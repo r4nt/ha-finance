@@ -494,11 +494,13 @@ class GmailReadOnlyConnector:
         max_results: int = 150,
         skip_keys: set[str] | None = None,
         per_msg_pause: float = 0.08,
+        concurrency: int = 1,
     ) -> list[dict[str, Any]]:
         """Paginated read-only Gmail search for merchant bulk sweeps (skips already-cached IDs)."""
         token = await self._get_access_token(account_alias)
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         clamped = max(1, min(max_results, 250))
+        workers = max(1, min(concurrency, 8))
         known = skip_keys or set()
         msg_ids: list[str] = []
 
@@ -541,16 +543,26 @@ class GmailReadOnlyConnector:
                 if not page_token or not (data.get("messages") or []):
                     break
 
-            fetched: list[dict[str, Any]] = []
-            for idx, msg_id in enumerate(msg_ids[:clamped]):
-                ev_key = f"gmail:{account_alias}:{msg_id}"
-                if ev_key in known:
-                    continue
-                if idx > 0 and per_msg_pause > 0:
+            uncached_ids = [
+                mid for mid in msg_ids[:clamped] if f"gmail:{account_alias}:{mid}" not in known
+            ]
+            if not uncached_ids:
+                return []
+
+            rate_limited = False
+
+            async def _fetch_one(idx: int, msg_id: str) -> dict[str, Any] | None:
+                nonlocal rate_limited
+                if rate_limited:
+                    return None
+                if workers == 1 and idx > 0 and per_msg_pause > 0:
                     await asyncio.sleep(per_msg_pause)
                 safe_id = quote(msg_id, safe="")
                 msg_resp: httpx.Response | None = None
+                is_rl = False
                 for delay in (0.0, 1.5, 4.0):
+                    if rate_limited:
+                        return None
                     if delay:
                         await asyncio.sleep(delay)
                     msg_resp = await client.get(
@@ -563,8 +575,11 @@ class GmailReadOnlyConnector:
                     )
                     if not is_rl:
                         break
+                if is_rl:
+                    rate_limited = True
+                    return None
                 if msg_resp is None or msg_resp.status_code >= 400:
-                    continue
+                    return None
                 raw_msg = msg_resp.json()
                 pdf_texts = await self._fetch_pdf_attachments(
                     client,
@@ -574,7 +589,30 @@ class GmailReadOnlyConnector:
                     account_alias=account_alias,
                     payload=raw_msg.get("payload"),
                 )
-                fetched.append(self._parse_message(account_alias, raw_msg, pdf_texts=pdf_texts))
+                return self._parse_message(account_alias, raw_msg, pdf_texts=pdf_texts)
+
+            if workers == 1:
+                fetched = []
+                for idx, mid in enumerate(uncached_ids):
+                    item = await _fetch_one(idx, mid)
+                    if item is not None:
+                        fetched.append(item)
+                    if rate_limited:
+                        break
+            else:
+                sem = asyncio.Semaphore(workers)
+
+                async def _bounded(idx: int, mid: str) -> dict[str, Any] | None:
+                    async with sem:
+                        return await _fetch_one(idx, mid)
+
+                raw_items = await asyncio.gather(
+                    *(_bounded(idx, mid) for idx, mid in enumerate(uncached_ids))
+                )
+                fetched = [item for item in raw_items if item is not None]
+
+            if rate_limited and not fetched:
+                raise GmailConnectorError("Gmail message fetch rate limited (429)")
         return fetched
 
     async def _fetch_pdf_attachments(

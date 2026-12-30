@@ -759,3 +759,98 @@ def test_bulk_merchant_stopwords_offline_pos_and_receipt_cues() -> None:
         "acmewidgets", min_date=date(2025, 1, 1), max_date=date(2025, 12, 31)
     )
     assert '"acmewidgets"' in q_custom and "rechnung" in q_custom
+
+
+@pytest.mark.asyncio
+async def test_continuous_backfill_finishes_newest_year_before_older_bulk(tmp_path: Path) -> None:
+    """Newest year one-offs complete before sweeping older-year recurring bulk shards."""
+    from uuid import uuid4
+
+    vault = SecretVault(tmp_path / "vault")
+    gmail = GmailReadOnlyConnector(vault)
+    gmail.configure_oauth_client(
+        client_id="cid", client_secret="csec", redirect_url="https://localhost/gmail"
+    )
+    vault.set_json(
+        GMAIL_ACCOUNTS_NAMESPACE,
+        {
+            "personal": {
+                "access_token": "tok-yr",
+                "refresh_token": "ref-yr",
+                "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                "scope": GMAIL_READONLY_SCOPE,
+            }
+        },
+    )
+    kv = EvidenceKVStore(tmp_path / "kv.sqlite")
+    svc = EvidenceService(gmail, kv)
+
+    tx_2026_oneoff = str(uuid4())
+    tx_2025_a, tx_2025_b, tx_2025_c = str(uuid4()), str(uuid4()), str(uuid4())
+    unlinked = [
+        {
+            "id": tx_2026_oneoff,
+            "booked_at": date(2026, 4, 10),
+            "amount": Decimal("-79.00"),
+            "counterparty_name": "Nordic Spa",
+            "description": "Booking",
+        },
+        {
+            "id": tx_2025_a,
+            "booked_at": date(2025, 10, 1),
+            "amount": Decimal("-19.99"),
+            "counterparty_name": "HelloFresh",
+            "description": "Box",
+        },
+        {
+            "id": tx_2025_b,
+            "booked_at": date(2025, 9, 1),
+            "amount": Decimal("-19.99"),
+            "counterparty_name": "HelloFresh",
+            "description": "Box",
+        },
+        {
+            "id": tx_2025_c,
+            "booked_at": date(2025, 8, 1),
+            "amount": Decimal("-19.99"),
+            "counterparty_name": "HelloFresh",
+            "description": "Box",
+        },
+    ]
+
+    queries: list[str] = []
+
+    def _list_cb(request: httpx.Request) -> httpx.Response:
+        queries.append(request.url.params.get("q", ""))
+        return httpx.Response(200, json={"messages": []})
+
+    done_merchants: set[str] = set()
+    with respx.mock() as mock_api:
+        mock_api.get("https://gmail.googleapis.com/gmail/v1/users/me/messages").mock(
+            side_effect=_list_cb
+        )
+        # Step 1: 2026 has no bulk shards -> runs Phase 2 on 2026 one-off first!
+        res1 = await svc.run_continuous_backfill_step(
+            unlinked,
+            done_merchants=done_merchants,
+            max_merchants=4,
+            max_single_txs=10,
+            concurrency=5,
+            skip_local_rematch=True,
+        )
+        assert res1["single_txs_checked"] == 1
+        assert res1["merchants_swept"] == []
+        assert res1["phase"] == "merchant_bulk"
+        assert tx_2026_oneoff in kv.get_checked_tx_ids()
+
+        # Step 2: Now 2025 is the newest active year -> sweeps hellofresh:2025 bulk shard!
+        res2 = await svc.run_continuous_backfill_step(
+            unlinked,
+            done_merchants=done_merchants,
+            max_merchants=4,
+            max_single_txs=10,
+            concurrency=5,
+            skip_local_rematch=True,
+        )
+        assert "hellofresh:2025" in done_merchants
+        assert res2["phase"] == "completed"

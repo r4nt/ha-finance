@@ -1175,21 +1175,25 @@ class EvidenceService:
         unlinked_txs: list[dict[str, Any]],
         *,
         done_merchants: set[str],
-        max_merchants: int = 4,
+        max_merchants: int = 12,
         min_merchant_txs: int = 3,
-        max_single_txs: int = 18,
-        pause_seconds: float = 1.0,
-        per_msg_pause: float = 0.08,
+        max_single_txs: int = 60,
+        pause_seconds: float = 0.0,
+        per_msg_pause: float = 0.0,
+        concurrency: int = 5,
+        skip_local_rematch: bool = False,
         on_links: Any = None,
     ) -> dict[str, Any]:
-        """Run one resumable, quota-polite step of the continuous backwards Gmail backfill.
+        """Run one resumable, quota-safe step of the continuous backwards Gmail backfill.
 
-        1. Local KV rematch against all already-cached Gmail receipts (0 API calls).
-        2. Phase 1 — Recurring merchant bulk sweep (1 paginated Gmail search -> many txs).
-        3. Phase 2 — Backwards-in-time single-tx sweep (newest -> oldest) for remaining txs.
+        Walks strictly year-by-year backwards (e.g. finish 2026 bulk -> 2026 one-offs -> 2025 bulk):
+        0. Optional zero-API-cost local KV rematch against already-cached Gmail receipts.
+        1. Phase 1 — Recurring merchant bulk sweep for the newest active year.
+        2. Phase 2 — Concurrent single-tx sweep for remaining one-offs in that year (or earlier).
         """
         import asyncio
 
+        workers = max(1, min(concurrency, 8))
         eligible = [
             tx
             for tx in unlinked_txs
@@ -1200,19 +1204,27 @@ class EvidenceService:
             )
         ]
 
-        # --- Step 0: Zero-API-cost local KV rematch ---
-        cached_all = self._kv.iter_items(source_type="gmail_receipt")
-        known_keys = {
-            str(m.get("evidence_key") or "").strip() for m in cached_all if m.get("evidence_key")
-        }
-        local_links = match_cached_emails_to_txs(
-            eligible, cached_all, require_merchant_overlap=True
-        )
-        local_linked_ids = {tid for tid, _, _, _ in local_links}
-        if local_links and on_links is not None:
-            await on_links(local_links)
-        if local_linked_ids:
-            self._kv.mark_txs_checked([(str(tid), 1) for tid in local_linked_ids])
+        # --- Step 0: Zero-API-cost local KV rematch (skipped when KV count unchanged) ---
+        cached_all: list[dict[str, Any]] | None = None
+        local_links: list[tuple[UUID, str, str, date | None]] = []
+        local_linked_ids: set[UUID] = set()
+        if skip_local_rematch:
+            known_keys = set(self._kv.list_keys(source_type="gmail_receipt"))
+        else:
+            cached_all = self._kv.iter_items(source_type="gmail_receipt")
+            known_keys = {
+                str(m.get("evidence_key") or "").strip()
+                for m in cached_all
+                if m.get("evidence_key")
+            }
+            local_links = match_cached_emails_to_txs(
+                eligible, cached_all, require_merchant_overlap=True
+            )
+            local_linked_ids = {tid for tid, _, _, _ in local_links}
+            if local_links and on_links is not None:
+                await on_links(local_links)
+            if local_linked_ids:
+                self._kv.mark_txs_checked([(str(tid), 1) for tid in local_linked_ids])
 
         checked_ids = self._kv.get_checked_tx_ids()
         remaining = [
@@ -1238,9 +1250,11 @@ class EvidenceService:
                 "errors": 0,
             }
 
+        # Determine the newest year with unfinished eligible transactions so we complete
+        # each calendar year (recurring bulk + one-offs) before moving back to the prior year.
+        active_year = max(_tx_effective_date(tx).year for tx in remaining)
+
         # --- Phase 1: Recurring Merchant Bulk Sweep (merchant+year shards, newest -> oldest) ---
-        # Sharding by calendar year ensures multi-year merchants (e.g. 580 Takeaway or 400
-        # HelloFresh orders across 8 years) never get truncated by the 150-message page cap.
         merchant_groups: dict[str, tuple[str, int, list[dict[str, Any]]]] = {}
         for tx in remaining:
             mk = extract_bulk_merchant_key(tx)
@@ -1259,8 +1273,8 @@ class EvidenceService:
             for shard_key, (bphrase, yr, mtxs) in merchant_groups.items()
             if len(mtxs) >= min_merchant_txs
         ]
-        # Walk backwards by year first, then highest tx count within each year
         ranked_merchants.sort(key=lambda item: (-item[2], -len(item[3]), item[0]))
+        active_year_merchants = [m for m in ranked_merchants if m[2] == active_year]
 
         merchants_swept: list[str] = []
         merchant_links_total = 0
@@ -1270,82 +1284,90 @@ class EvidenceService:
         rate_limited = False
         newly_linked_ids: set[UUID] = set()
 
-        for m_idx, (shard_key, bphrase, _yr, mtxs) in enumerate(ranked_merchants[:max_merchants]):
-            if m_idx > 0 and pause_seconds > 0:
-                await asyncio.sleep(pause_seconds)
-            bkey = shard_key.split(":", 1)[0]
-            dates = [_tx_effective_date(t) for t in mtxs]
-            min_d, max_d = min(dates), max(dates)
-            try:
-                query = build_merchant_bulk_gmail_query(bphrase, min_date=min_d, max_date=max_d)
-            except ValueError:
-                done_merchants.add(shard_key)
-                continue
-
-            fetched_for_merchant: list[dict[str, Any]] = []
-            merchant_failed = False
-            for alias in aliases:
-                gmail_queries += 1
+        if active_year_merchants:
+            if cached_all is None:
+                cached_all = self._kv.iter_items(source_type="gmail_receipt")
+            for m_idx, (shard_key, bphrase, _yr, mtxs) in enumerate(
+                active_year_merchants[:max_merchants]
+            ):
+                if m_idx > 0 and pause_seconds > 0:
+                    await asyncio.sleep(pause_seconds)
+                bkey = shard_key.split(":", 1)[0]
+                dates = [_tx_effective_date(t) for t in mtxs]
+                min_d, max_d = min(dates), max(dates)
                 try:
-                    msgs = await self._gmail.search_and_fetch_paginated(
-                        account_alias=alias,
-                        query=query,
-                        max_results=150,
-                        skip_keys=known_keys,
-                        per_msg_pause=per_msg_pause,
-                    )
-                except GmailConnectorError as exc:
-                    errors += 1
-                    msg_txt = str(exc).lower()
-                    if "429" in msg_txt or "rate" in msg_txt or "403" in msg_txt:
-                        rate_limited = True
-                    merchant_failed = True
-                    logger.warning(
-                        "Merchant bulk Gmail sweep failed for %r (%s): %s", shard_key, alias, exc
-                    )
+                    query = build_merchant_bulk_gmail_query(bphrase, min_date=min_d, max_date=max_d)
+                except ValueError:
+                    done_merchants.add(shard_key)
+                    continue
+
+                fetched_for_merchant: list[dict[str, Any]] = []
+                merchant_failed = False
+                for alias in aliases:
+                    gmail_queries += 1
+                    try:
+                        msgs = await self._gmail.search_and_fetch_paginated(
+                            account_alias=alias,
+                            query=query,
+                            max_results=150,
+                            skip_keys=known_keys,
+                            per_msg_pause=per_msg_pause,
+                            concurrency=workers,
+                        )
+                    except GmailConnectorError as exc:
+                        errors += 1
+                        msg_txt = str(exc).lower()
+                        if "429" in msg_txt or "rate" in msg_txt or "403" in msg_txt:
+                            rate_limited = True
+                        merchant_failed = True
+                        logger.warning(
+                            "Merchant bulk Gmail sweep failed for %r (%s): %s",
+                            shard_key,
+                            alias,
+                            exc,
+                        )
+                        break
+                    for msg in msgs:
+                        key = str(msg.get("evidence_key") or "").strip()
+                        if not key:
+                            continue
+                        self._kv.put(key, msg)
+                        known_keys.add(key)
+                        cached_all.append(msg)
+                        fetched_for_merchant.append(msg)
+                        emails_cached += 1
+                if rate_limited:
                     break
-                for msg in msgs:
-                    key = str(msg.get("evidence_key") or "").strip()
-                    if not key:
-                        continue
-                    self._kv.put(key, msg)
-                    known_keys.add(key)
-                    cached_all.append(msg)
-                    fetched_for_merchant.append(msg)
-                    emails_cached += 1
-            if rate_limited:
-                break
-            if merchant_failed:
-                continue
+                if merchant_failed:
+                    continue
 
-            # Match ALL cached + freshly fetched emails for this merchant against its txs!
-            brand_pool = [
-                m
-                for m in cached_all
-                if bkey
-                in (
-                    f"{m.get('from') or ''} {m.get('subject') or ''} "
-                    f"{m.get('snippet') or ''} {m.get('text_body') or ''}"
-                ).lower()
-            ]
-            m_links = match_cached_emails_to_txs(
-                mtxs, brand_pool or fetched_for_merchant, require_merchant_overlap=False
-            )
-            if m_links and on_links is not None:
-                await on_links(m_links)
-            merchant_links_total += len(m_links)
-            m_linked_txs = {tid for tid, _, _, _ in m_links}
-            newly_linked_ids.update(m_linked_txs)
-            # Mark ALL txs in this (merchant, year) shard as checked so Phase 2 doesn't re-query
-            self._kv.mark_txs_checked(
-                [(str(t["id"]), 1 if UUID(str(t["id"])) in m_linked_txs else 0) for t in mtxs]
-            )
-            done_merchants.add(shard_key)
-            merchants_swept.append(f"{shard_key} ({len(m_linked_txs)}/{len(mtxs)})")
+                brand_pool = [
+                    m
+                    for m in cached_all
+                    if bkey
+                    in (
+                        f"{m.get('from') or ''} {m.get('subject') or ''} "
+                        f"{m.get('snippet') or ''} {m.get('text_body') or ''}"
+                    ).lower()
+                ]
+                m_links = match_cached_emails_to_txs(
+                    mtxs, brand_pool or fetched_for_merchant, require_merchant_overlap=False
+                )
+                if m_links and on_links is not None:
+                    await on_links(m_links)
+                merchant_links_total += len(m_links)
+                m_linked_txs = {tid for tid, _, _, _ in m_links}
+                newly_linked_ids.update(m_linked_txs)
+                self._kv.mark_txs_checked(
+                    [(str(t["id"]), 1 if UUID(str(t["id"])) in m_linked_txs else 0) for t in mtxs]
+                )
+                done_merchants.add(shard_key)
+                merchants_swept.append(f"{shard_key} ({len(m_linked_txs)}/{len(mtxs)})")
 
+        rem_active_merchants = max(0, len(active_year_merchants) - len(merchants_swept))
         rem_merchants = max(0, len(ranked_merchants) - len(merchants_swept))
 
-        # --- Phase 2: Backwards-in-Time Single-Tx Sweep (only when Phase 1 is caught up) ---
+        # --- Phase 2: Concurrent Single-Tx Sweep for newest active year (once its bulk is done) ---
         single_txs_checked = 0
         single_links_total = 0
         cursor_date: str | None = None
@@ -1355,58 +1377,105 @@ class EvidenceService:
             for tx in remaining
             if UUID(str(tx["id"])) not in newly_linked_ids and str(tx["id"]) not in checked_now
         ]
-        # Ensure strictly newest -> oldest backwards sweep
         remaining_single.sort(key=lambda t: (_tx_effective_date(t), str(t["id"])), reverse=True)
 
-        if not rate_limited and rem_merchants == 0 and remaining_single and max_single_txs > 0:
-            batch_single = remaining_single[:max_single_txs]
-            for s_idx, tx in enumerate(batch_single):
-                if s_idx > 0 and pause_seconds > 0:
-                    await asyncio.sleep(pause_seconds)
+        # Scope Phase 2 to the newest active year when older years still have bulk shards pending
+        if rem_merchants > 0:
+            p2_candidates = [
+                tx for tx in remaining_single if _tx_effective_date(tx).year == active_year
+            ]
+        else:
+            p2_candidates = remaining_single
+
+        if not rate_limited and rem_active_merchants == 0 and p2_candidates and max_single_txs > 0:
+            batch_single = p2_candidates[:max_single_txs]
+            sem = asyncio.Semaphore(workers)
+
+            async def _probe_tx(
+                tx: dict[str, Any],
+            ) -> tuple[UUID, date, list[dict[str, Any]], bool, bool]:
+                nonlocal rate_limited, gmail_queries
                 tx_id = UUID(str(tx["id"]))
                 eff_d = _tx_effective_date(tx)
-                cursor_date = eff_d.isoformat()
+                if rate_limited:
+                    return tx_id, eff_d, [], False, True
                 amt = Decimal(str(tx["amount"]))
                 merchant = str(tx.get("counterparty_name") or tx.get("merchant_raw") or "")
                 desc = str(tx.get("description") or "")
-                gmail_queries += len(aliases)
-                try:
-                    msgs = await self.match_for_transaction(
-                        booked_at=eff_d,
-                        amount=amt,
-                        merchant_text=merchant,
-                        description=desc,
-                    )
-                except GmailConnectorError as exc:
-                    errors += 1
-                    msg_txt = str(exc).lower()
-                    if "429" in msg_txt or "rate" in msg_txt or "403" in msg_txt:
-                        rate_limited = True
-                        break
-                    self._kv.mark_txs_checked([(str(tx_id), 0)])
-                    single_txs_checked += 1
-                    continue
-
-                tx_links: list[tuple[UUID, str, str, date | None]] = []
-                for msg in msgs:
-                    key = str(msg.get("evidence_key") or "").strip()
-                    if not key:
-                        continue
-                    known_keys.add(key)
-                    emails_cached += 1
-                    tx_links.append(
-                        (
-                            tx_id,
-                            key,
-                            str(msg.get("account_alias") or "gmail"),
-                            parse_evidence_date(msg),
+                async with sem:
+                    if rate_limited:
+                        return tx_id, eff_d, [], False, True
+                    gmail_queries += len(aliases)
+                    try:
+                        msgs = await self.match_for_transaction(
+                            booked_at=eff_d,
+                            amount=amt,
+                            merchant_text=merchant,
+                            description=desc,
                         )
-                    )
-                if tx_links and on_links is not None:
-                    await on_links(tx_links)
-                single_links_total += len(tx_links)
-                self._kv.mark_txs_checked([(str(tx_id), len(tx_links))])
-                single_txs_checked += 1
+                        return tx_id, eff_d, msgs, False, False
+                    except GmailConnectorError as exc:
+                        msg_txt = str(exc).lower()
+                        if "429" in msg_txt or "rate" in msg_txt or "403" in msg_txt:
+                            rate_limited = True
+                            return tx_id, eff_d, [], True, True
+                        return tx_id, eff_d, [], True, False
+
+            # Process in sub-chunks of 15 so links + progress commit incrementally
+            chunk_sz = max(workers, 15)
+            for c_start in range(0, len(batch_single), chunk_sz):
+                if rate_limited:
+                    break
+                sub = batch_single[c_start : c_start + chunk_sz]
+                if workers == 1:
+                    results = []
+                    for s_i, tx in enumerate(sub):
+                        if (c_start + s_i) > 0 and pause_seconds > 0:
+                            await asyncio.sleep(pause_seconds)
+                        results.append(await _probe_tx(tx))
+                        if rate_limited:
+                            break
+                else:
+                    results = list(await asyncio.gather(*(_probe_tx(tx) for tx in sub)))
+
+                chunk_links: list[tuple[UUID, str, str, date | None]] = []
+                checked_batch: list[tuple[str, int]] = []
+                for tx_id, eff_d, msgs, had_err, was_rl in results:
+                    if was_rl:
+                        if had_err:
+                            errors += 1
+                        continue
+                    cursor_date = eff_d.isoformat()
+                    if had_err:
+                        errors += 1
+                        checked_batch.append((str(tx_id), 0))
+                        single_txs_checked += 1
+                        continue
+                    for msg in msgs:
+                        key = str(msg.get("evidence_key") or "").strip()
+                        if not key:
+                            continue
+                        if key not in known_keys:
+                            known_keys.add(key)
+                            emails_cached += 1
+                        chunk_links.append(
+                            (
+                                tx_id,
+                                key,
+                                str(msg.get("account_alias") or "gmail"),
+                                parse_evidence_date(msg),
+                            )
+                        )
+                    if msgs:
+                        newly_linked_ids.add(tx_id)
+                    checked_batch.append((str(tx_id), len(msgs)))
+                    single_txs_checked += 1
+
+                if chunk_links and on_links is not None:
+                    await on_links(chunk_links)
+                single_links_total += len(chunk_links)
+                if checked_batch:
+                    self._kv.mark_txs_checked(checked_batch)
 
         final_checked = self._kv.get_checked_tx_ids()
         final_remaining = [
@@ -1418,10 +1487,12 @@ class EvidenceService:
         ]
         if rate_limited:
             phase = "rate_limited"
-        elif rem_merchants > 0:
-            phase = "merchant_bulk"
         elif final_remaining:
-            phase = "backwards_sweep"
+            next_year = max(_tx_effective_date(tx).year for tx in final_remaining)
+            has_next_bulk = any(
+                m[2] == next_year and m[0] not in done_merchants for m in ranked_merchants
+            )
+            phase = "merchant_bulk" if has_next_bulk else "backwards_sweep"
         else:
             phase = "completed"
 

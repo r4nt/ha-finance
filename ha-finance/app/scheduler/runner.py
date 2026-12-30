@@ -124,6 +124,7 @@ class SyncOrchestrator:
         state["remaining_merchants"] = 0
         state["remaining_txs"] = None
         state["last_merchants"] = []
+        state["local_rematch_kv_count"] = 0
         state["status_message"] = (
             f"Reset scan cursor ({cleared} checked tx markers cleared). "
             "Cached Gmail emails are preserved."
@@ -136,29 +137,33 @@ class SyncOrchestrator:
     async def run_gmail_backfill_step(
         self,
         *,
-        max_merchants: int = 4,
-        max_single_txs: int = 18,
+        max_merchants: int = 12,
+        max_single_txs: int = 60,
+        concurrency: int = 5,
     ) -> dict[str, Any]:
-        """Run one polite, resumable step of continuous Gmail backfill (local KV + bulk + sweep)."""
+        """Run one resumable, concurrent step of continuous Gmail backfill (year-by-year)."""
         if not self._gmail.list_account_aliases():
             return self.get_gmail_backfill_status()
         async with self._gmail_bf_lock:
             kv = self._evidence.kv_store
             state = kv.get_meta(_GMAIL_BACKFILL_META_KEY) or {}
             started_iso = datetime.now(UTC).isoformat()
-            state["status_message"] = (
-                "Running Gmail backfill batch (local KV + recurring merchants)…"
-            )
+            state["status_message"] = "Running Gmail backfill batch (year-by-year bulk + one-offs)…"
             kv.set_meta(_GMAIL_BACKFILL_META_KEY, state)
             self._bg_job_status = {
                 "job": "gmail_backfill",
                 "state": "running",
                 "started_at": started_iso,
-                "message": "Running Gmail backfill batch (local KV rematch + recurring merchants)…",
+                "message": "Running Gmail backfill batch (year-by-year bulk + one-offs)…",
             }
             try:
                 done_merchants = set(state.get("done_merchants") or [])
                 unlinked = await self._repo.get_unlinked_txs_for_gmail_backfill(limit=25000)
+                cached_before = len(kv.list_keys(source_type="gmail_receipt"))
+                skip_local = (
+                    int(state.get("local_rematch_kv_count") or -1) == cached_before
+                    and cached_before > 0
+                )
 
                 step_links_created = 0
 
@@ -181,6 +186,8 @@ class SyncOrchestrator:
                     done_merchants=done_merchants,
                     max_merchants=max_merchants,
                     max_single_txs=max_single_txs,
+                    concurrency=concurrency,
+                    skip_local_rematch=skip_local,
                     on_links=_persist_links,
                 )
             except Exception as exc:
@@ -203,6 +210,7 @@ class SyncOrchestrator:
             state["remaining_merchants"] = res["remaining_merchants"]
             state["remaining_txs"] = res["remaining_txs"]
             state["last_merchants"] = res["merchants_swept"]
+            state["local_rematch_kv_count"] = len(kv.list_keys(source_type="gmail_receipt"))
             state["total_links_created"] = (
                 int(state.get("total_links_created") or 0) + step_links_created
             )
@@ -1051,7 +1059,7 @@ class SyncOrchestrator:
                     elif phase == "completed":
                         sleep_sec = 1800.0
                     else:
-                        sleep_sec = 45.0
+                        sleep_sec = 3.0
                 except asyncio.CancelledError:
                     raise
                 except Exception:
