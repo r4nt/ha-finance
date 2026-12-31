@@ -40,6 +40,13 @@ from app.ledger.channel import TX_CHANNEL_SQL, VALID_TX_CHANNELS, classify_tx_ch
         ),
         (
             {
+                "counterparty_name": "Vodafone GmbH 09/2026",
+                "description": "Ihre Rechnung online bei www.vodafone.de/meink abel",
+            },
+            "bank_debit",
+        ),
+        (
+            {
                 "counterparty_name": "TOKYO DISNEY RESORT",
                 "account_type": "credit_card",
                 "description": "Betrag: -3200,00 JPY",

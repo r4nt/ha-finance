@@ -25,7 +25,7 @@ _ONLINE_PATTERN = (
 )
 
 # SEPA bills that mention a portal URL (www.*) in description but are pure bank direct debits
-_PORTAL_DEBIT_PATTERN = r"(rundfunk|beitragsservice|vodafone\.de/meinkabel)"
+_PORTAL_DEBIT_PATTERN = r"(rundfunk|beitragsservice|vodafone\.de/m\s*e\s*i\s*n\s*k\s*a\s*b\s*e\s*l)"
 
 # Card-present POS cues (Girocard, ELV, supermarkets, pharmacies, bakeries, dining, fuel, clinics)
 _OFFLINE_PATTERN = (
