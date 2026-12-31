@@ -854,3 +854,84 @@ async def test_continuous_backfill_finishes_newest_year_before_older_bulk(tmp_pa
         )
         assert "hellofresh:2025" in done_merchants
         assert res2["phase"] == "completed"
+
+
+def test_foreign_currency_amount_extraction_query_and_matching() -> None:
+    """Foreign card amounts (USD/GBP/JPY) expand Gmail queries and match cached receipts."""
+    from uuid import uuid4
+
+    from app.evidence.matcher import (
+        collect_tx_amount_variants,
+        extract_foreign_amounts,
+        match_cached_emails_to_txs,
+    )
+
+    assert extract_foreign_amounts("LOEWS HOTELS Betrag: -986,63 USD Kurs: 1,1039") == [
+        (Decimal("986.63"), "USD")
+    ]
+    assert extract_foreign_amounts(
+        "VISA Debitkartenumsatz vom 20.09.2026 / Ursprungsbetrag in Fremdwährung 331,50 GBP"
+    ) == [(Decimal("331.50"), "GBP")]
+    assert extract_foreign_amounts("BETRAG USD        18.167,25KURS EUR/USD 1,17") == [
+        (Decimal("18167.25"), "USD")
+    ]
+    assert extract_foreign_amounts("BKG BOOKING.COM HOTEL Betrag: -446199,00 JPY Kurs: 164,59") == [
+        (Decimal("446199.00"), "JPY")
+    ]
+
+    jpy_vars = collect_tx_amount_variants(
+        Decimal("-2710.97"),
+        merchant_text="BKG BOOKING.COM HOTEL",
+        description="Betrag: -446199,00 JPY Kurs: 164,59",
+    )
+    assert "446199" in jpy_vars and "446,199" in jpy_vars and "2710,97" in jpy_vars
+
+    q_usd = build_deterministic_gmail_query(
+        booked_date=date(2026, 10, 26),
+        amount=Decimal("-893.77"),
+        merchant_text="LOEWS HOTELS Betrag: -986,63 USD Kurs: 1,1039",
+        description="LOEWS HOTELS Betrag: -986,63 USD Kurs: 1,1039",
+    )
+    assert '"893,77"' in q_usd and '"986.63"' in q_usd and '"986,63"' in q_usd
+
+    # End-to-end cached receipt matching across EUR card charge -> USD & JPY receipts
+    tx_usd_id = uuid4()
+    tx_jpy_id = uuid4()
+    txs = [
+        {
+            "id": str(tx_usd_id),
+            "booked_at": date(2026, 10, 26),
+            "amount": Decimal("-893.77"),
+            "counterparty_name": "LOEWS HOTELS Betrag: -986,63 USD Kurs: 1,1039",
+            "description": "LOEWS HOTELS Betrag: -986,63 USD Kurs: 1,1039",
+        },
+        {
+            "id": str(tx_jpy_id),
+            "booked_at": date(2024, 4, 22),
+            "amount": Decimal("-2710.97"),
+            "counterparty_name": "BKG BOOKING.COM HOTEL",
+            "description": "Betrag: -446199,00 JPY Kurs: 164,5900",
+        },
+    ]
+    cached = [
+        {
+            "evidence_key": "gmail:personal:loews-usd",
+            "account_alias": "personal",
+            "date": "2026-10-24",
+            "from": "reservations@loewshotels.com",
+            "subject": "Loews Hotel Folio",
+            "text_body": "Total Charged: $986.63 USD",
+        },
+        {
+            "evidence_key": "gmail:personal:bkg-jpy",
+            "account_alias": "personal",
+            "date": "2024-04-20",
+            "from": "noreply@booking.com",
+            "subject": "Booking.com Tokyo Stay",
+            "text_body": "Total price: JPY 446,199",
+        },
+    ]
+    links = match_cached_emails_to_txs(txs, cached, require_merchant_overlap=True)
+    linked_pairs = {(tid, key) for tid, key, _, _ in links}
+    assert (tx_usd_id, "gmail:personal:loews-usd") in linked_pairs
+    assert (tx_jpy_id, "gmail:personal:bkg-jpy") in linked_pairs

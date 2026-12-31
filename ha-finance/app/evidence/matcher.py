@@ -313,12 +313,82 @@ class EvidenceRateLimitError(RuntimeError):
     """Raised when on-demand agent Gmail searches exceed sliding-window rate limits."""
 
 
-def format_amount_variants(amount: Decimal) -> list[str]:
-    """Generate German and US amount strings (e.g. '19,99', '19.99', '1.234,56', '1,234.56')."""
+_FOREIGN_CCY_CODES = (
+    "USD|GBP|CHF|JPY|CAD|AUD|NZD|SEK|NOK|DKK|PLN|CZK|HUF|RON|BGN|HRK|"
+    "ISK|TRY|AED|SAR|SGD|HKD|THB|IDR|MYR|PHP|KRW|TWD|INR|CNY|MXN|BRL|ZAR|ILS"
+)
+_ZERO_DECIMAL_CCYS = frozenset({"JPY", "IDR", "KRW", "VND", "ISK", "HUF", "CLP"})
+_AMT_NUM_PAT = r"\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2}|\d+"
+_FOREIGN_AMT_BEFORE_CCY_RE = re.compile(
+    rf"(?:ursprungsbetrag(?:\s+in\s+fremdw(?:ä|ae)hrung)?|original\s*amount|betrag)"
+    rf"\s*:?\s*-?({_AMT_NUM_PAT})\s+({_FOREIGN_CCY_CODES})\b",
+    re.IGNORECASE,
+)
+_FOREIGN_CCY_BEFORE_AMT_RE = re.compile(
+    rf"(?:ursprungsbetrag(?:\s+in\s+fremdw(?:ä|ae)hrung)?|original\s*amount|betrag)"
+    rf"\s*:?\s*({_FOREIGN_CCY_CODES})\s+-?({_AMT_NUM_PAT})(?![\d.,])",
+    re.IGNORECASE,
+)
+
+
+def _parse_locale_decimal(raw: str) -> Decimal | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            normalized = cleaned.replace(".", "").replace(",", ".")
+        else:
+            normalized = cleaned.replace(",", "")
+    elif "," in cleaned:
+        normalized = cleaned.replace(",", ".")
+    else:
+        normalized = cleaned
+    try:
+        val = Decimal(normalized)
+    except Exception:
+        return None
+    return abs(val) if val != 0 else None
+
+
+def extract_foreign_amounts(text: str) -> list[tuple[Decimal, str]]:
+    """Extract original foreign-currency amounts from card/wire descriptions (e.g. USD/GBP/JPY)."""
+    if not text:
+        return []
+    found: list[tuple[Decimal, str]] = []
+    seen: set[tuple[Decimal, str]] = set()
+    for m in _FOREIGN_AMT_BEFORE_CCY_RE.finditer(text):
+        amt = _parse_locale_decimal(m.group(1))
+        ccy = m.group(2).upper()
+        if amt is not None and (amt, ccy) not in seen:
+            seen.add((amt, ccy))
+            found.append((amt, ccy))
+    for m in _FOREIGN_CCY_BEFORE_AMT_RE.finditer(text):
+        ccy = m.group(1).upper()
+        amt = _parse_locale_decimal(m.group(2))
+        if amt is not None and (amt, ccy) not in seen:
+            seen.add((amt, ccy))
+            found.append((amt, ccy))
+    return found
+
+
+def format_amount_variants(amount: Decimal, *, currency: str | None = None) -> list[str]:
+    """Generate German and US amount strings (plus integer forms for zero-decimal FX like JPY)."""
     abs_amt = abs(amount).quantize(Decimal("0.01"))
+    variants: list[str] = []
+
+    ccy_up = (currency or "").strip().upper()
+    if ccy_up in _ZERO_DECIMAL_CCYS and abs_amt >= Decimal("100") and abs_amt == int(abs_amt):
+        whole = int(abs_amt)
+        variants.append(str(whole))
+        if whole >= 1000:
+            us_int = f"{whole:,}"
+            de_int = us_int.replace(",", ".")
+            variants.extend([us_int, de_int])
+
     us_plain = f"{abs_amt:.2f}"
     de_plain = us_plain.replace(".", ",")
-    variants = [de_plain, us_plain]
+    variants.extend([de_plain, us_plain])
 
     if abs_amt >= Decimal("1000.00"):
         us_grouped = f"{abs_amt:,.2f}"
@@ -330,6 +400,18 @@ def format_amount_variants(amount: Decimal) -> list[str]:
         if v not in seen:
             seen.append(v)
     return seen
+
+
+def collect_tx_amount_variants(
+    amount: Decimal, *, merchant_text: str = "", description: str = ""
+) -> list[str]:
+    """Collect posted-currency AND extracted foreign-currency amount strings for a transaction."""
+    variants = list(format_amount_variants(amount))
+    for fx_amt, fx_ccy in extract_foreign_amounts(f"{merchant_text} {description}"):
+        for v in format_amount_variants(fx_amt, currency=fx_ccy):
+            if v not in variants:
+                variants.append(v)
+    return variants
 
 
 def should_auto_match_evidence(*, amount: Decimal, merchant_text: str, description: str) -> bool:
@@ -425,7 +507,12 @@ def build_deterministic_gmail_query(
     end = (booked_date + timedelta(days=days_after + 1)).strftime("%Y/%m/%d")
     parts = [f"after:{start}", f"before:{end}", "-category:promotions", "-category:social"]
 
-    amount_terms = [f'"{v}"' for v in format_amount_variants(amount)]
+    amount_terms = [
+        f'"{v}"'
+        for v in collect_tx_amount_variants(
+            amount, merchant_text=merchant_text, description=description
+        )
+    ]
     platform_anchor = _extract_opaque_platform_anchor(merchant_text, description)
     order_match = _AMAZON_ORDER_ID_RE.search(f"{merchant_text} {description}")
     if order_match:
@@ -671,10 +758,10 @@ def match_cached_emails_to_txs(
         if amt == 0:
             continue
         eff_d = _tx_effective_date(tx)
-        variants = format_amount_variants(amt)
         cp = str(tx.get("counterparty_name") or "")
         mraw = str(tx.get("merchant_raw") or "")
         desc = str(tx.get("description") or "")
+        variants = collect_tx_amount_variants(amt, merchant_text=cp or mraw, description=desc)
         eff_cp, _ = extract_effective_counterparty(cp, mraw, desc)
         bulk_key = extract_bulk_merchant_key(tx)
         anchor = _extract_opaque_platform_anchor(cp or mraw, desc)

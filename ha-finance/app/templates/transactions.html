@@ -10,8 +10,8 @@
 </div>
 
 {# Filter Bar #}
-{% set has_extra_filters = sel_acct or sel_trip or sel_cat or sel_flow or sel_dir or sel_cls or date_from or date_to %}
-{% set qs_filters = "q=" ~ (q|urlencode) ~ "&account_id=" ~ (sel_acct|urlencode) ~ "&trip_id=" ~ (sel_trip|urlencode) ~ "&category_id=" ~ (sel_cat|urlencode) ~ ("&category_direct=1" if sel_cat_direct else "") ~ "&flow_type=" ~ (sel_flow|urlencode) ~ "&direction=" ~ (sel_dir|urlencode) ~ "&classified=" ~ (sel_cls|urlencode) ~ "&date_from=" ~ (date_from|urlencode) ~ "&date_to=" ~ (date_to|urlencode) %}
+{% set has_extra_filters = sel_acct or sel_trip or sel_cat or sel_flow or sel_dir or sel_cls or sel_channel or date_from or date_to %}
+{% set qs_filters = "q=" ~ (q|urlencode) ~ "&account_id=" ~ (sel_acct|urlencode) ~ "&trip_id=" ~ (sel_trip|urlencode) ~ "&category_id=" ~ (sel_cat|urlencode) ~ ("&category_direct=1" if sel_cat_direct else "") ~ "&flow_type=" ~ (sel_flow|urlencode) ~ "&direction=" ~ (sel_dir|urlencode) ~ "&classified=" ~ (sel_cls|urlencode) ~ "&channel=" ~ (sel_channel|urlencode) ~ "&date_from=" ~ (date_from|urlencode) ~ "&date_to=" ~ (date_to|urlencode) %}
 {% macro sort_th(col_key, label, default_dir='desc', extra_class='') %}
   {% set is_active = (sort_by == col_key) %}
   {% set aria = ('ascending' if sort_dir == 'asc' else 'descending') if is_active else 'none' %}
@@ -93,6 +93,15 @@
             <option value="">All</option>
             <option value="no" {% if sel_cls == 'no' %}selected{% endif %}>Unclassified</option>
             <option value="yes" {% if sel_cls == 'yes' %}selected{% endif %}>Classified</option>
+          </select>
+        </div>
+        <div class="field" style="max-width:185px;">
+          <label for="tx_channel">Channel</label>
+          <select id="tx_channel" name="channel" data-auto-submit>
+            <option value="">All channels</option>
+            <option value="online" {% if sel_channel == 'online' %}selected{% endif %}>Online</option>
+            <option value="offline" {% if sel_channel == 'offline' %}selected{% endif %}>Offline POS</option>
+            <option value="bank_debit" {% if sel_channel == 'bank_debit' %}selected{% endif %}>Direct Debit / Bank</option>
           </select>
         </div>
         <div class="field" style="max-width:160px;">
@@ -182,6 +191,7 @@
           {{ sort_th('date', 'Date', 'desc') }}
           {{ sort_th('counterparty', 'Counterparty & Description', 'asc') }}
           {{ sort_th('account', 'Account', 'asc') }}
+          {{ sort_th('channel', 'Channel', 'asc') }}
           {{ sort_th('category', 'Category', 'asc') }}
           {{ sort_th('receipts', 'Receipts', 'desc') }}
           {{ sort_th('amount', 'Amount', 'asc' if sel_dir == 'out' else 'desc', 'num') }}
@@ -201,11 +211,27 @@
           </td>
           <td class="tx-col-meta">
             <span class="pill pill-muted">{{ t.account_alias }}</span>
+            {% if t.channel == 'online' %}
+              <a class="pill pill-accent only-mobile" href="{{ base }}/transactions?channel=online">Online</a>
+            {% elif t.channel == 'offline' %}
+              <a class="pill pill-muted only-mobile" href="{{ base }}/transactions?channel=offline">Offline</a>
+            {% else %}
+              <a class="pill pill-muted only-mobile" href="{{ base }}/transactions?channel=bank_debit">Bank / Debit</a>
+            {% endif %}
             {% for tb in (t.trip_badges or []) %}
               <a class="pill pill-accent only-mobile" href="{{ base }}/transactions?trip_id={{ tb.id }}">{{ tb.name }}</a>
             {% endfor %}
             {% if t.evidence_count > 0 %}
               <a class="pill pill-ok only-mobile" href="{{ base }}/inspector/tx/{{ t.id }}">{{ t.evidence_count }} receipt{% if t.evidence_count != 1 %}s{% endif %}</a>
+            {% endif %}
+          </td>
+          <td class="tx-col-hide-sm" style="white-space:nowrap;">
+            {% if t.channel == 'online' %}
+              <a class="pill pill-accent" href="{{ base }}/transactions?channel=online" title="Filter Online transactions">Online</a>
+            {% elif t.channel == 'offline' %}
+              <a class="pill pill-muted" href="{{ base }}/transactions?channel=offline" title="Filter Offline POS transactions">Offline</a>
+            {% else %}
+              <a class="pill pill-muted" href="{{ base }}/transactions?channel=bank_debit" title="Filter Direct Debit &amp; Bank transactions" style="opacity:0.82;">Bank / Debit</a>
             {% endif %}
           </td>
           <td class="tx-col-hide-sm">
@@ -235,7 +261,7 @@
         </tr>
         {% else %}
         <tr>
-          <td colspan="6" class="empty-state">
+          <td colspan="7" class="empty-state">
             <strong>No transactions match your filters</strong>
             Try clearing your search query or adjusting the date range.
           </td>

@@ -53,6 +53,7 @@ from app.ledger.account_linking import (
     normalize_institution_family,
     suggest_account_merges,
 )
+from app.ledger.channel import TX_CHANNEL_SQL
 from app.ledger.discovery import (
     aggregate_unclassified_counterparties,
     discover_vacation_candidates,
@@ -372,6 +373,8 @@ _TX_SORT_ORDER_SQL: dict[tuple[str, str], str] = {
         "(SELECT COUNT(*) FROM finance.evidence_links el WHERE el.transaction_id = t.id) ASC, "
         "t.booked_at DESC, t.id ASC"
     ),
+    ("channel", "asc"): f"({TX_CHANNEL_SQL}) ASC, t.booked_at DESC, t.id ASC",
+    ("channel", "desc"): f"({TX_CHANNEL_SQL}) DESC, t.booked_at DESC, t.id ASC",
     ("amount", "desc"): "t.amount DESC, t.booked_at DESC, t.id ASC",
     ("amount", "asc"): "t.amount ASC, t.booked_at DESC, t.id ASC",
     ("abs_amount", "desc"): "ABS(t.amount) DESC, t.booked_at DESC, t.id ASC",
@@ -2221,6 +2224,7 @@ class IngestorRepository:
         flow_type: str | None = None,
         direction: str | None = None,
         classified: str | None = None,
+        channel: str | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
         sort_by: str = "date",
@@ -2276,6 +2280,8 @@ class IngestorRepository:
                 classified,
                 classified,
                 classified,
+                channel,
+                channel,
                 date_from,
                 date_from,
                 date_to,
@@ -2283,10 +2289,12 @@ class IngestorRepository:
             )
             summary_rows = await _fetchall(
                 conn,
-                """
+                sql.SQL(
+                    """
                 WITH matched AS (
                     SELECT t.id, t.currency, t.amount
                     FROM finance.transactions t
+                    JOIN finance.accounts a ON a.id = t.account_id
                     WHERE (%s::text IS NULL OR COALESCE(t.counterparty_name, '') ILIKE %s
                            OR COALESCE(t.description, '') ILIKE %s
                            OR COALESCE(t.merchant_raw, '') ILIKE %s)
@@ -2334,6 +2342,7 @@ class IngestorRepository:
                                SELECT 1 FROM finance.transaction_allocations al
                                WHERE al.transaction_id = t.id
                            )))
+                      AND (%s::text IS NULL OR ({channel_expr}) = %s)
                       AND (%s::date IS NULL OR COALESCE(
                            t.value_date, (t.booked_at AT TIME ZONE 'UTC')::date
                       ) >= %s)
@@ -2368,7 +2377,8 @@ class IngestorRepository:
                 LEFT JOIN finance.transaction_allocations al ON al.transaction_id = m.id
                 GROUP BY m.currency
                 ORDER BY COUNT(DISTINCT m.id) DESC
-                """,
+                """
+                ).format(channel_expr=sql.SQL(TX_CHANNEL_SQL)),
                 filter_params,
             )
             items = await _fetchall(
@@ -2378,6 +2388,7 @@ class IngestorRepository:
                 SELECT t.id, t.account_id, t.booked_at, t.value_date, t.amount, t.currency,
                        t.status, t.counterparty_name, t.description, t.merchant_raw,
                        a.alias AS account_alias, a.provider AS account_provider,
+                       ({channel_expr}) AS channel,
                        COALESCE(
                            (SELECT array_agg(DISTINCT COALESCE(c.name, al.flow_type))
                             FROM finance.transaction_allocations al
@@ -2447,6 +2458,7 @@ class IngestorRepository:
                            SELECT 1 FROM finance.transaction_allocations al
                            WHERE al.transaction_id = t.id
                        )))
+                  AND (%s::text IS NULL OR ({channel_expr}) = %s)
                   AND (%s::date IS NULL OR COALESCE(
                        t.value_date, (t.booked_at AT TIME ZONE 'UTC')::date
                   ) >= %s)
@@ -2456,7 +2468,10 @@ class IngestorRepository:
                 ORDER BY {order_by}
                 LIMIT %s OFFSET %s
                 """
-                ).format(order_by=sql.SQL(order_sql)),
+                ).format(
+                    channel_expr=sql.SQL(TX_CHANNEL_SQL),
+                    order_by=sql.SQL(order_sql),
+                ),
                 (*filter_params, limit, offset),
             )
             accounts = await _fetchall(

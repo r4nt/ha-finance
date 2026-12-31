@@ -66,6 +66,7 @@ from app.domain.models import (
 )
 from app.evidence.kv_store import EvidenceKVStore
 from app.fx.bundesbank import SUPPORTED_FX_CURRENCIES, BundesbankFxStore, FxRateError
+from app.ledger.channel import VALID_TX_CHANNELS
 from app.ledger.fifo import FifoLedgerReport, compute_fifo_ledger
 from app.ledger.irr import IrrVsFifoReport, IrrVsFifoRow, compute_irr_vs_fifo
 from app.ledger.spending import compute_spending_analytics
@@ -952,6 +953,7 @@ def create_ingress_app(
         flow_type: str | None = None,
         direction: str | None = None,
         classified: str | None = None,
+        channel: str | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
         sort: str | None = None,
@@ -993,6 +995,7 @@ def create_ingress_app(
         clean_flow = flow_type if flow_type in valid_flows else None
         clean_dir = direction if direction in {"in", "out"} else None
         clean_cls = classified if classified in {"yes", "no"} else None
+        clean_channel = channel if channel in VALID_TX_CHANNELS else None
         parsed_from: date | None = None
         parsed_to: date | None = None
         if date_from:
@@ -1010,6 +1013,7 @@ def create_ingress_app(
             "date",
             "counterparty",
             "account",
+            "channel",
             "category",
             "receipts",
             "amount",
@@ -1030,6 +1034,7 @@ def create_ingress_app(
             flow_type=clean_flow,
             direction=clean_dir,
             classified=clean_cls,
+            channel=clean_channel,
             date_from=parsed_from,
             date_to=parsed_to,
             sort_by=clean_sort,
@@ -1063,6 +1068,7 @@ def create_ingress_app(
                 "sel_flow": clean_flow or "",
                 "sel_dir": clean_dir or "",
                 "sel_cls": clean_cls or "",
+                "sel_channel": clean_channel or "",
                 "date_from": parsed_from.isoformat() if parsed_from else "",
                 "date_to": parsed_to.isoformat() if parsed_to else "",
                 "sort_by": clean_sort,
