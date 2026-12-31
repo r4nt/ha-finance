@@ -13,16 +13,19 @@ VALID_TX_CHANNELS = frozenset(TX_CHANNEL_LABELS)
 
 # Online platforms, e-commerce, subscriptions, app stores, & explicit web domains
 _ONLINE_PATTERN = (
-    r"(amazon|amzn|paypal|klarna|ebay|apple\.com|itunes|google\.?play|youtube|"
-    r"netflix|spotify|disney|audible|hellofresh|takeaway|lieferando|lieferheld|"
-    r"knuspr|flink|zalando|zooplus|mediamarkt|alternate|computeruniverse|"
-    r"buecher\.de|docmorris|shop[\-\s]?apotheke|nespresso|tchibo|smyths|"
-    r"steam|nintendo|playstation|blizzard|battle\.net|anthropic|openai|github|"
+    r"(amazon|amzn|paypal|klarna|ebay|apple\.com|\bitunes\b|google\.?play|youtube|"
+    r"netflix|spotify|disney\s*\+|disneyplus|eurodisneya|audible|hellofresh|takeaway|"
+    r"lieferando|lieferheld|knuspr|flink|zalando|zooplus|mediamarkt|alternate|"
+    r"computeruniverse|buecher\.de|docmorris|shop[\-\s]?apotheke|nespresso|tchibo|"
+    r"smyths|steam|nintendo|playstation|blizzard|battle\.net|anthropic|openai|github|"
     r"hetzner|cloudflare|domainfactory|booking\.com|airbnb|expedia|lufthansa|"
-    r"eurowings|uber|eventim|wowtv|nabu[\s._-]+casa|headspace|runtastic|"
-    r"unblockus|temu|lotto24|getyourguid|prime[\s._-]+video|spiegel|"
+    r"eurowings|\buber\b|eventim|wowtv|nabu[\s._-]+casa|headspace|runtastic|"
+    r"unblockus|temu|lotto24|getyourguid|prime[\s._-]+video|spiegel|\bwhoop\b|"
     r"www\.|\.(com|de|io|net|org|eu|app|co\.uk)\b)"
 )
+
+# SEPA bills that mention a portal URL (www.*) in description but are pure bank direct debits
+_PORTAL_DEBIT_PATTERN = r"(rundfunk|beitragsservice|vodafone\.de/meinkabel)"
 
 # Card-present POS cues (Girocard, ELV, supermarkets, pharmacies, bakeries, dining, fuel, clinics)
 _OFFLINE_PATTERN = (
@@ -55,16 +58,18 @@ _BANK_DEBIT_PATTERN = (
     r"miete\b|spende|plan\s+international|energie\s+gmbh|vhs\s+)"
 )
 
-_CARD_FALLBACK_PATTERN = r"(visa\s+debitkartenumsatz|kartenzahlung|ec\-?umsatz)"
+_CARD_FALLBACK_PATTERN = r"(visa\s+debit(?:kartenumsatz)?|kartenzahlung|ec\-?umsatz)"
 
 _ONLINE_RE = re.compile(_ONLINE_PATTERN, re.IGNORECASE)
+_PORTAL_DEBIT_RE = re.compile(_PORTAL_DEBIT_PATTERN, re.IGNORECASE)
 _OFFLINE_RE = re.compile(_OFFLINE_PATTERN, re.IGNORECASE)
 _BANK_DEBIT_RE = re.compile(_BANK_DEBIT_PATTERN, re.IGNORECASE)
 _CARD_FALLBACK_RE = re.compile(_CARD_FALLBACK_PATTERN, re.IGNORECASE)
 
 
 def _pg_escape(pattern: str) -> str:
-    return pattern.replace("'", "''")
+    # PostgreSQL POSIX regex uses \y for word boundary (\b is backspace 0x08 in PG!)
+    return pattern.replace(r"\b", r"\y").replace("'", "''")
 
 
 # Canonical SQL CASE expression (expects table aliases `t` = transactions, `a` = accounts).
@@ -79,6 +84,8 @@ CASE
                 'transfer_internal', 'transfer_own_untracked', 'investment_flow', 'fee_tax'
             )
       )
+      OR COALESCE(t.counterparty_name, '') || ' '
+         || COALESCE(t.description, '') ~* '{_pg_escape(_PORTAL_DEBIT_PATTERN)}'
     THEN 'bank_debit'
     WHEN a.provider = 'paypal'
       OR COALESCE(t.counterparty_name, '') || ' '
@@ -91,13 +98,13 @@ CASE
     THEN 'offline'
     WHEN EXISTS (SELECT 1 FROM finance.evidence_links el WHERE el.transaction_id = t.id)
     THEN 'online'
+    WHEN a.account_type = 'credit_card'
+      OR COALESCE(t.description, '') ~* '{_pg_escape(_CARD_FALLBACK_PATTERN)}'
+    THEN 'offline'
     WHEN COALESCE(t.counterparty_name, '') || ' '
          || COALESCE(t.description, '') ~* '{_pg_escape(_BANK_DEBIT_PATTERN)}'
       OR (t.counterparty_iban IS NOT NULL AND a.account_type = 'checking')
     THEN 'bank_debit'
-    WHEN a.account_type = 'credit_card'
-      OR COALESCE(t.description, '') ~* '{_pg_escape(_CARD_FALLBACK_PATTERN)}'
-    THEN 'offline'
     ELSE 'bank_debit'
 END
 """.strip()  # noqa: S608 - constant module regex literals only
@@ -116,14 +123,18 @@ def classify_tx_channel(
 ) -> str:
     """Classify a transaction into 'online', 'offline', or 'bank_debit' (mirrors TX_CHANNEL_SQL)."""
     flows = flow_types or set()
-    if account_type == "brokerage" or bool(
-        flows & {"transfer_internal", "transfer_own_untracked", "investment_flow", "fee_tax"}
-    ):
-        return "bank_debit"
-
     cp = counterparty_name or ""
     mraw = merchant_raw or ""
     desc = description or ""
+    if (
+        account_type == "brokerage"
+        or bool(
+            flows & {"transfer_internal", "transfer_own_untracked", "investment_flow", "fee_tax"}
+        )
+        or bool(_PORTAL_DEBIT_RE.search(f"{cp} {desc}"))
+    ):
+        return "bank_debit"
+
     combined = f"{cp} {mraw} {desc}"
 
     if account_provider == "paypal" or _ONLINE_RE.search(combined):
@@ -132,10 +143,10 @@ def classify_tx_channel(
         return "offline"
     if has_evidence:
         return "online"
+    if account_type == "credit_card" or _CARD_FALLBACK_RE.search(desc):
+        return "offline"
     if _BANK_DEBIT_RE.search(f"{cp} {desc}") or (
         bool(counterparty_iban) and account_type == "checking"
     ):
         return "bank_debit"
-    if account_type == "credit_card" or _CARD_FALLBACK_RE.search(desc):
-        return "offline"
     return "bank_debit"

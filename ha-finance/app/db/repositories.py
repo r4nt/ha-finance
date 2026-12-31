@@ -1515,6 +1515,41 @@ class IngestorRepository:
             )
         return [dict(r) for r in rows]
 
+    async def get_travel_anchor_txs_for_gmail_backfill(
+        self, *, limit: int = 5000
+    ) -> list[dict[str, Any]]:
+        """Return linked OTA/travel transactions to anchor exact-cent split airline bundles."""
+        capped = max(1, min(limit, 10000))
+        async with self._pools.ingestor_conn() as conn:
+            rows = await _fetchall(
+                conn,
+                """
+                SELECT t.id, t.account_id, t.booked_at, t.value_date, t.amount, t.currency,
+                       t.counterparty_name, t.merchant_raw, t.description
+                FROM finance.transactions t
+                JOIN finance.accounts a ON a.id = t.account_id
+                WHERE a.is_tracked = true
+                  AND a.account_type <> 'brokerage'
+                  AND t.amount <> 0
+                  AND EXISTS (
+                      SELECT 1 FROM finance.evidence_links el
+                      WHERE el.transaction_id = t.id AND el.evidence_key LIKE 'gmail:%%'
+                  )
+                  AND (
+                      COALESCE(t.counterparty_name, '') || ' ' || COALESCE(t.description, '')
+                      ~* (
+                          '(expedia|booking\\.com|bkg\\s+booking|tui|opodo|edreams|'
+                          || 'lastminute|check24|hotels\\.com|trip\\.com|lufthansa|'
+                          || 'air\\s+france|eurowings|swiss|austrian|klm)'
+                      )
+                  )
+                ORDER BY COALESCE(t.value_date, (t.booked_at AT TIME ZONE 'UTC')::date) DESC
+                LIMIT %s
+                """,
+                (capped,),
+            )
+        return [dict(r) for r in rows]
+
     async def get_transaction_for_gmail_search(self, tx_id: UUID) -> dict[str, Any] | None:
         """Fetch a single transaction for on-demand Gmail receipt search from the UI."""
         async with self._pools.ingestor_conn() as conn:

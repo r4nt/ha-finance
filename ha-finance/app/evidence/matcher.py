@@ -977,6 +977,196 @@ def match_cached_emails_to_txs(
     return links
 
 
+_BUNDLE_AIRLINE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\blufthansa\b", re.I), "lufthansa"),
+    (re.compile(r"\bair\s+france\b", re.I), "air france"),
+    (re.compile(r"\beurowings\b", re.I), "eurowings"),
+    (re.compile(r"\bswiss\b", re.I), "swiss"),
+    (re.compile(r"\baustrian\b", re.I), "austrian"),
+    (re.compile(r"\bklm\b", re.I), "klm"),
+    (re.compile(r"\bbritish\s+air(?:ways)?\b", re.I), "british airways"),
+    (re.compile(r"\bunited\s+air(?:lines)?\b|\bunited\b.*\d{13}", re.I), "united"),
+    (re.compile(r"\bamerican\s+air(?:lines)?\b", re.I), "american airlines"),
+    (re.compile(r"\bdelta\s+air(?:lines)?\b", re.I), "delta"),
+    (re.compile(r"\biberia\b", re.I), "iberia"),
+    (re.compile(r"\bqatar\s+airways\b", re.I), "qatar"),
+    (re.compile(r"\bemirates\b", re.I), "emirates"),
+    (re.compile(r"\bsingapore\s+air(?:lines)?\b", re.I), "singapore airlines"),
+    (re.compile(r"\bfinnair\b", re.I), "finnair"),
+    (re.compile(r"\bcondor\b", re.I), "condor"),
+    (re.compile(r"\bair\s+canada\b", re.I), "air canada"),
+    (re.compile(r"\bryanair\b", re.I), "ryanair"),
+    (re.compile(r"\beasyjet\b", re.I), "easyjet"),
+]
+_BUNDLE_OTA_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bexpedia\b", re.I), "expedia"),
+    (re.compile(r"\bbooking\.com\b|\bbkg\s+booking\b", re.I), "booking"),
+    (re.compile(r"\btui\b", re.I), "tui"),
+    (re.compile(r"\bopodo\b", re.I), "opodo"),
+    (re.compile(r"\bedreams\b", re.I), "edreams"),
+    (re.compile(r"\blastminute\b", re.I), "lastminute"),
+    (re.compile(r"\bcheck24\b", re.I), "check24"),
+    (re.compile(r"\bhotels\.com\b", re.I), "hotels.com"),
+    (re.compile(r"\btrip\.com\b", re.I), "trip.com"),
+]
+_AIRLINE_RETAIL_EXCLUDE_RE = re.compile(r"lufthansa[\s._]+retail|duty[\s._-]*free", re.I)
+
+
+def _extract_travel_bundle_role(tx: dict[str, Any]) -> tuple[str, str] | None:
+    """Identify whether a tx is an ('airline', brand) or ('ota', brand) for split-bundle sum."""
+    text = (
+        f"{tx.get('counterparty_name') or ''} "
+        f"{tx.get('merchant_raw') or ''} "
+        f"{tx.get('description') or ''}"
+    )
+    if _AIRLINE_RETAIL_EXCLUDE_RE.search(text):
+        return None
+    for pat, brand in _BUNDLE_AIRLINE_PATTERNS:
+        if pat.search(text):
+            return "airline", brand
+    for pat, brand in _BUNDLE_OTA_PATTERNS:
+        if pat.search(text):
+            return "ota", brand
+    return None
+
+
+def match_split_travel_bundles(
+    unlinked_txs: list[dict[str, Any]],
+    cached_emails: list[dict[str, Any]],
+    *,
+    anchor_txs: list[dict[str, Any]] | None = None,
+) -> list[tuple[UUID, str, str, date | None]]:
+    """Deterministically link split airline/OTA card charges whose exact-cent sum is in an email.
+
+    Handles both:
+    - OTA package splits (e.g. Expedia hotel charge + 3 Lufthansa ticket charges == email total)
+    - Multi-passenger flight bookings (e.g. 3 Air France ticket charges == email family total)
+    """
+    if not unlinked_txs or not cached_emails:
+        return []
+
+    unlinked_ids = {UUID(str(tx["id"])) for tx in unlinked_txs}
+    pool_by_id: dict[UUID, dict[str, Any]] = {}
+    for tx in anchor_txs or ():
+        tid = UUID(str(tx["id"]))
+        if Decimal(str(tx["amount"])) != 0 and _extract_travel_bundle_role(tx) is not None:
+            pool_by_id[tid] = tx
+    for tx in unlinked_txs:
+        tid = UUID(str(tx["id"]))
+        if Decimal(str(tx["amount"])) != 0 and _extract_travel_bundle_role(tx) is not None:
+            pool_by_id[tid] = tx
+
+    if len(pool_by_id) < 2:
+        return []
+
+    # Group travel txs by (account_id, currency, sign) and form ±2 day date clusters
+    grouped: dict[tuple[str, str, int], list[tuple[date, UUID, dict[str, Any], str, str]]] = {}
+    for tid, tx in pool_by_id.items():
+        role_brand = _extract_travel_bundle_role(tx)
+        if role_brand is None:
+            continue
+        amt = Decimal(str(tx["amount"]))
+        sign = 1 if amt > 0 else -1
+        acct = str(tx.get("account_id") or "")
+        ccy = str(tx.get("currency") or "EUR").strip().upper()
+        eff_d = _tx_effective_date(tx)
+        grouped.setdefault((acct, ccy, sign), []).append(
+            (eff_d, tid, tx, role_brand[0], role_brand[1])
+        )
+
+    clusters: list[list[tuple[date, UUID, dict[str, Any], str, str]]] = []
+    for entries in grouped.values():
+        entries.sort(key=lambda item: (item[0], str(item[1])))
+        cur: list[tuple[date, UUID, dict[str, Any], str, str]] = []
+        for entry in entries:
+            if cur and (entry[0] - cur[-1][0]).days <= 2 and len(cur) < 10:
+                cur.append(entry)
+            else:
+                if len(cur) >= 2:
+                    clusters.append(cur)
+                cur = [entry]
+        if len(cur) >= 2:
+            clusters.append(cur)
+
+    # Keep only clusters containing at least 1 unlinked airline transaction
+    active_clusters = [
+        cl
+        for cl in clusters
+        if any(role == "airline" and tid in unlinked_ids for _, tid, _, role, _ in cl)
+    ]
+    if not active_clusters:
+        return []
+
+    prepared: list[tuple[str, str, date | None, str, str]] = []
+    for msg in cached_emails:
+        key = str(msg.get("evidence_key") or "").strip()
+        if not key:
+            continue
+        alias = str(msg.get("account_alias") or "gmail")
+        ev_d = parse_evidence_date(msg)
+        raw = (
+            f"{msg.get('from') or ''} "
+            f"{msg.get('subject') or ''} "
+            f"{msg.get('snippet') or ''} "
+            f"{msg.get('text_body') or ''}"
+        )
+        prepared.append((key, alias, ev_d, raw, raw.lower()))
+
+    links: list[tuple[UUID, str, str, date | None]] = []
+    seen_pairs: set[tuple[UUID, str]] = set()
+    matched_unlinked: set[UUID] = set()
+
+    for cl in active_clusters:
+        airlines_by_brand: dict[str, list[tuple[date, UUID, dict[str, Any], str, str]]] = {}
+        otas: list[tuple[date, UUID, dict[str, Any], str, str]] = []
+        for item in cl:
+            if item[3] == "airline":
+                airlines_by_brand.setdefault(item[4], []).append(item)
+            else:
+                otas.append(item)
+
+        # Candidate exact-cent bundles: OTA + airline tickets first (highest specificity),
+        # then pure multi-passenger same-airline tickets.
+        candidate_bundles: list[
+            tuple[list[tuple[date, UUID, dict[str, Any], str, str]], set[str]]
+        ] = []
+        for ota_item in otas:
+            for abrand, a_items in airlines_by_brand.items():
+                candidate_bundles.append(([ota_item, *a_items], {ota_item[4], abrand}))
+        for abrand, a_items in airlines_by_brand.items():
+            if len(a_items) >= 2:
+                candidate_bundles.append((a_items, {abrand}))
+
+        for bundle, required_brands in candidate_bundles:
+            unlinked_in_bundle = [
+                it for it in bundle if it[1] in unlinked_ids and it[1] not in matched_unlinked
+            ]
+            if not unlinked_in_bundle:
+                continue
+            total_amt = sum((abs(Decimal(str(it[2]["amount"]))) for it in bundle), Decimal("0"))
+            variants = format_amount_variants(total_amt)
+            min_d = min(it[0] for it in bundle)
+            max_d = max(it[0] for it in bundle)
+
+            for key, alias, ev_d, raw, low in prepared:
+                if ev_d is not None and not (
+                    (max_d - ev_d).days >= -4 and (min_d - ev_d).days <= 10
+                ):
+                    continue
+                if not all(b in low for b in required_brands):
+                    continue
+                if _amount_in_text(variants, raw):
+                    for _, tid, _, _, _ in unlinked_in_bundle:
+                        pair = (tid, key)
+                        if pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            links.append((tid, key, alias, ev_d))
+                        matched_unlinked.add(tid)
+                    break
+
+    return links
+
+
 class EvidenceService:
     """Coordinates deterministic intake matching and rate-limited transaction-scoped search."""
 
@@ -1449,6 +1639,7 @@ class EvidenceService:
         unlinked_txs: list[dict[str, Any]],
         *,
         done_merchants: set[str],
+        anchor_txs: list[dict[str, Any]] | None = None,
         max_merchants: int = 12,
         min_merchant_txs: int = 3,
         max_single_txs: int = 60,
@@ -1494,6 +1685,11 @@ class EvidenceService:
             local_links = match_cached_emails_to_txs(
                 eligible, cached_all, require_merchant_overlap=True
             )
+            seen_local = {(tid, key) for tid, key, _, _ in local_links}
+            for link in match_split_travel_bundles(eligible, cached_all, anchor_txs=anchor_txs):
+                if (link[0], link[1]) not in seen_local:
+                    seen_local.add((link[0], link[1]))
+                    local_links.append(link)
             local_linked_ids = {tid for tid, _, _, _ in local_links}
             if local_links and on_links is not None:
                 await on_links(local_links)

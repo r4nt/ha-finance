@@ -164,6 +164,11 @@ class SyncOrchestrator:
                     int(state.get("local_rematch_kv_count") or -1) == cached_before
                     and cached_before > 0
                 )
+                anchor_txs = (
+                    None
+                    if skip_local
+                    else await self._repo.get_travel_anchor_txs_for_gmail_backfill()
+                )
 
                 step_links_created = 0
 
@@ -184,6 +189,7 @@ class SyncOrchestrator:
                 res = await self._evidence.run_continuous_backfill_step(
                     unlinked,
                     done_merchants=done_merchants,
+                    anchor_txs=anchor_txs,
                     max_merchants=max_merchants,
                     max_single_txs=max_single_txs,
                     concurrency=concurrency,

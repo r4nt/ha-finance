@@ -22,7 +22,38 @@ from app.ledger.channel import TX_CHANNEL_SQL, VALID_TX_CHANNELS, classify_tx_ch
         ),
         ({"counterparty_name": "Klarna Bank AB", "description": "Purchase"}, "online"),
         ({"counterparty_name": "Netflix.com", "description": "VISA Debitkartenumsatz"}, "online"),
+        (
+            {"counterparty_name": "WHOOP/WHOOP.COM", "description": "VISA Debitkartenumsatz"},
+            "online",
+        ),
         ({"counterparty_name": "DocMorris NV", "description": "Online Pharmacy"}, "online"),
+        (
+            {"counterparty_name": "Max Huber", "description": "Kursgebühr Lastschrift"},
+            "bank_debit",
+        ),
+        (
+            {
+                "counterparty_name": "Rundfunk ARD ZDF",
+                "description": "Aenderungen: www.rundfunkbeitrag.de",
+            },
+            "bank_debit",
+        ),
+        (
+            {
+                "counterparty_name": "TOKYO DISNEY RESORT",
+                "account_type": "credit_card",
+                "description": "Betrag: -3200,00 JPY",
+            },
+            "offline",
+        ),
+        (
+            {
+                "counterparty_name": "DEUTSCHE KREDITBANK AG",
+                "counterparty_iban": "DE00123456780000000000",
+                "description": "Zahl.System VISA Debit — KARTENZAHLUNG",
+            },
+            "offline",
+        ),
         (
             {
                 "counterparty_name": "Acme Boutique",
@@ -81,6 +112,8 @@ def test_classify_tx_channel(kwargs: dict[str, object], expected: str) -> None:
 
 
 def test_tx_channel_sql_has_no_raw_percent_placeholders() -> None:
-    """TX_CHANNEL_SQL is embedded in psycopg3 parameterized queries so it must have zero '%'."""
+    """TX_CHANNEL_SQL must have zero '%' and use PostgreSQL \\y word boundaries (never \\b)."""
     assert "%" not in TX_CHANNEL_SQL
+    assert r"\b" not in TX_CHANNEL_SQL
+    assert r"\y" in TX_CHANNEL_SQL
     assert {"online", "offline", "bank_debit"} == set(VALID_TX_CHANNELS)

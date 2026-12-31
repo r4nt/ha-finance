@@ -1090,3 +1090,140 @@ def test_travel_reference_extraction_and_split_charge_matching() -> None:
     pairs = {(tid, key) for tid, key, _, _ in links}
     assert (tx_exp, "gmail:personal:expedia-split") in pairs
     assert (tx_lh, "gmail:personal:lh-family") in pairs
+
+
+def test_split_travel_bundle_exact_cent_matching() -> None:
+    """Split OTA+airline and multi-passenger airline charges match exact-cent email totals."""
+    from uuid import uuid4
+
+    from app.evidence.matcher import match_split_travel_bundles
+
+    acct = str(uuid4())
+    # Case 1: Already-linked Expedia anchor + 3 unlinked Lufthansa tickets == 2,113.55 EUR
+    tx_ota = uuid4()
+    tx_lh1, tx_lh2, tx_lh3 = uuid4(), uuid4(), uuid4()
+    anchors = [
+        {
+            "id": str(tx_ota),
+            "account_id": acct,
+            "booked_at": date(2026, 1, 12),
+            "amount": Decimal("-1126.03"),
+            "currency": "EUR",
+            "counterparty_name": "EXPEDIA 70000000000001",
+            "description": "EXPEDIA 70000000000001",
+        }
+    ]
+    # Case 2: 3 unlinked Air France tickets == 933.50 EUR (no separate OTA charge)
+    tx_af1, tx_af2, tx_af3 = uuid4(), uuid4(), uuid4()
+    # Case 3 (negative): 1 cent off must NOT match
+    tx_bad1, tx_bad2 = uuid4(), uuid4()
+    unlinked = [
+        {
+            "id": str(tx_lh1),
+            "account_id": acct,
+            "booked_at": date(2026, 1, 12),
+            "amount": Decimal("-348.79"),
+            "currency": "EUR",
+            "counterparty_name": "LUFTHANSA 2200000000001",
+            "description": "",
+        },
+        {
+            "id": str(tx_lh2),
+            "account_id": acct,
+            "booked_at": date(2026, 1, 12),
+            "amount": Decimal("-348.79"),
+            "currency": "EUR",
+            "counterparty_name": "LUFTHANSA 2200000000002",
+            "description": "",
+        },
+        {
+            "id": str(tx_lh3),
+            "account_id": acct,
+            "booked_at": date(2026, 1, 12),
+            "amount": Decimal("-289.94"),
+            "currency": "EUR",
+            "counterparty_name": "LUFTHANSA 2200000000003",
+            "description": "",
+        },
+        {
+            "id": str(tx_af1),
+            "account_id": acct,
+            "booked_at": date(2025, 7, 24),
+            "amount": Decimal("-326.50"),
+            "currency": "EUR",
+            "counterparty_name": "AIR FRANCE 0570000000001",
+            "description": "",
+        },
+        {
+            "id": str(tx_af2),
+            "account_id": acct,
+            "booked_at": date(2025, 7, 24),
+            "amount": Decimal("-326.50"),
+            "currency": "EUR",
+            "counterparty_name": "AIR FRANCE 0570000000002",
+            "description": "",
+        },
+        {
+            "id": str(tx_af3),
+            "account_id": acct,
+            "booked_at": date(2025, 7, 24),
+            "amount": Decimal("-280.50"),
+            "currency": "EUR",
+            "counterparty_name": "AIR FRANCE 0570000000003",
+            "description": "",
+        },
+        {
+            "id": str(tx_bad1),
+            "account_id": acct,
+            "booked_at": date(2025, 5, 1),
+            "amount": Decimal("-100.00"),
+            "currency": "EUR",
+            "counterparty_name": "EUROWINGS 1000000000001",
+            "description": "",
+        },
+        {
+            "id": str(tx_bad2),
+            "account_id": acct,
+            "booked_at": date(2025, 5, 1),
+            "amount": Decimal("-100.01"),
+            "currency": "EUR",
+            "counterparty_name": "EUROWINGS 1000000000002",
+            "description": "",
+        },
+    ]
+    cached = [
+        {
+            "evidence_key": "gmail:personal:expedia-pkg",
+            "account_alias": "personal",
+            "date": "2026-01-12",
+            "from": "expedia@eg.expedia.com",
+            "subject": "Expedia-Reisebestätigung",
+            "text_body": "Flug mit Lufthansa. Gesamtbetrag 2.113,55 €",
+        },
+        {
+            "evidence_key": "gmail:personal:expedia-af",
+            "account_alias": "personal",
+            "date": "2025-07-24",
+            "from": "expedia@eg.expedia.com",
+            "subject": "Expedia Flugbuchung",
+            "text_body": "Air France Flug. Summe 933,50 €",
+        },
+        {
+            "evidence_key": "gmail:personal:ew-off-by-cent",
+            "account_alias": "personal",
+            "date": "2025-05-01",
+            "from": "booking@eurowings.com",
+            "subject": "Eurowings Confirmation",
+            "text_body": "Eurowings Total 200,00 €",
+        },
+    ]
+
+    links = match_split_travel_bundles(unlinked, cached, anchor_txs=anchors)
+    pairs = {(tid, key) for tid, key, _, _ in links}
+    assert (tx_lh1, "gmail:personal:expedia-pkg") in pairs
+    assert (tx_lh2, "gmail:personal:expedia-pkg") in pairs
+    assert (tx_lh3, "gmail:personal:expedia-pkg") in pairs
+    assert (tx_af1, "gmail:personal:expedia-af") in pairs
+    assert (tx_af2, "gmail:personal:expedia-af") in pairs
+    assert (tx_af3, "gmail:personal:expedia-af") in pairs
+    assert all(tid not in {tx_ota, tx_bad1, tx_bad2} for tid, _ in pairs)
