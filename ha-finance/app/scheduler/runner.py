@@ -186,6 +186,21 @@ class SyncOrchestrator:
                         ):
                             step_links_created += 1
 
+                async def _persist_bundle_links(
+                    links: list[tuple[UUID, str, str, date | None]],
+                ) -> None:
+                    nonlocal step_links_created
+                    for tx_id, ev_key, alias, ev_date in links:
+                        if await self._repo.link_evidence(
+                            transaction_id=tx_id,
+                            evidence_key=ev_key,
+                            source_account=alias,
+                            match_method="deterministic",
+                            evidence_date=ev_date,
+                            allow_multi_tx=True,
+                        ):
+                            step_links_created += 1
+
                 res = await self._evidence.run_continuous_backfill_step(
                     unlinked,
                     done_merchants=done_merchants,
@@ -195,6 +210,7 @@ class SyncOrchestrator:
                     concurrency=concurrency,
                     skip_local_rematch=skip_local,
                     on_links=_persist_links,
+                    on_bundle_links=_persist_bundle_links,
                 )
             except Exception as exc:
                 state["status_message"] = f"Backfill error ({type(exc).__name__}): {exc}"

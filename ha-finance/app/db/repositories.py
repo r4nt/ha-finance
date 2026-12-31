@@ -1374,10 +1374,15 @@ class IngestorRepository:
         source_account: str,
         match_method: str = "deterministic",
         evidence_date: date | None = None,
+        allow_multi_tx: bool = False,
     ) -> bool:
-        """Link evidence to a tx; deterministic matches keep only closest-date tx per account."""
+        """Link evidence to a tx; deterministic matches keep only closest-date tx per account.
+
+        Set ``allow_multi_tx=True`` for proven split-charge bundles (e.g. an Expedia package
+        email whose exact-cent total equals the hotel charge + individual airline tickets).
+        """
         async with self._pools.ingestor_conn() as conn, conn.transaction():
-            if match_method == "deterministic" and evidence_date is not None:
+            if match_method == "deterministic" and evidence_date is not None and not allow_multi_tx:
                 await conn.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"ev:{evidence_key}",),

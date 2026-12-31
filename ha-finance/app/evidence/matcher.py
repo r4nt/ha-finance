@@ -1125,15 +1125,24 @@ def match_split_travel_bundles(
             else:
                 otas.append(item)
 
-        # Candidate exact-cent bundles: OTA + airline tickets first (highest specificity),
-        # then pure multi-passenger same-airline tickets.
+        # Candidate exact-cent bundles: exact same-day OTA + airline first, then ±2d OTA + airline,
+        # then pure multi-passenger same-airline tickets (same-day first, then ±2d cluster).
         candidate_bundles: list[
             tuple[list[tuple[date, UUID, dict[str, Any], str, str]], set[str]]
         ] = []
         for ota_item in otas:
             for abrand, a_items in airlines_by_brand.items():
+                same_day = [it for it in a_items if it[0] == ota_item[0]]
+                if same_day and len(same_day) < len(a_items):
+                    candidate_bundles.append(([ota_item, *same_day], {ota_item[4], abrand}))
                 candidate_bundles.append(([ota_item, *a_items], {ota_item[4], abrand}))
         for abrand, a_items in airlines_by_brand.items():
+            by_day: dict[date, list[tuple[date, UUID, dict[str, Any], str, str]]] = {}
+            for it in a_items:
+                by_day.setdefault(it[0], []).append(it)
+            for day_items in by_day.values():
+                if len(day_items) >= 2 and len(day_items) < len(a_items):
+                    candidate_bundles.append((day_items, {abrand}))
             if len(a_items) >= 2:
                 candidate_bundles.append((a_items, {abrand}))
 
@@ -1648,6 +1657,7 @@ class EvidenceService:
         concurrency: int = 5,
         skip_local_rematch: bool = False,
         on_links: Any = None,
+        on_bundle_links: Any = None,
     ) -> dict[str, Any]:
         """Run one resumable, quota-safe step of the continuous backwards Gmail backfill.
 
@@ -1686,13 +1696,20 @@ class EvidenceService:
                 eligible, cached_all, require_merchant_overlap=True
             )
             seen_local = {(tid, key) for tid, key, _, _ in local_links}
-            for link in match_split_travel_bundles(eligible, cached_all, anchor_txs=anchor_txs):
-                if (link[0], link[1]) not in seen_local:
-                    seen_local.add((link[0], link[1]))
-                    local_links.append(link)
-            local_linked_ids = {tid for tid, _, _, _ in local_links}
+            bundle_links = [
+                link
+                for link in match_split_travel_bundles(eligible, cached_all, anchor_txs=anchor_txs)
+                if (link[0], link[1]) not in seen_local
+            ]
+            local_linked_ids = {tid for tid, _, _, _ in local_links} | {
+                tid for tid, _, _, _ in bundle_links
+            }
             if local_links and on_links is not None:
                 await on_links(local_links)
+            bundle_cb = on_bundle_links if on_bundle_links is not None else on_links
+            if bundle_links and bundle_cb is not None:
+                await bundle_cb(bundle_links)
+            local_links = [*local_links, *bundle_links]
             if local_linked_ids:
                 self._kv.mark_txs_checked([(str(tid), 1) for tid in local_linked_ids])
 
