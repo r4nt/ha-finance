@@ -113,6 +113,15 @@ class SecretVault:
         st = path.stat()
         return (st.st_mtime_ns, st.st_ino, st.st_size)
 
+    def list_namespaces(self) -> list[str]:
+        """Return sorted encrypted namespace names stored in this vault (excludes .master.key)."""
+        names: list[str] = []
+        for path in sorted(self._dir.glob("*.enc")):
+            ns = path.stem
+            if _NAMESPACE_RE.fullmatch(ns):
+                names.append(ns)
+        return names
+
     def scoped(self, *namespaces: str) -> SecretVault:
         """Return a vault view restricted strictly to the allowlisted namespaces."""
         allowed = frozenset(namespaces)
@@ -141,6 +150,9 @@ class _ScopedSecretVault(SecretVault):
 
     def get_stat_key(self, namespace: str) -> tuple[int, int, int] | None:
         return self._inner.get_stat_key(self._check(namespace))
+
+    def list_namespaces(self) -> list[str]:
+        raise VaultError("Listing namespaces is not permitted on a scoped vault view")
 
     def scoped(self, *namespaces: str) -> SecretVault:
         allowed = frozenset(self._check(ns) for ns in namespaces)

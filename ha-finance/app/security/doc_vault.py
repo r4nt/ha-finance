@@ -63,6 +63,7 @@ class DocumentVault:
         content_type: str = "application/octet-stream",
         account_external_id: str = "",
         metadata: dict[str, Any] | None = None,
+        captured_at: str | None = None,
     ) -> str:
         """Encrypt and archive raw document bytes; returns content-addressed doc_key."""
         if not raw_bytes or len(raw_bytes) > MAX_DOC_BYTES:
@@ -105,7 +106,9 @@ class DocumentVault:
             "size_bytes": len(raw_bytes),
             "account_external_id": account_external_id
             or str(existing_meta.get("account_external_id") or ""),
-            "captured_at": existing_meta.get("captured_at") or datetime.now(UTC).isoformat(),
+            "captured_at": (
+                existing_meta.get("captured_at") or captured_at or datetime.now(UTC).isoformat()
+            ),
             "metadata": merged_extra,
         }
         meta_bytes = json.dumps(meta, separators=(",", ":"), sort_keys=True).encode("utf-8")

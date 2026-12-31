@@ -23,6 +23,46 @@ class EvidenceKVStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
+    @property
+    def db_path(self) -> Path:
+        return self._path
+
+    def snapshot_to(self, dest_path: Path) -> None:
+        """Write a consistent, standalone SQLite copy (safe under WAL mode) to dest_path."""
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        if dest_path.exists():
+            dest_path.unlink()
+        fd = os.open(dest_path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        with (
+            contextlib.closing(self._connect()) as src_conn,
+            contextlib.closing(sqlite3.connect(dest_path)) as dst_conn,
+        ):
+            src_conn.backup(dst_conn)
+        os.chmod(dest_path, 0o600)
+
+    def restore_from(self, src_path: Path) -> int:
+        """Replace this SQLite database atomically from a validated backup file."""
+        with contextlib.closing(sqlite3.connect(src_path)) as check_conn:
+            tables = {
+                str(r[0])
+                for r in check_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "evidence_items" not in tables:
+                raise ValueError("Invalid evidence_kv.sqlite backup: missing evidence_items table")
+            item_cnt = int(check_conn.execute("SELECT COUNT(*) FROM evidence_items").fetchone()[0])
+
+        with (
+            contextlib.closing(sqlite3.connect(src_path)) as src_conn,
+            contextlib.closing(self._connect()) as dst_conn,
+        ):
+            src_conn.backup(dst_conn)
+        self._init_db()
+        self._chmod_db_files()
+        return item_cnt
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._path, timeout=15.0)
         conn.row_factory = sqlite3.Row

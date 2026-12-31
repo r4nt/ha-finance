@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -17,6 +18,10 @@ from psycopg.abc import Params, QueryNoTemplate
 from psycopg.rows import DictRow
 from psycopg.types.json import Jsonb
 
+from app.backup.service import (
+    export_full_state_archive,
+    import_full_state_archive,
+)
 from app.connectors.banking4.importer import resolve_bank_name_from_iban
 from app.db.pool import DualRolePools
 from app.domain.models import (
@@ -3929,6 +3934,58 @@ class IngestorRepository:
             "rollback_batch_id": str(rollback_batch_id),
             "restored_transactions": len(audit_rows),
         }
+
+    async def export_full_state(
+        self,
+        dest_path: Path,
+        *,
+        kv_store: Any = None,
+        doc_vault: Any = None,
+        fx_cache_dir: Path | None = None,
+        secret_vault: Any = None,
+        include_kv: bool = True,
+        include_fx_cache: bool = True,
+        include_doc_vault: bool = True,
+        include_gmail_pdfs: bool = False,
+        include_credentials: bool = False,
+    ) -> dict[str, Any]:
+        """Export full PostgreSQL state + optional KV/FX/Vault/Credentials into a .tar.gz file."""
+        async with self._pools.ingestor_conn() as conn:
+            return await export_full_state_archive(
+                conn,
+                dest_path,
+                kv_store=kv_store,
+                doc_vault=doc_vault,
+                fx_cache_dir=fx_cache_dir,
+                secret_vault=secret_vault,
+                include_kv=include_kv,
+                include_fx_cache=include_fx_cache,
+                include_doc_vault=include_doc_vault,
+                include_gmail_pdfs=include_gmail_pdfs,
+                include_credentials=include_credentials,
+            )
+
+    async def import_full_state(
+        self,
+        archive_path: Path,
+        *,
+        kv_store: Any = None,
+        doc_vault: Any = None,
+        fx_cache_dir: Path | None = None,
+        secret_vault: Any = None,
+        restore_credentials: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically restore full PostgreSQL state + optional KV/FX/Vault/Credentials."""
+        async with self._pools.ingestor_conn() as conn:
+            return await import_full_state_archive(
+                conn,
+                archive_path,
+                kv_store=kv_store,
+                doc_vault=doc_vault,
+                fx_cache_dir=fx_cache_dir,
+                secret_vault=secret_vault,
+                restore_credentials=restore_credentials,
+            )
 
 
 class AgentRepository:

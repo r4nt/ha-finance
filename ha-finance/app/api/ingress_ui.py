@@ -11,7 +11,9 @@ import contextlib
 import csv
 import io
 import json
+import os
 import re
+import tempfile
 import zipfile
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
@@ -21,12 +23,14 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from jinja2 import ChoiceLoader, DictLoader, Environment, FileSystemLoader
+from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
+from app.backup.service import BackupError, export_vault_zip
 from app.config import Settings
 from app.connectors.base import (
     ConnectorError,
@@ -84,7 +88,7 @@ from app.security.doc_vault import (
     parse_doc_key,
     sanitize_doc_filename,
 )
-from app.security.vault import AgentTokenManager, VaultError
+from app.security.vault import AgentTokenManager, SecretVault, VaultError
 
 APP_DIR = Path(__file__).resolve().parents[1]
 TEMPLATES_DIR = APP_DIR / "templates"
@@ -417,6 +421,7 @@ def create_ingress_app(
     token_manager: AgentTokenManager,
     reauth_plugins: Sequence[ReauthPlugin],
     doc_vault: DocumentVault | None = None,
+    secret_vault: SecretVault | None = None,
     fx_store: BundesbankFxStore | None = None,
 ) -> FastAPI:
     card_sources: dict[str, str] = {}
@@ -1294,6 +1299,8 @@ def create_ingress_app(
                 evidence_lookup=_lookup_all_evidence,
             )
         gmail_backfill = orchestrator.get_gmail_backfill_status()
+        vault_total_docs = doc_vault.count() if doc_vault is not None else 0
+        vault_gmail_docs = doc_vault.count("gmail") if doc_vault is not None else 0
         return templates.TemplateResponse(
             request,
             "rules.html",
@@ -1311,6 +1318,11 @@ def create_ingress_app(
                 "sel_overwrite_agent": sel_overwrite_agent,
                 "bg_job": orchestrator.get_background_job_status(),
                 "gmail_backfill": gmail_backfill,
+                "vault_total_docs": vault_total_docs,
+                "vault_non_gmail_docs": max(0, vault_total_docs - vault_gmail_docs),
+                "vault_gmail_docs": vault_gmail_docs,
+                "kv_total_items": kv_store.count(),
+                "has_secret_vault": secret_vault is not None,
                 "auto_refresh": orchestrator.is_sync_running
                 or bool(gmail_backfill.get("running_now")),
                 "dry_run_report": dry_run_report,
@@ -1662,6 +1674,126 @@ def create_ingress_app(
             ),
         )
 
+    @app.post("/backup/export.tar.gz")
+    async def export_full_state_route(
+        include_kv: str = Form(default=""),
+        include_fx_cache: str = Form(default=""),
+        include_doc_vault: str = Form(default=""),
+        include_gmail_pdfs: str = Form(default=""),
+        include_credentials: str = Form(default=""),
+    ) -> Response:
+        truthy = {"1", "true", "yes", "on"}
+        fd, tmp_name = tempfile.mkstemp(prefix="ha_fin_backup_", suffix=".tar.gz")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            await ingestor_repo.export_full_state(
+                tmp_path,
+                kv_store=kv_store,
+                doc_vault=doc_vault,
+                fx_cache_dir=settings.fx_cache_dir,
+                secret_vault=secret_vault,
+                include_kv=include_kv.strip().lower() in truthy,
+                include_fx_cache=include_fx_cache.strip().lower() in truthy,
+                include_doc_vault=include_doc_vault.strip().lower() in truthy,
+                include_gmail_pdfs=include_gmail_pdfs.strip().lower() in truthy,
+                include_credentials=include_credentials.strip().lower() in truthy,
+            )
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d")
+        return FileResponse(
+            path=tmp_path,
+            media_type="application/gzip",
+            filename=f"ha_finance_full_backup_{stamp}.tar.gz",
+            background=BackgroundTask(tmp_path.unlink, missing_ok=True),
+        )
+
+    @app.post("/backup/import")
+    async def import_full_state_route(
+        request: Request,
+        backup_file: Annotated[UploadFile, File()],
+        confirm_replace: str = Form(default=""),
+        restore_credentials: str = Form(default=""),
+    ) -> RedirectResponse:
+        if confirm_replace.strip().lower() not in {"1", "true", "yes", "on"}:
+            return ingress_redirect(
+                request,
+                "/rules",
+                err="Please check the confirmation box before replacing the current database.",
+            )
+        if orchestrator.is_sync_running or bool(
+            orchestrator.get_gmail_backfill_status().get("running_now")
+        ):
+            return ingress_redirect(
+                request,
+                "/rules",
+                err="A sync or backfill job is currently running. Wait for it to finish first.",
+            )
+        want_creds = restore_credentials.strip().lower() in {"1", "true", "yes", "on"}
+        max_upload_bytes = 2 * 1024 * 1024 * 1024  # 2 GiB streaming cap
+        fd, tmp_name = tempfile.mkstemp(prefix="ha_fin_restore_", suffix=".tar.gz")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            written = 0
+            with tmp_path.open("wb") as out_fh:
+                while True:
+                    chunk = await backup_file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_upload_bytes:
+                        return ingress_redirect(
+                            request,
+                            "/rules",
+                            err=(
+                                "Backup file exceeds 2 GiB upload limit. "
+                                "Use scripts/backup_restore.py locally."
+                            ),
+                        )
+                    out_fh.write(chunk)
+            if written == 0:
+                return ingress_redirect(request, "/rules", err="Uploaded backup file is empty.")
+
+            # Pause continuous Gmail backfill while restoring so it cannot race with TRUNCATE
+            orchestrator.set_gmail_backfill_enabled(False)
+            res = await ingestor_repo.import_full_state(
+                tmp_path,
+                kv_store=kv_store,
+                doc_vault=doc_vault,
+                fx_cache_dir=settings.fx_cache_dir,
+                secret_vault=secret_vault,
+                restore_credentials=want_creds,
+            )
+        except BackupError as exc:
+            return ingress_redirect(request, "/rules", err=f"Full backup import failed: {exc}")
+        except Exception as exc:
+            return ingress_redirect(
+                request,
+                "/rules",
+                err=f"Full backup import failed ({type(exc).__name__}): {exc}",
+            )
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        creds_note = (
+            f", {len(res['credentials_restored'])} credential namespace(s)"
+            if res["credentials_restored"]
+            else ""
+        )
+        return ingress_redirect(
+            request,
+            "/rules",
+            msg=(
+                f"Full backup restored: {res['accounts_restored']} accounts, "
+                f"{res['transactions_restored']:,} transactions, "
+                f"{res['kv_items_restored']:,} KV receipts, "
+                f"{res['docs_restored']:,} vault docs{creds_note}."
+            ),
+        )
+
     @app.get("/inspector/tx/{tx_id}", response_class=HTMLResponse)
     async def inspector_tx_evidence(
         request: Request,
@@ -1806,6 +1938,30 @@ def create_ingress_app(
                 "msg": clean_banner(msg),
                 "err": clean_banner(err),
             },
+        )
+
+    @app.get("/vault/export.zip")
+    async def vault_export_zip_route(provider: str | None = None) -> Response:
+        if doc_vault is None:
+            raise HTTPException(status_code=404, detail="Document vault not configured")
+        clean_provider = provider.strip().lower() if provider and provider.strip() else None
+        if clean_provider is not None and clean_provider not in _VAULT_UPLOAD_PROVIDERS:
+            raise HTTPException(status_code=400, detail="Invalid provider filter")
+        fd, tmp_name = tempfile.mkstemp(prefix="ha_fin_vault_", suffix=".zip")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            await asyncio.to_thread(export_vault_zip, doc_vault, tmp_path, provider=clean_provider)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d")
+        suffix = f"_{clean_provider}" if clean_provider else "_all"
+        return FileResponse(
+            path=tmp_path,
+            media_type="application/zip",
+            filename=f"ha_finance_vault{suffix}_{stamp}.zip",
+            background=BackgroundTask(tmp_path.unlink, missing_ok=True),
         )
 
     @app.get("/vault/download/{doc_key:path}")

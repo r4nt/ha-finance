@@ -102,6 +102,7 @@ async def run_services() -> None:
         ingestor_repo=ingestor_repo,
         kv_store=kv_store,
         doc_vault=doc_vault,
+        secret_vault=vault,
         fx_store=fx_store,
         orchestrator=orchestrator,
         token_manager=token_manager,

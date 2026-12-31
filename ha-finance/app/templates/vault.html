@@ -10,6 +10,13 @@
     </p>
   </div>
   <div class="page-actions">
+    {% if total_docs > 0 %}
+      {% if active_provider %}
+        <a class="btn btn-secondary btn-flat" href="{{ base }}/vault/export.zip?provider={{ active_provider }}">Extract {{ active_provider }} (ZIP)</a>
+      {% else %}
+        <a class="btn btn-secondary btn-flat" href="{{ base }}/vault/export.zip">Extract All (ZIP)</a>
+      {% endif %}
+    {% endif %}
     <button type="button" class="btn-secondary btn-flat" data-open-modal="reanalyze-modal">Parse &amp; Backfill</button>
     <button type="button" class="btn-flat" data-open-modal="upload-modal">Upload Files</button>
   </div>
