@@ -402,13 +402,104 @@ def format_amount_variants(amount: Decimal, *, currency: str | None = None) -> l
     return seen
 
 
+_PRE_SKONTO_BETRAG_RE = re.compile(
+    r"\bbetrag\s*:?\s*-?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})\s*(?:eur|€|sk\.?|skonto\b)",
+    re.IGNORECASE,
+)
+_INVOICE_NUM_RE = re.compile(
+    r"\b(?:(?:endab|jahresab|schluss|teil|abschlags)?rechnungs?(?:nr\.?|nummer)?|"
+    r"rnr\.?|rg\.?|invoice\s*(?:no\.?|number|#)?|"
+    r"beleg(?:nr\.?)?)\s*[:.#]?\s*([A-Z0-9][A-Z0-9\-/]{4,24})",
+    re.IGNORECASE,
+)
+_SEPA_OR_INVOICE_CUE_RE = re.compile(
+    r"(?:\blastschrift\b|\b(?:ue|ü)berweisung\b|\b(?:ue|ü)bertrag\b|\bmandatsref\b|"
+    r"\brechnung(?:snr|snummer)?\b|\brnr\.?\b|\brg\.\s*[A-Z0-9]|\bskonto\b|\bsk\.\s*\d|"
+    r"end-to-end-ref|\bv\.\s*\d{2}\.\d{2}\.\d{2,4})",
+    re.IGNORECASE,
+)
+_PURE_DATE_TOKEN_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{2,4}|\d{8})$")
+
+
+def _heal_bank_text(merchant_text: str, description: str) -> str:
+    """Rejoin common German SEPA 27-char line wraps (e.g. 'Re; chnung', 'Be'+'trag', '123; 45')."""
+    cp = merchant_text.strip()
+    desc = description.strip()
+    # Handle mid-word split across counterparty_name / description (e.g. "... Be" + "trag 53,85")
+    if cp and desc and cp[-1].isalpha() and desc[0].islower() and cp.lower().endswith("be"):
+        raw = f"{cp}{desc}"
+    else:
+        raw = f"{cp} {desc}".strip()
+    # Heal common split German labels & digit-to-digit SEPA wraps without gluing distinct fields
+    healed = re.sub(r"\bRe;\s+chnung", "Rechnung", raw, flags=re.IGNORECASE)
+    healed = re.sub(r"\bRechnungs;\s+nr", "Rechnungsnr", healed, flags=re.IGNORECASE)
+    healed = re.sub(r"\bBe;\s+trag", "Betrag", healed, flags=re.IGNORECASE)
+    healed = re.sub(r"(\d);\s+(\d)", r"\1\2", healed)
+    return healed
+
+
+def extract_invoice_numbers(merchant_text: str, description: str) -> list[str]:
+    """Extract explicit German/English invoice numbers (RNR, Rg., Rechnung, Rechnungsnr, etc.)."""
+    healed = _heal_bank_text(merchant_text, description)
+    if not healed:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _INVOICE_NUM_RE.finditer(healed):
+        token = m.group(1).strip(".,;:/-")
+        # Strip trailing .qr suffix used by medical billing clearinghouses
+        if token.lower().endswith(".qr"):
+            token = token[:-3]
+        # Must look like a real invoice identifier (>= 4 digits, not a bare date)
+        if sum(ch.isdigit() for ch in token) < 4:
+            continue
+        if _PURE_DATE_TOKEN_RE.fullmatch(token):
+            continue
+        low = token.lower()
+        if low not in seen:
+            seen.add(low)
+            found.append(token)
+        if len(found) >= 4:
+            break
+    return found
+
+
+def extract_pre_skonto_amounts(merchant_text: str, description: str) -> list[Decimal]:
+    """Extract explicit pre-Skonto / invoice EUR amounts (e.g. 'Betrag 53,85 Sk. 1,08')."""
+    healed = _heal_bank_text(merchant_text, description)
+    if not healed:
+        return []
+    found: list[Decimal] = []
+    seen: set[Decimal] = set()
+    for m in _PRE_SKONTO_BETRAG_RE.finditer(healed):
+        amt = _parse_locale_decimal(m.group(1))
+        if amt is not None and amt not in seen:
+            seen.add(amt)
+            found.append(amt)
+    return found
+
+
+def is_sepa_or_invoice_tx(merchant_text: str, description: str) -> bool:
+    """Return True when transaction text indicates a SEPA transfer/debit or invoiced bill."""
+    healed = _heal_bank_text(merchant_text, description)
+    return bool(
+        extract_invoice_numbers(merchant_text, description)
+        or _SEPA_OR_INVOICE_CUE_RE.search(healed)
+    )
+
+
 def collect_tx_amount_variants(
     amount: Decimal, *, merchant_text: str = "", description: str = ""
 ) -> list[str]:
-    """Collect posted-currency AND extracted foreign-currency amount strings for a transaction."""
+    """Collect posted, foreign-currency, and pre-Skonto invoice amount strings for a tx."""
     variants = list(format_amount_variants(amount))
-    for fx_amt, fx_ccy in extract_foreign_amounts(f"{merchant_text} {description}"):
+    healed = _heal_bank_text(merchant_text, description)
+    for fx_amt, fx_ccy in extract_foreign_amounts(healed):
         for v in format_amount_variants(fx_amt, currency=fx_ccy):
+            if v not in variants:
+                variants.append(v)
+    for gross_amt in extract_pre_skonto_amounts(merchant_text, description):
+        for v in format_amount_variants(gross_amt):
             if v not in variants:
                 variants.append(v)
     return variants
@@ -519,6 +610,11 @@ def build_deterministic_gmail_query(
         order_term = f'"{order_match.group(1)}"'
         if order_term not in amount_terms:
             amount_terms.append(order_term)
+    for inv_id in extract_invoice_numbers(merchant_text, description):
+        # Invoice IDs are strictly validated alnum/hyphen/slash starting with alnum (never '-')
+        inv_term = f'"{inv_id}"'
+        if inv_term not in amount_terms:
+            amount_terms.append(inv_term)
 
     sanitized_kws: list[str] = []
     if extra_keywords:
@@ -768,6 +864,9 @@ def match_cached_emails_to_txs(
         brand_needle = bulk_key[0] if bulk_key else (anchor or "")
         order_m = _AMAZON_ORDER_ID_RE.search(f"{cp} {desc}")
         order_id = order_m.group(1) if order_m else None
+        inv_ids = extract_invoice_numbers(cp or mraw, desc)
+        sepa_tx = is_sepa_or_invoice_tx(cp or mraw, desc)
+        max_days_before = 35 if sepa_tx else 10
 
         tx_hits = 0
         for key, alias, ev_d, raw, low in prepared:
@@ -780,7 +879,22 @@ def match_cached_emails_to_txs(
                     links.append((tx_id, key, alias, ev_d))
                     tx_hits += 1
                 continue
-            if ev_d is not None and not (-4 <= (eff_d - ev_d).days <= 10):
+            if (
+                inv_ids
+                and (ev_d is None or -7 <= (eff_d - ev_d).days <= 45)
+                and any(
+                    inv.lower() in low
+                    and re.search(rf"(?<![a-z0-9]){re.escape(inv.lower())}(?![a-z0-9])", low)
+                    for inv in inv_ids
+                )
+            ):
+                pair = (tx_id, key)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    links.append((tx_id, key, alias, ev_d))
+                    tx_hits += 1
+                continue
+            if ev_d is not None and not (-4 <= (eff_d - ev_d).days <= max_days_before):
                 continue
             if require_merchant_overlap:
                 if not brand_needle:
@@ -874,10 +988,20 @@ class EvidenceService:
             self._enforce_rate_limit(rate_limit_tx_key, account_count=len(aliases))
 
         b_date = booked_at.date() if isinstance(booked_at, datetime) else booked_at
-        d_before = min(
-            max(days_before if days_before is not None else self._default_days_before, 0),
-            self._max_window_days,
-        )
+        if (
+            days_before is None
+            and rate_limit_tx_key is None
+            and not extra_keywords
+            and is_sepa_or_invoice_tx(merchant_text, description)
+        ):
+            # Server-internal SEPA/invoice matching gets a 30-day lookback (invoices often
+            # arrive 2-4 weeks before bank transfer/debit); agent calls stay clamped to 14d.
+            d_before = max(self._default_days_before, 30)
+        else:
+            d_before = min(
+                max(days_before if days_before is not None else self._default_days_before, 0),
+                self._max_window_days,
+            )
         d_after = min(
             max(days_after if days_after is not None else self._default_days_after, 0),
             self._max_window_days,
@@ -886,7 +1010,7 @@ class EvidenceService:
         # Validate keywords via shared EvidenceSearchRequest guardrail (covers both REST & MCP)
         validated = EvidenceSearchRequest(
             keywords=extra_keywords or [],
-            days_before=d_before,
+            days_before=min(d_before, self._max_window_days),
             days_after=d_after,
             max_per_account=max(1, min(max_per_account, 10)),
         )
@@ -896,7 +1020,7 @@ class EvidenceService:
             amount=amount,
             merchant_text=merchant_text,
             description=description,
-            days_before=validated.days_before,
+            days_before=d_before,
             days_after=validated.days_after,
             extra_keywords=validated.keywords or None,
             narrow_by_merchant=not validated.keywords,
@@ -906,7 +1030,7 @@ class EvidenceService:
             amount=amount,
             merchant_text=merchant_text,
             description=description,
-            days_before=validated.days_before,
+            days_before=d_before,
             days_after=validated.days_after,
             extra_keywords=validated.keywords or None,
             narrow_by_merchant=False,

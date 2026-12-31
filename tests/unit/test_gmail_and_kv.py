@@ -935,3 +935,88 @@ def test_foreign_currency_amount_extraction_query_and_matching() -> None:
     linked_pairs = {(tid, key) for tid, key, _, _ in links}
     assert (tx_usd_id, "gmail:personal:loews-usd") in linked_pairs
     assert (tx_jpy_id, "gmail:personal:bkg-jpy") in linked_pairs
+
+
+def test_sepa_invoice_number_skonto_and_wider_window_matching() -> None:
+    """Invoice IDs, pre-Skonto Betrag, line-wrap healing, and 30d SEPA windows all match."""
+    from uuid import uuid4
+
+    from app.evidence.matcher import (
+        collect_tx_amount_variants,
+        extract_invoice_numbers,
+        extract_pre_skonto_amounts,
+        is_sepa_or_invoice_tx,
+        match_cached_emails_to_txs,
+    )
+
+    # Line-wrap healing + RNR + pre-Skonto Betrag across counterparty_name/description split
+    cp = "Alarm Guard GmbH Fibu Nr. 10001 RNR 26-000204689 Be"
+    desc = "trag 53,85 Sk. 1,08 End-to-End-Ref.: 2606011000 CORE / Mandatsref.: 10001"
+    assert extract_invoice_numbers(cp, desc) == ["26-000204689"]
+    assert extract_pre_skonto_amounts(cp, desc) == [Decimal("53.85")]
+    assert is_sepa_or_invoice_tx(cp, desc) is True
+
+    variants = collect_tx_amount_variants(Decimal("-52.77"), merchant_text=cp, description=desc)
+    assert "52,77" in variants and "53,85" in variants and "53.85" in variants
+
+    # Comdirect "; " line wrap inside "Re; chnung" and invoice digits
+    assert extract_invoice_numbers("Telecom Co", "Kundennummer 123 Re; chnung 7702101342") == [
+        "7702101342"
+    ]
+    assert extract_invoice_numbers("Energy Co", "Endabrechnung R26001572; 43 Lastschrift") == [
+        "R2600157243"
+    ]
+    # Non-invoice words / HypoVereinsbank must NOT trigger false positives
+    assert extract_invoice_numbers("", "HypoVereinsbank//City/DE 2026-12-23") == []
+
+    q_inv = build_deterministic_gmail_query(
+        booked_date=date(2026, 6, 3),
+        amount=Decimal("-52.77"),
+        merchant_text=cp,
+        description=desc,
+        days_before=30,
+    )
+    assert '"26-000204689"' in q_inv and '"53,85"' in q_inv and "after:2026/05/04" in q_inv
+
+    # Local matcher links via invoice ID even when debit amount differs due to Skonto
+    # and links a 21-day-old SEPA invoice email via wider 35-day window!
+    tx_skonto_id = uuid4()
+    tx_old_inv_id = uuid4()
+    txs = [
+        {
+            "id": str(tx_skonto_id),
+            "booked_at": date(2026, 6, 3),
+            "amount": Decimal("-52.77"),
+            "counterparty_name": cp,
+            "description": desc,
+        },
+        {
+            "id": str(tx_old_inv_id),
+            "booked_at": date(2026, 8, 10),
+            "amount": Decimal("-295.80"),
+            "counterparty_name": "MedBilling GmbH",
+            "description": "Rg. 26-80689-01954 v. 20.07.2026 Lastschrift",
+        },
+    ]
+    cached = [
+        {
+            "evidence_key": "gmail:personal:skonto-inv",
+            "account_alias": "personal",
+            "date": "2026-06-01",
+            "from": "billing@alarmguard.example",
+            "subject": "Rechnung: 26-000204689",
+            "text_body": "Anbei erhalten Sie Ihre Rechnung 26-000204689 über 53,85 EUR.",
+        },
+        {
+            "evidence_key": "gmail:personal:old-sepa-inv",
+            "account_alias": "personal",
+            "date": "2026-07-20",
+            "from": "noreply@medbilling.example",
+            "subject": "Ihre Rechnung vom 20.07.2026",
+            "text_body": "MedBilling GmbH Rechnungsbetrag 295,80 EUR",
+        },
+    ]
+    links = match_cached_emails_to_txs(txs, cached, require_merchant_overlap=True)
+    pairs = {(tid, key) for tid, key, _, _ in links}
+    assert (tx_skonto_id, "gmail:personal:skonto-inv") in pairs
+    assert (tx_old_inv_id, "gmail:personal:old-sepa-inv") in pairs
