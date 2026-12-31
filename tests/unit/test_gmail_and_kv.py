@@ -1020,3 +1020,73 @@ def test_sepa_invoice_number_skonto_and_wider_window_matching() -> None:
     pairs = {(tid, key) for tid, key, _, _ in links}
     assert (tx_skonto_id, "gmail:personal:skonto-inv") in pairs
     assert (tx_old_inv_id, "gmail:personal:old-sepa-inv") in pairs
+
+
+def test_travel_reference_extraction_and_split_charge_matching() -> None:
+    """Expedia itinerary IDs, IATA 13-digit e-tickets, and airline PNRs match split charges."""
+    from uuid import uuid4
+
+    from app.evidence.matcher import extract_travel_references, match_cached_emails_to_txs
+
+    assert extract_travel_references("EXPEDIA 70000000000001", "") == ["70000000000001"]
+    assert extract_travel_references("LUFTHANSA 2200000000001", "") == [
+        "2200000000001",
+        "220-0000000001",
+    ]
+    assert extract_travel_references("AIR FRANCE 0570000000001", "") == [
+        "0570000000001",
+        "057-0000000001",
+    ]
+    assert extract_travel_references("LUFTHANSA 99ABC1", "") == ["99ABC1"]
+    assert extract_travel_references("LUFTHANSA...XY12Z9/PAYPAL.COM", "") == ["XY12Z9"]
+    assert extract_travel_references("LUFTHANSA.RETAIL.INMOT/CITY", "") == []
+    assert extract_travel_references("AIRBNB HMA1B2C3D4", "") == ["HMA1B2C3D4"]
+
+    q_exp = build_deterministic_gmail_query(
+        booked_date=date(2026, 1, 12),
+        amount=Decimal("-1126.03"),
+        merchant_text="EXPEDIA 70000000000001",
+        description="EXPEDIA 70000000000001",
+    )
+    assert '"70000000000001"' in q_exp and '"1126,03"' in q_exp
+
+    tx_exp = uuid4()
+    tx_lh = uuid4()
+    txs = [
+        {
+            "id": str(tx_exp),
+            "booked_at": date(2026, 1, 12),
+            "amount": Decimal("-1126.03"),
+            "counterparty_name": "EXPEDIA 70000000000001",
+            "description": "EXPEDIA 70000000000001",
+        },
+        {
+            "id": str(tx_lh),
+            "booked_at": date(2026, 1, 12),
+            "amount": Decimal("-348.79"),
+            "counterparty_name": "LUFTHANSA 2200000000001",
+            "description": "LUFTHANSA 2200000000001",
+        },
+    ]
+    cached = [
+        {
+            "evidence_key": "gmail:personal:expedia-split",
+            "account_alias": "personal",
+            "date": "2026-01-12",
+            "from": "expedia@eg.expedia.com",
+            "subject": "Expedia-Reisebestätigung – Reiseplannr. 70000000000001",
+            "text_body": "Gesamtbetrag 2.203,55 EUR",
+        },
+        {
+            "evidence_key": "gmail:personal:lh-family",
+            "account_alias": "personal",
+            "date": "2026-01-12",
+            "from": "booking@lufthansa.com",
+            "subject": "Booking Confirmation",
+            "text_body": "Ticket number: 220-0000000001 Total: 987,52 EUR",
+        },
+    ]
+    links = match_cached_emails_to_txs(txs, cached, require_merchant_overlap=True)
+    pairs = {(tid, key) for tid, key, _, _ in links}
+    assert (tx_exp, "gmail:personal:expedia-split") in pairs
+    assert (tx_lh, "gmail:personal:lh-family") in pairs

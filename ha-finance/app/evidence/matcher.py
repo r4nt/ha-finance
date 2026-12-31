@@ -479,6 +479,49 @@ def extract_pre_skonto_amounts(merchant_text: str, description: str) -> list[Dec
     return found
 
 
+_TRAVEL_AIRLINE_PREFIX = (
+    r"(?:lufthansa|eurowings|swiss|austrian|air\s+france|klm|british\s+air(?:ways)?|"
+    r"united\s+air(?:lines)?|american\s+air(?:lines)?|delta\s+air(?:lines)?|"
+    r"iberia|qatar\s+airways|emirates|singapore\s+air(?:lines)?|finnair|condor|air\s+canada)"
+)
+_EXPEDIA_ITIN_RE = re.compile(r"\bexpedia\b[\s._-]*(\d{13,14})\b", re.IGNORECASE)
+_IATA_ETICKET_RE = re.compile(
+    rf"\b{_TRAVEL_AIRLINE_PREFIX}[\s._-]+(\d{{3}})[-\s]?(\d{{10}})\b", re.IGNORECASE
+)
+_AIRLINE_PNR_RE = re.compile(rf"\b{_TRAVEL_AIRLINE_PREFIX}[\s._-]+([A-Z0-9]{{6}})\b", re.IGNORECASE)
+_AIRBNB_CODE_RE = re.compile(r"\bairbnb\b[\s._-]*(HM[A-Z0-9]{8})\b", re.IGNORECASE)
+
+
+def extract_travel_references(merchant_text: str, description: str) -> list[str]:
+    """Extract Expedia itinerary IDs, 13-digit IATA e-tickets, airline PNRs, & Airbnb codes."""
+    text = f"{merchant_text} {description}"
+    if not text.strip():
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            found.append(tok)
+
+    for m in _EXPEDIA_ITIN_RE.finditer(text):
+        _add(m.group(1))
+    for m in _IATA_ETICKET_RE.finditer(text):
+        prefix, num = m.group(1), m.group(2)
+        _add(f"{prefix}{num}")
+        _add(f"{prefix}-{num}")
+    for m in _AIRLINE_PNR_RE.finditer(text):
+        pnr = m.group(1).upper()
+        # Real airline PNRs here must mix letters & digits (skips words like RETAIL, MUNICH)
+        if any(c.isalpha() for c in pnr) and any(c.isdigit() for c in pnr):
+            _add(pnr)
+    for m in _AIRBNB_CODE_RE.finditer(text):
+        _add(m.group(1).upper())
+    return found[:6]
+
+
 def is_sepa_or_invoice_tx(merchant_text: str, description: str) -> bool:
     """Return True when transaction text indicates a SEPA transfer/debit or invoiced bill."""
     healed = _heal_bank_text(merchant_text, description)
@@ -615,6 +658,10 @@ def build_deterministic_gmail_query(
         inv_term = f'"{inv_id}"'
         if inv_term not in amount_terms:
             amount_terms.append(inv_term)
+    for travel_ref in extract_travel_references(merchant_text, description):
+        ref_term = f'"{travel_ref}"'
+        if ref_term not in amount_terms:
+            amount_terms.append(ref_term)
 
     sanitized_kws: list[str] = []
     if extra_keywords:
@@ -865,6 +912,7 @@ def match_cached_emails_to_txs(
         order_m = _AMAZON_ORDER_ID_RE.search(f"{cp} {desc}")
         order_id = order_m.group(1) if order_m else None
         inv_ids = extract_invoice_numbers(cp or mraw, desc)
+        travel_refs = extract_travel_references(cp or mraw, desc)
         sepa_tx = is_sepa_or_invoice_tx(cp or mraw, desc)
         max_days_before = 35 if sepa_tx else 10
 
@@ -873,6 +921,21 @@ def match_cached_emails_to_txs(
             if tx_hits >= max_links_per_tx:
                 break
             if order_id and order_id in raw:
+                pair = (tx_id, key)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    links.append((tx_id, key, alias, ev_d))
+                    tx_hits += 1
+                continue
+            if (
+                travel_refs
+                and (ev_d is None or -14 <= (eff_d - ev_d).days <= 365)
+                and any(
+                    ref.lower() in low
+                    and re.search(rf"(?<![a-z0-9]){re.escape(ref.lower())}(?![a-z0-9])", low)
+                    for ref in travel_refs
+                )
+            ):
                 pair = (tx_id, key)
                 if pair not in seen_pairs:
                     seen_pairs.add(pair)
