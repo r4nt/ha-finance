@@ -1,7 +1,0 @@
-build_from:
-  amd64: python:3.12-slim-bookworm
-  aarch64: python:3.12-slim-bookworm
-labels:
-  org.opencontainers.image.title: "ha-finance"
-  org.opencontainers.image.description: "Strictly read-only Home Assistant financial ingestion App"
-  org.opencontainers.image.source: "https://github.com/r4nt/ha-finance"
