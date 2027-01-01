@@ -69,17 +69,17 @@ def test_amount_variants_and_anti_exfiltration_query_guardrails() -> None:
     assert '"OR"' not in q_neg
     assert '"49,90"' in q_neg and '"amazon"' in q_neg
 
-    # SEC-6: Generic / personal counterparty ("Own comdirect" / "Manuel Mustermann") MUST NOT
+    # SEC-6: Generic / personal counterparty ("Own comdirect" / "Max Mustermann") MUST NOT
     # become an OR anchor that widens search beyond the transaction amount!
     q_personal = build_deterministic_gmail_query(
         booked_date=date(2026, 12, 20),
         amount=Decimal("-1000.00"),
         merchant_text="Own comdirect",
-        description="Internal transfer Manuel",
+        description="Internal transfer Max",
         extra_keywords=["password", "salary"],
     )
     assert '"own"' not in q_personal
-    assert '"manuel"' not in q_personal
+    assert '"max"' not in q_personal
     assert '"1000,00"' in q_personal and '"password"' in q_personal
 
     # Empty/punctuation-only extra_keywords must fall back to amount filter, never date-only
