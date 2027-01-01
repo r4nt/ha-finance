@@ -1299,8 +1299,6 @@ def create_ingress_app(
                 evidence_lookup=_lookup_all_evidence,
             )
         gmail_backfill = orchestrator.get_gmail_backfill_status()
-        vault_total_docs = doc_vault.count() if doc_vault is not None else 0
-        vault_gmail_docs = doc_vault.count("gmail") if doc_vault is not None else 0
         return templates.TemplateResponse(
             request,
             "rules.html",
@@ -1318,11 +1316,6 @@ def create_ingress_app(
                 "sel_overwrite_agent": sel_overwrite_agent,
                 "bg_job": orchestrator.get_background_job_status(),
                 "gmail_backfill": gmail_backfill,
-                "vault_total_docs": vault_total_docs,
-                "vault_non_gmail_docs": max(0, vault_total_docs - vault_gmail_docs),
-                "vault_gmail_docs": vault_gmail_docs,
-                "kv_total_items": kv_store.count(),
-                "has_secret_vault": secret_vault is not None,
                 "auto_refresh": orchestrator.is_sync_running
                 or bool(gmail_backfill.get("running_now")),
                 "dry_run_report": dry_run_report,
@@ -1674,6 +1667,49 @@ def create_ingress_app(
             ),
         )
 
+    @app.get("/backup", response_class=HTMLResponse)
+    async def backup_page(
+        request: Request,
+        msg: str | None = None,
+        err: str | None = None,
+    ) -> HTMLResponse:
+        all_docs = doc_vault.list_docs() if doc_vault is not None else []
+        counts_by_provider: dict[str, int] = {}
+        for d in all_docs:
+            p = str(d.get("provider") or "unknown")
+            counts_by_provider[p] = counts_by_provider.get(p, 0) + 1
+        vault_total_docs = len(all_docs)
+        vault_gmail_docs = counts_by_provider.get("gmail", 0)
+        fx_files_count = (
+            sum(
+                1
+                for p in settings.fx_cache_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in {".xml", ".csv", ".json"}
+            )
+            if settings.fx_cache_dir.is_dir()
+            else 0
+        )
+        cred_ns_count = len(secret_vault.list_namespaces()) if secret_vault is not None else 0
+        return templates.TemplateResponse(
+            request,
+            "backup.html",
+            {
+                "base": _base_path(request),
+                "page": "backup",
+                "kv_total_items": kv_store.count(),
+                "vault_total_docs": vault_total_docs,
+                "vault_non_gmail_docs": max(0, vault_total_docs - vault_gmail_docs),
+                "vault_gmail_docs": vault_gmail_docs,
+                "vault_counts_by_provider": dict(sorted(counts_by_provider.items())),
+                "fx_files_count": fx_files_count,
+                "has_secret_vault": secret_vault is not None,
+                "credential_namespaces_count": cred_ns_count,
+                "auto_refresh": False,
+                "msg": clean_banner(msg),
+                "err": clean_banner(err),
+            },
+        )
+
     @app.post("/backup/export.tar.gz")
     async def export_full_state_route(
         include_kv: str = Form(default=""),
@@ -1720,7 +1756,7 @@ def create_ingress_app(
         if confirm_replace.strip().lower() not in {"1", "true", "yes", "on"}:
             return ingress_redirect(
                 request,
-                "/rules",
+                "/backup",
                 err="Please check the confirmation box before replacing the current database.",
             )
         if orchestrator.is_sync_running or bool(
@@ -1728,7 +1764,7 @@ def create_ingress_app(
         ):
             return ingress_redirect(
                 request,
-                "/rules",
+                "/backup",
                 err="A sync or backfill job is currently running. Wait for it to finish first.",
             )
         want_creds = restore_credentials.strip().lower() in {"1", "true", "yes", "on"}
@@ -1747,7 +1783,7 @@ def create_ingress_app(
                     if written > max_upload_bytes:
                         return ingress_redirect(
                             request,
-                            "/rules",
+                            "/backup",
                             err=(
                                 "Backup file exceeds 2 GiB upload limit. "
                                 "Use scripts/backup_restore.py locally."
@@ -1755,7 +1791,7 @@ def create_ingress_app(
                         )
                     out_fh.write(chunk)
             if written == 0:
-                return ingress_redirect(request, "/rules", err="Uploaded backup file is empty.")
+                return ingress_redirect(request, "/backup", err="Uploaded backup file is empty.")
 
             # Pause continuous Gmail backfill while restoring so it cannot race with TRUNCATE
             orchestrator.set_gmail_backfill_enabled(False)
@@ -1768,11 +1804,11 @@ def create_ingress_app(
                 restore_credentials=want_creds,
             )
         except BackupError as exc:
-            return ingress_redirect(request, "/rules", err=f"Full backup import failed: {exc}")
+            return ingress_redirect(request, "/backup", err=f"Full backup import failed: {exc}")
         except Exception as exc:
             return ingress_redirect(
                 request,
-                "/rules",
+                "/backup",
                 err=f"Full backup import failed ({type(exc).__name__}): {exc}",
             )
         finally:
@@ -1785,7 +1821,7 @@ def create_ingress_app(
         )
         return ingress_redirect(
             request,
-            "/rules",
+            "/backup",
             msg=(
                 f"Full backup restored: {res['accounts_restored']} accounts, "
                 f"{res['transactions_restored']:,} transactions, "

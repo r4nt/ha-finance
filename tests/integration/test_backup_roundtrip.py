@@ -679,6 +679,7 @@ async def test_cli_backup_restore_into_isolated_instance_and_ui_parity(
                         "/inspector",
                         "/vault",
                         "/rules",
+                        "/backup",
                         "/agent",
                     ):
                         ra = await client_a.get(route)
@@ -785,11 +786,16 @@ async def test_ingress_backup_and_vault_export_endpoints_and_agent_boundary(
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             assert manifest["document_count"] == 1
 
-        # /rules renders Full-State Backup & Migration card
+        # /backup renders dedicated Backup & Export tab (not hidden in /rules)
+        backup_page = await client.get("/backup")
+        assert backup_page.status_code == 200, backup_page.text[:1000]
+        assert "/backup/export.tar.gz" in backup_page.text
+        assert "/backup/import" in backup_page.text
+        assert "/vault/export.zip" in backup_page.text
+
         rules_page = await client.get("/rules")
-        assert rules_page.status_code == 200, rules_page.text[:1000]
-        assert "/backup/export.tar.gz" in rules_page.text
-        assert "/backup/import" in rules_page.text
+        assert rules_page.status_code == 200
+        assert "/backup/export.tar.gz" not in rules_page.text
 
         # POST /backup/export.tar.gz returns valid .tar.gz archive
         csrf_headers = {"Origin": "http://ingress"}
@@ -810,6 +816,7 @@ async def test_ingress_backup_and_vault_export_endpoints_and_agent_boundary(
             follow_redirects=False,
         )
         assert reject_resp.status_code == 303
+        assert reject_resp.headers["location"].startswith("/backup?")
         assert "confirm" in reject_resp.headers["location"].lower()
 
         # Wipe accounts, then POST /backup/import WITH confirm_replace=1 restores them
@@ -825,6 +832,7 @@ async def test_ingress_backup_and_vault_export_endpoints_and_agent_boundary(
             follow_redirects=False,
         )
         assert ok_resp.status_code == 303
+        assert ok_resp.headers["location"].startswith("/backup?")
         assert "msg=" in ok_resp.headers["location"]
         restored_accounts = await agent_repo.list_accounts()
         assert len(restored_accounts) == 1

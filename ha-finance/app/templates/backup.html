@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% block title %}Backup &amp; Export{% endblock %}
+{% block content %}
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Backup &amp; Export</h1>
+    <p class="page-subtitle">
+      Download a portable full-state snapshot to migrate between local dev and Home Assistant, restore an archive, or extract decrypted documents from the Vault.
+    </p>
+  </div>
+  <div class="page-actions">
+    <form method="post" action="{{ base }}/backup/export.tar.gz" style="margin:0;">
+      <input type="hidden" name="include_kv" value="1">
+      <input type="hidden" name="include_fx_cache" value="1">
+      <input type="hidden" name="include_doc_vault" value="1">
+      <input type="hidden" name="include_gmail_pdfs" value="1">
+      {% if has_secret_vault %}
+      <input type="hidden" name="include_credentials" value="1">
+      {% endif %}
+      <button type="submit" class="btn-flat">1-Click Full Backup (.tar.gz)</button>
+    </form>
+  </div>
+</div>
+
+{# Summary KPIs #}
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Evidence KV</div>
+    <div class="kpi-value">{{ "{:,}".format(kv_total_items) }}</div>
+    <div class="kpi-sub">Gmail &amp; Amazon receipts + backfill cursor</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Document Vault</div>
+    <div class="kpi-value">{{ "{:,}".format(vault_total_docs) }}</div>
+    <div class="kpi-sub">{{ "{:,}".format(vault_non_gmail_docs) }} bank/broker + {{ "{:,}".format(vault_gmail_docs) }} Gmail PDFs</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">FX Cache</div>
+    <div class="kpi-value">{{ "{:,}".format(fx_files_count) }}</div>
+    <div class="kpi-sub">Bundesbank exchange rate files</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Credentials Vault</div>
+    <div class="kpi-value">{{ "{:,}".format(credential_namespaces_count) }}</div>
+    <div class="kpi-sub">{% if has_secret_vault %}Namespaces (master key never exported){% else %}Not configured{% endif %}</div>
+  </div>
+</div>
+
+{# Full-State Backup & Restore #}
+<div class="card" id="full-backup">
+  <div class="card-head">
+    <div>
+      <h2>Full-State Backup &amp; Migration</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
+        Exports a consistent <code>REPEATABLE READ</code> PostgreSQL snapshot of all 16 tables, SQLite Evidence KV, FX cache, decrypted Document Vault (re-encrypted under the target instance's own master key on restore), and optional credentials.
+      </p>
+    </div>
+  </div>
+  <div class="grid" style="gap:1.25rem; margin-bottom:0;">
+    <div>
+      <h3 style="margin:0 0 0.45rem; font-size:0.95rem;">Custom Export (<code>.tar.gz</code>)</h3>
+      <form method="post" action="{{ base }}/backup/export.tar.gz" style="margin:0;">
+        <div style="display:flex; flex-direction:column; gap:0.45rem; margin-bottom:0.9rem; font-size:0.85rem;">
+          <label style="display:flex; align-items:center; gap:0.5rem; margin:0; font-weight:400;">
+            <input type="checkbox" checked disabled style="width:auto; margin:0;">
+            <span>PostgreSQL database (all accounts, transactions, rules, trips, brokerage, links)</span>
+          </label>
+          <label style="display:flex; align-items:center; gap:0.5rem; margin:0; font-weight:400;">
+            <input type="checkbox" name="include_kv" value="1" checked style="width:auto; margin:0;">
+            <span>Evidence KV cache (<code>{{ "{:,}".format(kv_total_items) }}</code> Gmail &amp; Amazon items + backfill cursor)</span>
+          </label>
+          <label style="display:flex; align-items:center; gap:0.5rem; margin:0; font-weight:400;">
+            <input type="checkbox" name="include_fx_cache" value="1" checked style="width:auto; margin:0;">
+            <span>Bundesbank FX cache (<code>{{ "{:,}".format(fx_files_count) }}</code> files)</span>
+          </label>
+          <label style="display:flex; align-items:center; gap:0.5rem; margin:0; font-weight:400;">
+            <input type="checkbox" name="include_doc_vault" value="1" checked style="width:auto; margin:0;">
+            <span>Document Vault statements (<code>{{ "{:,}".format(vault_non_gmail_docs) }}</code> comdirect / flatex / TR / Schwab docs)</span>
+          </label>
+          {% if vault_gmail_docs > 0 %}
+          <label style="display:flex; align-items:center; gap:0.5rem; margin:0; font-weight:400;">
+            <input type="checkbox" name="include_gmail_pdfs" value="1" style="width:auto; margin:0;">
+            <span>Also include Gmail PDF attachments (<code>{{ "{:,}".format(vault_gmail_docs) }}</code> PDFs — larger archive)</span>
+          </label>
+          {% endif %}
+          {% if has_secret_vault %}
+          <label style="display:flex; align-items:center; gap:0.5rem; margin:0; font-weight:400;">
+            <input type="checkbox" name="include_credentials" value="1" style="width:auto; margin:0;">
+            <span><strong>Include Credentials Vault</strong> (OAuth / FinTS / Gmail / TR / Agent tokens — store securely!)</span>
+          </label>
+          {% endif %}
+        </div>
+        <button type="submit" class="btn-secondary btn-flat">Download Custom Backup (.tar.gz)</button>
+      </form>
+    </div>
+
+    <div>
+      <h3 style="margin:0 0 0.45rem; font-size:0.95rem;">Restore Snapshot (<code>.tar.gz</code>)</h3>
+      <p class="muted" style="margin:0 0 0.65rem; font-size:0.8rem;">
+        Atomically replaces all database tables and the Evidence KV cache inside a single transaction, and re-encrypts imported documents under this instance's master key.
+      </p>
+      <form method="post" action="{{ base }}/backup/import" enctype="multipart/form-data" style="margin:0;">
+        <label for="full_backup_file" style="margin-top:0;">Backup Archive (<code>.tar.gz</code>)</label>
+        <input id="full_backup_file" name="backup_file" type="file" accept=".gz,.tgz,.tar.gz,application/gzip" required>
+        <div style="display:flex; flex-direction:column; gap:0.45rem; margin:0.55rem 0 0.9rem; font-size:0.84rem;">
+          {% if has_secret_vault %}
+          <label style="display:flex; align-items:center; gap:0.5rem; margin:0; font-weight:400;">
+            <input type="checkbox" name="restore_credentials" value="1" style="width:auto; margin:0;">
+            <span>Also restore credentials from archive (if present)</span>
+          </label>
+          {% endif %}
+          <label style="display:flex; align-items:center; gap:0.5rem; margin:0; font-weight:600;">
+            <input type="checkbox" name="confirm_replace" value="1" required style="width:auto; margin:0;">
+            <span>Confirm: replace all current data in this instance</span>
+          </label>
+        </div>
+        <button type="submit" class="btn-flat">Restore Full Backup</button>
+      </form>
+    </div>
+  </div>
+  <p class="muted" style="margin:0.9rem 0 0; font-size:0.78rem;">
+    Security note: Portable backup archives contain decrypted financial records (and tokens if selected). Keep them strictly local/encrypted at rest and delete after migration. Never exposed to the Agent API (<code>:8080</code>).
+  </p>
+</div>
+
+{# Extract Decrypted Document Vault #}
+<div class="card" id="vault-extract">
+  <div class="card-head">
+    <div>
+      <h2>Extract Decrypted Document Vault (<code>.zip</code>)</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
+        Download decrypted PDFs and statements organized into <code>&lt;provider&gt;/&lt;filename&gt;</code> folders with a <code>manifest.json</code> index.
+      </p>
+    </div>
+    {% if vault_total_docs > 0 %}
+    <div>
+      <a class="btn btn-secondary btn-flat" href="{{ base }}/vault/export.zip">Extract All ({{ "{:,}".format(vault_total_docs) }} docs, ZIP)</a>
+    </div>
+    {% endif %}
+  </div>
+  {% if vault_counts_by_provider %}
+  <div style="display:flex; flex-wrap:wrap; gap:0.5rem;">
+    {% for prov, cnt in vault_counts_by_provider.items() %}
+      <a class="btn btn-sm btn-secondary" href="{{ base }}/vault/export.zip?provider={{ prov }}">
+        {{ prov }} ({{ "{:,}".format(cnt) }}) &darr;
+      </a>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted" style="margin:0; font-size:0.85rem;">No documents archived in the vault yet.</p>
+  {% endif %}
+</div>
+
+{# Local CLI Reference #}
+<div class="card">
+  <div class="card-head">
+    <div>
+      <h2>Local CLI Equivalents</h2>
+      <p class="muted" style="margin:0.15rem 0 0; font-size:0.82rem;">
+        For huge archives or scripted offline migrations without browser uploads:
+      </p>
+    </div>
+  </div>
+  <pre style="margin:0; font-size:0.8rem; overflow-x:auto;"><code># Full backup including Gmail PDFs &amp; credentials
+.venv/bin/python scripts/backup_restore.py export --out ./ha-finance-full.tar.gz --include-gmail-pdfs --include-credentials
+
+# Restore into a local state dir or external / Home Assistant Postgres
+.venv/bin/python scripts/backup_restore.py import --state-dir ./data/target --in ./ha-finance-full.tar.gz --restore-credentials --yes
+
+# Extract all decrypted documents to a local folder (or .zip)
+.venv/bin/python scripts/vault_extract.py --out ./vault_export</code></pre>
+</div>
+
+{% endblock %}
