@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import sys
 import time
 from pathlib import Path
 
@@ -21,6 +22,60 @@ _MIGRATION_LOCK_KEY = 9482716354
 def _is_missing_database_error(exc: psycopg.OperationalError) -> bool:
     msg = str(exc).lower()
     return "does not exist" in msg and "database" in msg
+
+
+def _is_fatal_auth_or_role_error(exc: psycopg.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "password authentication failed",
+            "no password supplied",
+            "fe_sendauth",
+            "does not exist",
+            "pg_hba.conf",
+        )
+    ) and not _is_missing_database_error(exc)
+
+
+def format_db_setup_help(cfg: Settings, reason: str) -> str:
+    """Return copy-pasteable TimescaleDB / PostgreSQL setup instructions (never logs passwords)."""
+    return (
+        "\n"
+        "========================================================================\n"
+        "ha-finance could not initialize PostgreSQL / TimescaleDB.\n"
+        f"  Target : {cfg.db_host}:{cfg.db_port} / db={cfg.db_name!r} "
+        f"(ingestor={cfg.db_ingestor_user!r}, agent={cfg.db_agent_user!r})\n"
+        f"  Reason : {reason.strip()}\n"
+        "\n"
+        "How to set up TimescaleDB / PostgreSQL in Home Assistant:\n"
+        "  1. Make sure your PostgreSQL / Expaso TimescaleDB add-on is installed\n"
+        "     and running (default Expaso hostname: '77b2833f-timescaledb').\n"
+        "     Verify the hostname on the TimescaleDB add-on Info page.\n"
+        "\n"
+        "  2. Connect as superuser 'postgres' to the 'postgres' database\n"
+        "     (e.g. via pgAdmin or TimescaleDB's psql) and run these 2 commands:\n"
+        "\n"
+        f"     CREATE ROLE {cfg.db_ingestor_user} LOGIN CREATEDB "
+        "PASSWORD 'YOUR_STRONG_INGESTOR_PW';\n"
+        f"     CREATE ROLE {cfg.db_agent_user} LOGIN "
+        "PASSWORD 'YOUR_STRONG_AGENT_PW';\n"
+        "\n"
+        "     (If the ingestor role already exists without CREATEDB, run:\n"
+        f"      ALTER ROLE {cfg.db_ingestor_user} CREATEDB;)\n"
+        "\n"
+        "  3. Open the ha-finance Add-on -> Configuration tab and set:\n"
+        f"       db_host              : {cfg.db_host}\n"
+        f"       db_port              : {cfg.db_port}\n"
+        f"       db_name              : {cfg.db_name}\n"
+        "       db_ingestor_password : YOUR_STRONG_INGESTOR_PW\n"
+        "       db_agent_password    : YOUR_STRONG_AGENT_PW\n"
+        "     Then click Save and Start ha-finance again.\n"
+        "\n"
+        "  Note: You do NOT need to create the 'finance' database or tables —\n"
+        "  ha-finance auto-creates them and sets least-privilege grants on boot.\n"
+        "========================================================================"
+    )
 
 
 def _ensure_database_exists(cfg: Settings, *, max_wait_sec: float = 60.0) -> bool:
@@ -56,7 +111,7 @@ def _connect_with_retry(
         try:
             return psycopg.connect(dsn, autocommit=autocommit)
         except psycopg.OperationalError as exc:
-            if _is_missing_database_error(exc):
+            if _is_missing_database_error(exc) or _is_fatal_auth_or_role_error(exc):
                 raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -221,54 +276,72 @@ def run_migrations(
 ) -> list[str]:
     """Auto-create DB if absent, apply pending *.sql migrations, and reconcile role grants."""
     cfg = settings or load_settings()
+    if not cfg.dev_mode and (
+        not cfg.db_ingestor_password.strip() or not cfg.db_agent_password.strip()
+    ):
+        reason = "db_ingestor_password and/or db_agent_password is empty in Add-on Configuration."
+        logger.error("%s", format_db_setup_help(cfg, reason))
+        raise RuntimeError(reason)
+
     sql_files = sorted(MIGRATIONS_DIR.glob("*.sql"))
     applied_now: list[str] = []
 
-    with _connect_or_bootstrap(cfg, max_wait_sec=max_wait_sec) as conn, conn.transaction():
-        conn.execute("SELECT pg_advisory_xact_lock(%s)", (_MIGRATION_LOCK_KEY,))
-        _ensure_db_grants_and_schema(conn, cfg)
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS finance.schema_migrations (
-                version TEXT PRIMARY KEY,
-                sha256 TEXT NOT NULL,
-                applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-            )
-            """
-        )
-        existing = {
-            str(r[0]): str(r[1])
-            for r in conn.execute(
-                "SELECT version, sha256 FROM finance.schema_migrations"
-            ).fetchall()
-        }
-
-        for sql_path in sql_files:
-            version = sql_path.stem
-            sql_text = sql_path.read_text(encoding="utf-8")
-            digest = hashlib.sha256(sql_text.encode("utf-8")).hexdigest()
-
-            if version in existing:
-                if existing[version] != digest:
-                    raise RuntimeError(
-                        f"Migration checksum drift detected for {version}: "
-                        f"db={existing[version][:12]} != file={digest[:12]}"
-                    )
-                continue
-
-            logger.info("Applying SQL migration %s", version)
-            conn.execute(sql_text)
+    try:
+        with _connect_or_bootstrap(cfg, max_wait_sec=max_wait_sec) as conn, conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (_MIGRATION_LOCK_KEY,))
+            _ensure_db_grants_and_schema(conn, cfg)
             conn.execute(
-                "INSERT INTO finance.schema_migrations (version, sha256) VALUES (%s, %s)",
-                (version, digest),
+                """
+                CREATE TABLE IF NOT EXISTS finance.schema_migrations (
+                    version TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
             )
-            applied_now.append(version)
+            existing = {
+                str(r[0]): str(r[1])
+                for r in conn.execute(
+                    "SELECT version, sha256 FROM finance.schema_migrations"
+                ).fetchall()
+            }
 
-        _ensure_agent_grants(conn, cfg)
+            for sql_path in sql_files:
+                version = sql_path.stem
+                sql_text = sql_path.read_text(encoding="utf-8")
+                digest = hashlib.sha256(sql_text.encode("utf-8")).hexdigest()
+
+                if version in existing:
+                    if existing[version] != digest:
+                        raise RuntimeError(
+                            f"Migration checksum drift detected for {version}: "
+                            f"db={existing[version][:12]} != file={digest[:12]}"
+                        )
+                    continue
+
+                logger.info("Applying SQL migration %s", version)
+                conn.execute(sql_text)
+                conn.execute(
+                    "INSERT INTO finance.schema_migrations (version, sha256) VALUES (%s, %s)",
+                    (version, digest),
+                )
+                applied_now.append(version)
+
+            _ensure_agent_grants(conn, cfg)
+    except (
+        psycopg.OperationalError,
+        pg_errors.InsufficientPrivilege,
+        pg_errors.UndefinedObject,
+    ) as exc:
+        logger.error("%s", format_db_setup_help(cfg, str(exc)))
+        raise
 
     return applied_now
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    run_migrations()
+    try:
+        run_migrations()
+    except (psycopg.Error, RuntimeError):
+        sys.exit(1)
