@@ -200,14 +200,41 @@ def test_csrf_guard_blocks_same_site_and_origin_mismatch_but_allows_lan_http() -
             }
         )
     )
+    # Allowed: HA Companion App / WebKit iframe POST sending Origin: null with same-origin
+    # Referer matching BOTH host and X-Ingress-Path prefix
+    ensure_same_origin_post(
+        _fake_post_request(
+            {
+                "Origin": "null",
+                "Host": "172.30.33.5:8099",
+                "X-Forwarded-Host": "example.ui.nabu.casa",
+                "X-Ingress-Path": "/api/hassio_ingress/session_tok_123",
+                "Referer": "https://example.ui.nabu.casa/api/hassio_ingress/session_tok_123/rules",
+            }
+        )
+    )
 
-    # Blocked: headerless, same-site, cross-site, bad Origin, scheme/port mismatch (SEC-CORE-2)
+    # Blocked: headerless, same-site, cross-site, bad Origin, bad Referer/Ingress path (SEC-CORE-2)
     for bad_hdrs in (
         {},
         {"Host": "127.0.0.1:8099"},
         {"Sec-Fetch-Site": "cross-site"},
         {"Sec-Fetch-Site": "same-site"},
         {"Origin": "null", "Host": "127.0.0.1:8099"},
+        {
+            "Origin": "null",
+            "Host": "172.30.33.5:8099",
+            "X-Forwarded-Host": "example.ui.nabu.casa",
+            "X-Ingress-Path": "/api/hassio_ingress/session_tok_123",
+            "Referer": "https://evil.example.com/api/hassio_ingress/session_tok_123/rules",
+        },
+        {
+            "Origin": "null",
+            "Host": "172.30.33.5:8099",
+            "X-Forwarded-Host": "example.ui.nabu.casa",
+            "X-Ingress-Path": "/api/hassio_ingress/session_tok_123",
+            "Referer": "https://example.ui.nabu.casa/api/hassio_ingress/other_addon/page",
+        },
         {"Origin": "http://127.0.0.1:3000", "Host": "127.0.0.1:8099"},
         {"Origin": "http://ha.example.com", "Host": "ha.example.com:443"},
         {"Origin": "https://evil.example.com", "Host": "ha.example.com"},

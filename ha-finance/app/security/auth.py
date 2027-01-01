@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from urllib.parse import urlparse
 
@@ -12,6 +13,7 @@ from starlette.responses import JSONResponse, Response
 from app.config import Settings
 from app.security.vault import AgentTokenManager
 
+logger = logging.getLogger(__name__)
 HA_INGRESS_PROXY_IP = "172.30.32.2"
 _SAFE_INGRESS_PATH_RE = re.compile(r"^/[A-Za-z0-9/_\-]+$")
 
@@ -100,14 +102,47 @@ def _origin_scheme_hostport(origin: str) -> tuple[str, str] | None:
     return parsed.scheme, hp
 
 
+def _allowed_hosts(request: Request, *, default_port: int) -> set[str]:
+    hosts: set[str] = set()
+    for hdr in (request.headers.get("Host"), request.headers.get("X-Forwarded-Host")):
+        if hdr:
+            first = hdr.split(",", 1)[0].strip()
+            norm = _normalize_hostport(first, default_port=default_port)
+            if norm:
+                hosts.add(norm)
+    return hosts
+
+
+def _referer_matches_same_origin(request: Request) -> bool:
+    """Validate same-origin Referer (+ X-Ingress-Path prefix when present) for WebKit/HA apps."""
+    referer = (request.headers.get("Referer") or "").strip()
+    if not referer:
+        return False
+    parsed_ref = _origin_scheme_hostport(referer)
+    if parsed_ref is None:
+        return False
+    ref_scheme, ref_hp = parsed_ref
+    default_port = 443 if ref_scheme == "https" else 80
+    if ref_hp not in _allowed_hosts(request, default_port=default_port):
+        return False
+    ingress_base = sanitize_ingress_base_path(request.headers.get("X-Ingress-Path"))
+    if ingress_base:
+        ref_path = urlparse(referer).path or ""
+        if ref_path != ingress_base and not ref_path.startswith(f"{ingress_base}/"):
+            return False
+    return True
+
+
 def ensure_same_origin_post(request: Request) -> None:
-    """Reject cross-origin / same-site / headerless browser POSTs while preserving LAN HTTP Ingress.
+    """Reject cross-origin / same-site / headerless browser POSTs while preserving HA Ingress.
 
     - If Sec-Fetch-Site is present: allow ONLY exact 'same-origin' (unforgeable Fetch Metadata;
       handles privacy extensions or no-referrer policies that send Origin: null).
-    - If Sec-Fetch-Site is absent (e.g. non-HTTPS LAN HA OS) and Origin is present: reject 'null'
-      and verify Origin host[:port] matches Host or X-Forwarded-Host.
-    - If neither Sec-Fetch-Site nor Origin is present: fail closed (403).
+    - If Sec-Fetch-Site is absent (e.g. non-HTTPS LAN HA OS or iOS/Safari WKWebView):
+      * Non-null Origin: must match Host or X-Forwarded-Host.
+      * Opaque Origin ('null') or missing Origin: allow ONLY if Referer matches Host or
+        X-Forwarded-Host AND (when X-Ingress-Path is set) matches the exact Ingress path prefix.
+    - Otherwise fail closed (403).
     """
     fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
     if fetch_site:
@@ -121,6 +156,16 @@ def ensure_same_origin_post(request: Request) -> None:
     origin = (request.headers.get("Origin") or "").strip()
     if origin:
         if origin.lower() == "null":
+            if _referer_matches_same_origin(request):
+                return
+            logger.warning(
+                "Blocked opaque-Origin POST on %s (has_referer=%s, has_x_fwd_host=%s, "
+                "has_ingress_path=%s)",
+                request.url.path,
+                bool(request.headers.get("Referer")),
+                bool(request.headers.get("X-Forwarded-Host")),
+                bool(request.headers.get("X-Ingress-Path")),
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Opaque Origin POST requests are forbidden",
@@ -133,18 +178,14 @@ def ensure_same_origin_post(request: Request) -> None:
             )
         origin_scheme, origin_hp = parsed_origin
         default_port = 443 if origin_scheme == "https" else 80
-        allowed_hosts: set[str] = set()
-        for hdr in (request.headers.get("Host"), request.headers.get("X-Forwarded-Host")):
-            if hdr:
-                first = hdr.split(",", 1)[0].strip()
-                norm = _normalize_hostport(first, default_port=default_port)
-                if norm:
-                    allowed_hosts.add(norm)
-        if origin_hp not in allowed_hosts:
+        if origin_hp not in _allowed_hosts(request, default_port=default_port):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Origin mismatch on POST request",
             )
+        return
+
+    if _referer_matches_same_origin(request):
         return
 
     raise HTTPException(
