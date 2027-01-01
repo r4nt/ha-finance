@@ -100,7 +100,7 @@
       <p class="muted" style="margin:0 0 0.65rem; font-size:0.8rem;">
         Atomically replaces all database tables and the Evidence KV cache inside a single transaction, and re-encrypts imported documents under this instance's master key.
       </p>
-      <form method="post" action="{{ base }}/backup/import" enctype="multipart/form-data" style="margin:0;">
+      <form method="post" action="{{ base }}/backup/import" enctype="multipart/form-data" style="margin:0;" data-chunked-backup-form data-base="{{ base }}">
         <label for="full_backup_file" style="margin-top:0;">Backup Archive (<code>.tar.gz</code>)</label>
         <input id="full_backup_file" name="backup_file" type="file" accept=".gz,.tgz,.tar.gz,application/gzip" required>
         <div style="display:flex; flex-direction:column; gap:0.45rem; margin:0.55rem 0 0.9rem; font-size:0.84rem;">
@@ -114,6 +114,10 @@
             <input type="checkbox" name="confirm_replace" value="1" required style="width:auto; margin:0;">
             <span>Confirm: replace all current data in this instance</span>
           </label>
+        </div>
+        <div id="backup-upload-progress" hidden style="margin-bottom:0.75rem;">
+          <progress id="backup-upload-bar" value="0" max="100" style="width:100%; height:10px;"></progress>
+          <div id="backup-upload-status" class="muted" style="font-size:0.8rem; margin-top:0.25rem;"></div>
         </div>
         <button type="submit" class="btn-flat">Restore Full Backup</button>
       </form>

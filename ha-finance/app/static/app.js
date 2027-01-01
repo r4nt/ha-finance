@@ -464,5 +464,128 @@
         });
       });
     });
+
+    /* 12. Chunked Backup Restore Upload (bypasses HA Ingress 16 MiB body cap & 60s timeout) */
+    document.querySelectorAll("form[data-chunked-backup-form]").forEach((form) => {
+      form.addEventListener("submit", async (ev) => {
+        const fileInput = form.querySelector('input[type="file"]');
+        const confirmBox = form.querySelector('input[name="confirm_replace"]');
+        const credsBox = form.querySelector('input[name="restore_credentials"]');
+        const submitBtn = form.querySelector('button[type="submit"]');
+        const progWrap = document.getElementById("backup-upload-progress");
+        const progBar = document.getElementById("backup-upload-bar");
+        const progText = document.getElementById("backup-upload-status");
+        const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+        if (!file || (confirmBox && !confirmBox.checked)) return;
+
+        ev.preventDefault();
+        const base = (form.getAttribute("data-base") || "").replace(/\/+$/, "");
+        const setStatus = (text, pct, isErr) => {
+          if (progWrap) progWrap.hidden = false;
+          if (progBar && typeof pct === "number") {
+            progBar.max = 100;
+            progBar.value = Math.max(0, Math.min(100, pct));
+          }
+          if (progText) {
+            progText.textContent = text;
+            progText.style.color = isErr ? "var(--danger, #c62828)" : "";
+          }
+        };
+
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          const totalMiB = (file.size / (1024 * 1024)).toFixed(1);
+          setStatus(`Starting chunked upload (${totalMiB} MiB)...`, 0, false);
+
+          const startFd = new FormData();
+          startFd.append("total_bytes", String(file.size));
+          startFd.append("confirm_replace", "1");
+          const startResp = await fetch(`${base}/backup/import/start`, {
+            method: "POST",
+            body: startFd,
+            credentials: "same-origin",
+          });
+          const startData = await startResp.json().catch(() => ({}));
+          if (!startResp.ok || !startData.upload_id) {
+            throw new Error(startData.detail || `Start failed (HTTP ${startResp.status})`);
+          }
+
+          const uploadId = startData.upload_id;
+          const chunkSize = Number(startData.chunk_size) || 8 * 1024 * 1024;
+          const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+
+          for (let idx = 0; idx < totalChunks; idx += 1) {
+            const start = idx * chunkSize;
+            const end = Math.min(file.size, start + chunkSize);
+            const slice = file.slice(start, end);
+            const chunkFd = new FormData();
+            chunkFd.append("upload_id", uploadId);
+            chunkFd.append("chunk_index", String(idx));
+            chunkFd.append("chunk", slice, `chunk_${idx}.bin`);
+
+            const pct = Math.round((end / file.size) * 85);
+            const sentMiB = (end / (1024 * 1024)).toFixed(1);
+            setStatus(
+              `Uploading chunk ${idx + 1}/${totalChunks} (${sentMiB} / ${totalMiB} MiB)...`,
+              pct,
+              false
+            );
+            const chunkResp = await fetch(`${base}/backup/import/chunk`, {
+              method: "POST",
+              body: chunkFd,
+              credentials: "same-origin",
+            });
+            const chunkData = await chunkResp.json().catch(() => ({}));
+            if (!chunkResp.ok) {
+              throw new Error(
+                chunkData.detail || `Chunk ${idx + 1} failed (HTTP ${chunkResp.status})`
+              );
+            }
+          }
+
+          setStatus("Upload complete. Starting restore...", 90, false);
+          const commitFd = new FormData();
+          commitFd.append("upload_id", uploadId);
+          commitFd.append("confirm_replace", "1");
+          if (credsBox && credsBox.checked) {
+            commitFd.append("restore_credentials", "1");
+          }
+          const commitResp = await fetch(`${base}/backup/import/commit`, {
+            method: "POST",
+            body: commitFd,
+            credentials: "same-origin",
+          });
+          const commitData = await commitResp.json().catch(() => ({}));
+          if (!commitResp.ok) {
+            throw new Error(commitData.detail || `Restore failed (HTTP ${commitResp.status})`);
+          }
+
+          while (true) {
+            await new Promise((r) => setTimeout(r, 1500));
+            const stResp = await fetch(`${base}/backup/import/status`, {
+              credentials: "same-origin",
+            });
+            const stData = await stResp.json().catch(() => ({}));
+            if (stData.status === "done") {
+              setStatus(stData.message || "Restore complete!", 100, false);
+              window.location.href = stData.redirect || `${base}/backup`;
+              return;
+            }
+            if (stData.status === "error") {
+              throw new Error(stData.message || "Restore failed");
+            }
+            const elapsed = stData.elapsed_sec ? ` (${Math.round(stData.elapsed_sec)}s)` : "";
+            setStatus(
+              `${stData.message || "Restoring database & vault..."}${elapsed}`,
+              95,
+              false
+            );
+          }
+        } catch (err) {
+          setStatus(err instanceof Error ? err.message : String(err), 0, true);
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      });
+    });
   });
 })();

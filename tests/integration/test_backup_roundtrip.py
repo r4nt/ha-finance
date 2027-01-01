@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -765,6 +766,12 @@ async def test_ingress_backup_and_vault_export_endpoints_and_agent_boundary(
             await agent_client.post("/backup/export.tar.gz", headers=headers)
         ).status_code == 404
         assert (await agent_client.post("/backup/import", headers=headers)).status_code == 404
+        assert (await agent_client.post("/backup/import/start", headers=headers)).status_code == 404
+        assert (await agent_client.post("/backup/import/chunk", headers=headers)).status_code == 404
+        assert (
+            await agent_client.post("/backup/import/commit", headers=headers)
+        ).status_code == 404
+        assert (await agent_client.get("/backup/import/status", headers=headers)).status_code == 404
 
     # 2. Ingress UI (:8099) vault ZIP + full-state export + restore
     async with httpx.AsyncClient(
@@ -837,3 +844,50 @@ async def test_ingress_backup_and_vault_export_endpoints_and_agent_boundary(
         restored_accounts = await agent_repo.list_accounts()
         assert len(restored_accounts) == 1
         assert restored_accounts[0]["alias"] == "Schwab Brokerage"
+
+        # 3. Chunked upload flow (start -> 3 chunks -> commit -> poll status)
+        async with clean_pools.ingestor_conn() as conn, conn.transaction():
+            await conn.execute("TRUNCATE TABLE finance.accounts CASCADE")
+        assert await agent_repo.list_accounts() == []
+
+        st_start = await client.post(
+            "/backup/import/start",
+            headers=csrf_headers,
+            data={"total_bytes": str(len(archive_bytes)), "confirm_replace": "1"},
+        )
+        assert st_start.status_code == 200
+        upload_id = st_start.json()["upload_id"]
+
+        part_size = max(1, len(archive_bytes) // 3)
+        chunks = [archive_bytes[i : i + part_size] for i in range(0, len(archive_bytes), part_size)]
+        assert len(chunks) >= 3
+        for idx, part in enumerate(chunks):
+            ch_resp = await client.post(
+                "/backup/import/chunk",
+                headers=csrf_headers,
+                data={"upload_id": upload_id, "chunk_index": str(idx)},
+                files={"chunk": (f"chunk_{idx}.bin", part, "application/octet-stream")},
+            )
+            assert ch_resp.status_code == 200, ch_resp.text
+
+        commit_resp = await client.post(
+            "/backup/import/commit",
+            headers=csrf_headers,
+            data={"upload_id": upload_id, "confirm_replace": "1"},
+        )
+        assert commit_resp.status_code == 200, commit_resp.text
+
+        final_status: dict[str, object] = {}
+        for _ in range(50):
+            pol = await client.get("/backup/import/status")
+            assert pol.status_code == 200
+            final_status = pol.json()
+            if final_status["status"] in {"done", "error"}:
+                break
+            await asyncio.sleep(0.05)
+        assert final_status.get("status") == "done", final_status
+        assert str(final_status.get("redirect", "")).startswith("/backup?msg=")
+
+        chunk_restored = await agent_repo.list_accounts()
+        assert len(chunk_restored) == 1
+        assert chunk_restored[0]["alias"] == "Schwab Brokerage"

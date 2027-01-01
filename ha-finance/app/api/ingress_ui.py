@@ -13,13 +13,16 @@ import io
 import json
 import os
 import re
+import secrets
 import tempfile
+import time
 import zipfile
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -1828,6 +1831,250 @@ def create_ingress_app(
                 f"{res['kv_items_restored']:,} KV receipts, "
                 f"{res['docs_restored']:,} vault docs{creds_note}."
             ),
+        )
+
+    # Chunked backup restore state (works cleanly through HA Ingress's 16 MiB request cap
+    # and avoids 60s gateway timeouts during large vault re-encryption on Raspberry Pi / HA).
+    _chunk_upload_sessions: dict[str, dict[str, Any]] = {}
+    _restore_job_state: dict[str, Any] = {
+        "status": "idle",
+        "message": "",
+        "redirect": "",
+        "started_at": 0.0,
+    }
+    _restore_task_ref: list[asyncio.Task[None]] = []
+    _CHUNK_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB max per chunk (client sends 8 MiB)
+    _BACKUP_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB total cap
+    _UPLOAD_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
+
+    def _cleanup_stale_chunk_uploads() -> None:
+        cutoff = time.monotonic() - 3600.0
+        stale = [uid for uid, s in _chunk_upload_sessions.items() if s["updated_at"] < cutoff]
+        for uid in stale:
+            sess = _chunk_upload_sessions.pop(uid, None)
+            if sess is not None:
+                Path(sess["path"]).unlink(missing_ok=True)
+
+    @app.post("/backup/import/start")
+    async def backup_import_start(
+        total_bytes: int = Form(...),
+        confirm_replace: str = Form(default=""),
+    ) -> JSONResponse:
+        if confirm_replace.strip().lower() not in {"1", "true", "yes", "on"}:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": (
+                        "Please check the confirmation box before replacing the current database."
+                    )
+                },
+            )
+        if _restore_job_state["status"] == "running":
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "A backup restore is already in progress."},
+            )
+        if orchestrator.is_sync_running or bool(
+            orchestrator.get_gmail_backfill_status().get("running_now")
+        ):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": (
+                        "A sync or backfill job is currently running. Wait for it to finish first."
+                    )
+                },
+            )
+        if total_bytes <= 0 or total_bytes > _BACKUP_MAX_BYTES:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Backup file size must be between 1 B and 2 GiB."},
+            )
+        _cleanup_stale_chunk_uploads()
+        if len(_chunk_upload_sessions) >= 4:
+            # Evict oldest abandoned upload
+            oldest_uid = min(
+                _chunk_upload_sessions, key=lambda k: _chunk_upload_sessions[k]["updated_at"]
+            )
+            old = _chunk_upload_sessions.pop(oldest_uid)
+            Path(old["path"]).unlink(missing_ok=True)
+
+        fd, tmp_name = tempfile.mkstemp(prefix="ha_fin_chunk_", suffix=".tar.gz")
+        os.close(fd)
+        upload_id = secrets.token_hex(16)
+        _chunk_upload_sessions[upload_id] = {
+            "path": Path(tmp_name),
+            "total_bytes": total_bytes,
+            "received_bytes": 0,
+            "next_index": 0,
+            "updated_at": time.monotonic(),
+        }
+        return JSONResponse(
+            {"upload_id": upload_id, "chunk_size": 8 * 1024 * 1024},
+        )
+
+    @app.post("/backup/import/chunk")
+    async def backup_import_chunk(
+        chunk: Annotated[UploadFile, File()],
+        upload_id: str = Form(...),
+        chunk_index: int = Form(...),
+    ) -> JSONResponse:
+        if not _UPLOAD_ID_RE.fullmatch(upload_id) or upload_id not in _chunk_upload_sessions:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "Upload session expired or not found. Please retry."},
+            )
+        sess = _chunk_upload_sessions[upload_id]
+        if chunk_index != sess["next_index"]:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": f"Expected chunk {sess['next_index']}, received {chunk_index}."},
+            )
+        data = await chunk.read(_CHUNK_MAX_BYTES + 1)
+        if not data or len(data) > _CHUNK_MAX_BYTES:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Chunk size must be between 1 B and 10 MiB."},
+            )
+        new_total = int(sess["received_bytes"]) + len(data)
+        if new_total > _BACKUP_MAX_BYTES:
+            _chunk_upload_sessions.pop(upload_id, None)
+            Path(sess["path"]).unlink(missing_ok=True)
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Backup file exceeds 2 GiB upload limit."},
+            )
+        with Path(sess["path"]).open("ab") as fh:
+            fh.write(data)
+        sess["received_bytes"] = new_total
+        sess["next_index"] = int(sess["next_index"]) + 1
+        sess["updated_at"] = time.monotonic()
+        return JSONResponse({"ok": True, "received_bytes": new_total})
+
+    @app.post("/backup/import/commit")
+    async def backup_import_commit(
+        request: Request,
+        upload_id: str = Form(...),
+        confirm_replace: str = Form(default=""),
+        restore_credentials: str = Form(default=""),
+    ) -> JSONResponse:
+        if confirm_replace.strip().lower() not in {"1", "true", "yes", "on"}:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": (
+                        "Please check the confirmation box before replacing the current database."
+                    )
+                },
+            )
+        if not _UPLOAD_ID_RE.fullmatch(upload_id) or upload_id not in _chunk_upload_sessions:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "Upload session expired or not found. Please retry."},
+            )
+        if _restore_job_state["status"] == "running":
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "A backup restore is already in progress."},
+            )
+        if orchestrator.is_sync_running or bool(
+            orchestrator.get_gmail_backfill_status().get("running_now")
+        ):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": (
+                        "A sync or backfill job is currently running. Wait for it to finish first."
+                    )
+                },
+            )
+
+        sess = _chunk_upload_sessions.pop(upload_id)
+        tmp_path = Path(sess["path"])
+        if int(sess["received_bytes"]) <= 0:
+            tmp_path.unlink(missing_ok=True)
+            return JSONResponse(
+                status_code=400, content={"detail": "Uploaded backup file is empty."}
+            )
+
+        want_creds = restore_credentials.strip().lower() in {"1", "true", "yes", "on"}
+        base_prefix = _base_path(request)
+        orchestrator.set_gmail_backfill_enabled(False)
+        _restore_job_state.update(
+            {
+                "status": "running",
+                "message": "Restoring database, Evidence KV, and re-encrypting Document Vault...",
+                "redirect": "",
+                "started_at": time.monotonic(),
+            }
+        )
+
+        async def _run_restore_bg() -> None:
+            try:
+                res = await ingestor_repo.import_full_state(
+                    tmp_path,
+                    kv_store=kv_store,
+                    doc_vault=doc_vault,
+                    fx_cache_dir=settings.fx_cache_dir,
+                    secret_vault=secret_vault,
+                    restore_credentials=want_creds,
+                )
+                creds_note = (
+                    f", {len(res['credentials_restored'])} credential namespace(s)"
+                    if res["credentials_restored"]
+                    else ""
+                )
+                summary = (
+                    f"Full backup restored: {res['accounts_restored']} accounts, "
+                    f"{res['transactions_restored']:,} transactions, "
+                    f"{res['kv_items_restored']:,} KV receipts, "
+                    f"{res['docs_restored']:,} vault docs{creds_note}."
+                )
+                _restore_job_state.update(
+                    {
+                        "status": "done",
+                        "message": summary,
+                        "redirect": f"{base_prefix}/backup?{urlencode({'msg': summary})}",
+                    }
+                )
+            except BackupError as exc:
+                _restore_job_state.update(
+                    {
+                        "status": "error",
+                        "message": f"Full backup import failed: {exc}",
+                        "redirect": "",
+                    }
+                )
+            except Exception as exc:
+                _restore_job_state.update(
+                    {
+                        "status": "error",
+                        "message": f"Full backup import failed ({type(exc).__name__}): {exc}",
+                        "redirect": "",
+                    }
+                )
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+        task = asyncio.create_task(_run_restore_bg())
+        _restore_task_ref.clear()
+        _restore_task_ref.append(task)
+        return JSONResponse({"ok": True, "status": "running"})
+
+    @app.get("/backup/import/status")
+    async def backup_import_status() -> JSONResponse:
+        elapsed = (
+            round(time.monotonic() - float(_restore_job_state["started_at"]), 1)
+            if _restore_job_state["status"] == "running"
+            else 0.0
+        )
+        return JSONResponse(
+            {
+                "status": _restore_job_state["status"],
+                "message": _restore_job_state["message"],
+                "redirect": _restore_job_state["redirect"],
+                "elapsed_sec": elapsed,
+            }
         )
 
     @app.get("/inspector/tx/{tx_id}", response_class=HTMLResponse)
