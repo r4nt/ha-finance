@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -672,6 +673,15 @@ async def test_cli_backup_restore_into_isolated_instance_and_ui_parity(
                         transport=httpx.ASGITransport(app=ui_b), base_url="http://ingress"
                     ) as client_b,
                 ):
+
+                    def _strip_csrf(html: str) -> str:
+                        html = re.sub(r"(_csrf=)[0-9a-f]{32}", r"\1<CSRF>", html)
+                        return re.sub(
+                            r'(name="ha-csrf" content=")[0-9a-f]{32}(")',
+                            r"\1<CSRF>\2",
+                            html,
+                        )
+
                     for route in (
                         "/",
                         "/transactions",
@@ -687,7 +697,9 @@ async def test_cli_backup_restore_into_isolated_instance_and_ui_parity(
                         rb = await client_b.get(route)
                         assert ra.status_code == 200, f"state_a {route} failed"
                         assert rb.status_code == 200, f"state_b {route} failed"
-                        assert ra.text == rb.text, f"HTML parity diff on {route}"
+                        assert _strip_csrf(ra.text) == _strip_csrf(rb.text), (
+                            f"HTML parity diff on {route}"
+                        )
             finally:
                 await pools_b.close()
         finally:
@@ -799,6 +811,18 @@ async def test_ingress_backup_and_vault_export_endpoints_and_agent_boundary(
         assert "/backup/export.tar.gz" in backup_page.text
         assert "/backup/import" in backup_page.text
         assert "/vault/export.zip" in backup_page.text
+
+        # Verify injected _csrf allows HA Companion App / WebKit Origin: null form POSTs
+        csrf_m = re.search(
+            r'action="(/backup/export\.tar\.gz\?_csrf=[0-9a-f]{32})"', backup_page.text
+        )
+        assert csrf_m is not None
+        opaque_resp = await client.post(
+            csrf_m.group(1),
+            headers={"Origin": "null"},
+            data={"include_kv": "1"},
+        )
+        assert opaque_resp.status_code == 200
 
         rules_page = await client.get("/rules")
         assert rules_page.status_code == 200

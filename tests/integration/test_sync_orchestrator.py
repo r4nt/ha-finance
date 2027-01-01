@@ -446,6 +446,7 @@ def test_migration_connect_retry_raises_on_unreachable_port() -> None:
         db_port=1,
         db_ingestor_user="nobody",
         db_ingestor_password="bad",
+        db_agent_password="bad",
     )
     with pytest.raises(psycopg.OperationalError):
         run_migrations(bad, max_wait_sec=0.1)

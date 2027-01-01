@@ -83,6 +83,7 @@ from app.scheduler.runner import SyncOrchestrator
 from app.security.auth import (
     ensure_ingress_origin,
     ensure_same_origin_post,
+    make_csrf_token,
     sanitize_ingress_base_path,
 )
 from app.security.doc_vault import (
@@ -203,25 +204,74 @@ def _apply_security_headers(resp: Response) -> Response:
     return resp
 
 
-class _IngressSecurityMiddleware(BaseHTTPMiddleware):
-    """Fail-closed Ingress origin + same-origin POST CSRF + security headers for every route."""
+_POST_FORM_TAG_RE = re.compile(r"<form\b[^>]*>", re.IGNORECASE)
+_FORM_METHOD_POST_RE = re.compile(r"""\bmethod\s*=\s*["']?post["']?\b""", re.IGNORECASE)
+_FORM_ACTION_RE = re.compile(r"""(\baction\s*=\s*["'])([^"']*)(["'])""", re.IGNORECASE)
 
-    def __init__(self, app: Any, *, settings: Settings) -> None:
+
+def _inject_csrf_into_html(html: str, token: str) -> str:
+    """Attach server-signed _csrf query param to POST forms and meta tag for fetch() calls."""
+
+    def _rewrite_form(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        if not _FORM_METHOD_POST_RE.search(tag):
+            return tag
+
+        def _rewrite_action(am: re.Match[str]) -> str:
+            url = am.group(2)
+            if "_csrf=" in url:
+                return am.group(0)
+            base_url, hash_sep, frag = url.partition("#")
+            sep = "&" if "?" in base_url else "?"
+            return f"{am.group(1)}{base_url}{sep}_csrf={token}{hash_sep}{frag}{am.group(3)}"
+
+        return _FORM_ACTION_RE.sub(_rewrite_action, tag, count=1)
+
+    html = _POST_FORM_TAG_RE.sub(_rewrite_form, html)
+    meta = f'<meta name="ha-csrf" content="{token}">'
+    if "</head>" in html and 'name="ha-csrf"' not in html:
+        html = html.replace("</head>", f"  {meta}\n</head>", 1)
+    return html
+
+
+class _IngressSecurityMiddleware(BaseHTTPMiddleware):
+    """Fail-closed Ingress origin + same-origin/HMAC CSRF + security headers for every route."""
+
+    def __init__(self, app: Any, *, settings: Settings, csrf_secret: bytes) -> None:
         super().__init__(app)
         self._settings = settings
+        self._csrf_secret = csrf_secret
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         if request.url.path != "/health":
             try:
                 ensure_ingress_origin(request, self._settings)
                 if request.method not in {"GET", "HEAD", "OPTIONS"}:
-                    ensure_same_origin_post(request)
+                    ensure_same_origin_post(request, csrf_secret=self._csrf_secret)
             except HTTPException as exc:
                 return _apply_security_headers(
                     JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
                 )
         try:
-            return _apply_security_headers(await call_next(request))
+            resp = await call_next(request)
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if request.method == "GET" and resp.status_code == 200 and "text/html" in ctype:
+                body_iter = getattr(resp, "body_iterator", None)
+                if body_iter is not None:
+                    chunks = [bytes(c) async for c in body_iter]
+                    raw_html = b"".join(chunks).decode("utf-8", errors="replace")
+                else:
+                    raw_html = bytes(getattr(resp, "body", b"")).decode("utf-8", errors="replace")
+                tok = make_csrf_token(self._csrf_secret, _base_path(request))
+                rewritten = _inject_csrf_into_html(raw_html, tok).encode("utf-8")
+                headers = {k: v for k, v in resp.headers.items() if k.lower() != "content-length"}
+                resp = Response(
+                    content=rewritten,
+                    status_code=resp.status_code,
+                    headers=headers,
+                    media_type=resp.media_type,
+                )
+            return _apply_security_headers(resp)
         except Exception as exc:
             if request.url.path.startswith("/reauth/"):
                 return _apply_security_headers(
@@ -470,7 +520,8 @@ def create_ingress_app(
         title="ha-finance Ingress Admin UI", version="0.4.0", docs_url=None, redoc_url=None
     )
     app.state.templates = templates
-    app.add_middleware(_IngressSecurityMiddleware, settings=settings)
+    csrf_secret = secrets.token_bytes(32)
+    app.add_middleware(_IngressSecurityMiddleware, settings=settings, csrf_secret=csrf_secret)
     install_reauth_error_handlers(app)
 
     @app.get("/static/{asset_name}")

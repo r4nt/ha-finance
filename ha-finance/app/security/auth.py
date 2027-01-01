@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import re
 from urllib.parse import urlparse
@@ -133,15 +135,41 @@ def _referer_matches_same_origin(request: Request) -> bool:
     return True
 
 
-def ensure_same_origin_post(request: Request) -> None:
+def make_csrf_token(secret: bytes, ingress_path: str) -> str:
+    """Derive a per-process, per-Ingress-session HMAC CSRF token (never stored in cookies)."""
+    msg = f"ha-finance-csrf:{ingress_path}".encode()
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:32]
+
+
+def _extract_csrf_token(request: Request) -> str:
+    header_tok = (request.headers.get("X-CSRF-Token") or "").strip()
+    if header_tok:
+        return header_tok
+    if "query_string" in request.scope:
+        return (request.query_params.get("_csrf") or "").strip()
+    return ""
+
+
+def verify_csrf_token(request: Request, secret: bytes) -> bool:
+    """Verify X-CSRF-Token header or ?_csrf= query parameter against current X-Ingress-Path."""
+    candidate = _extract_csrf_token(request)
+    if not candidate:
+        return False
+    ingress_base = sanitize_ingress_base_path(request.headers.get("X-Ingress-Path"))
+    expected = make_csrf_token(secret, ingress_base)
+    return hmac.compare_digest(candidate, expected)
+
+
+def ensure_same_origin_post(request: Request, *, csrf_secret: bytes | None = None) -> None:
     """Reject cross-origin / same-site / headerless browser POSTs while preserving HA Ingress.
 
     - If Sec-Fetch-Site is present: allow ONLY exact 'same-origin' (unforgeable Fetch Metadata;
       handles privacy extensions or no-referrer policies that send Origin: null).
     - If Sec-Fetch-Site is absent (e.g. non-HTTPS LAN HA OS or iOS/Safari WKWebView):
-      * Non-null Origin: must match Host or X-Forwarded-Host.
-      * Opaque Origin ('null') or missing Origin: allow ONLY if Referer matches Host or
-        X-Forwarded-Host AND (when X-Ingress-Path is set) matches the exact Ingress path prefix.
+      * Non-null Origin: must match Host or X-Forwarded-Host (never overridden by CSRF token).
+      * Opaque Origin ('null') or missing Origin: allow if a valid server-signed CSRF token
+        (X-CSRF-Token or ?_csrf= bound to X-Ingress-Path) is present OR if Referer matches Host
+        or X-Forwarded-Host (+ X-Ingress-Path prefix when set).
     - Otherwise fail closed (403).
     """
     fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
@@ -156,15 +184,18 @@ def ensure_same_origin_post(request: Request) -> None:
     origin = (request.headers.get("Origin") or "").strip()
     if origin:
         if origin.lower() == "null":
-            if _referer_matches_same_origin(request):
+            if (csrf_secret and verify_csrf_token(request, csrf_secret)) or (
+                _referer_matches_same_origin(request)
+            ):
                 return
             logger.warning(
                 "Blocked opaque-Origin POST on %s (has_referer=%s, has_x_fwd_host=%s, "
-                "has_ingress_path=%s)",
+                "has_ingress_path=%s, has_csrf=%s)",
                 request.url.path,
                 bool(request.headers.get("Referer")),
                 bool(request.headers.get("X-Forwarded-Host")),
                 bool(request.headers.get("X-Ingress-Path")),
+                bool(_extract_csrf_token(request)),
             )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -179,13 +210,17 @@ def ensure_same_origin_post(request: Request) -> None:
         origin_scheme, origin_hp = parsed_origin
         default_port = 443 if origin_scheme == "https" else 80
         if origin_hp not in _allowed_hosts(request, default_port=default_port):
+            if csrf_secret and verify_csrf_token(request, csrf_secret):
+                return
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Origin mismatch on POST request",
             )
         return
 
-    if _referer_matches_same_origin(request):
+    if (csrf_secret and verify_csrf_token(request, csrf_secret)) or (
+        _referer_matches_same_origin(request)
+    ):
         return
 
     raise HTTPException(

@@ -25,7 +25,11 @@ from app.domain.models import (
     ListTransactionsQuery,
 )
 from app.runner import _ManagedUvicornServer
-from app.security.auth import ensure_same_origin_post, sanitize_ingress_base_path
+from app.security.auth import (
+    ensure_same_origin_post,
+    make_csrf_token,
+    sanitize_ingress_base_path,
+)
 from app.security.doc_vault import (
     MAX_DOC_BYTES,
     DocumentVault,
@@ -241,6 +245,46 @@ def test_csrf_guard_blocks_same_site_and_origin_mismatch_but_allows_lan_http() -
     ):
         with pytest.raises(HTTPException) as exc_info:
             ensure_same_origin_post(_fake_post_request(bad_hdrs))
+        assert exc_info.value.status_code == 403
+
+    # Allowed: HA Companion App / WebKit POST with Origin: null + NO Referer + NO X-Forwarded-Host,
+    # authenticated via server-signed HMAC CSRF token bound to X-Ingress-Path
+    csrf_secret = b"0" * 32
+    ingress_path = "/api/hassio_ingress/session_tok_xyz"
+    valid_tok = make_csrf_token(csrf_secret, ingress_path)
+    ensure_same_origin_post(
+        _fake_post_request(
+            {
+                "Origin": "null",
+                "Host": "172.30.33.5:8099",
+                "X-Ingress-Path": ingress_path,
+                "X-CSRF-Token": valid_tok,
+            }
+        ),
+        csrf_secret=csrf_secret,
+    )
+    # Blocked: forged CSRF token, wrong X-Ingress-Path, or explicit cross-site Fetch Metadata
+    for bad_csrf_hdrs in (
+        {
+            "Origin": "null",
+            "Host": "172.30.33.5:8099",
+            "X-Ingress-Path": ingress_path,
+            "X-CSRF-Token": "0" * 32,
+        },
+        {
+            "Origin": "null",
+            "Host": "172.30.33.5:8099",
+            "X-Ingress-Path": "/api/hassio_ingress/other_session",
+            "X-CSRF-Token": valid_tok,
+        },
+        {
+            "Sec-Fetch-Site": "cross-site",
+            "X-Ingress-Path": ingress_path,
+            "X-CSRF-Token": valid_tok,
+        },
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            ensure_same_origin_post(_fake_post_request(bad_csrf_hdrs), csrf_secret=csrf_secret)
         assert exc_info.value.status_code == 403
 
 

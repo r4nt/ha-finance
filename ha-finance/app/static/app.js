@@ -480,6 +480,9 @@
 
         ev.preventDefault();
         const base = (form.getAttribute("data-base") || "").replace(/\/+$/, "");
+        const csrfMeta = document.querySelector('meta[name="ha-csrf"]');
+        const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
+        const csrfHeaders = csrfToken ? { "X-CSRF-Token": csrfToken } : {};
         const setStatus = (text, pct, isErr) => {
           if (progWrap) progWrap.hidden = false;
           if (progBar && typeof pct === "number") {
@@ -502,6 +505,7 @@
           startFd.append("confirm_replace", "1");
           const startResp = await fetch(`${base}/backup/import/start`, {
             method: "POST",
+            headers: csrfHeaders,
             body: startFd,
             credentials: "same-origin",
           });
@@ -532,6 +536,7 @@
             );
             const chunkResp = await fetch(`${base}/backup/import/chunk`, {
               method: "POST",
+              headers: csrfHeaders,
               body: chunkFd,
               credentials: "same-origin",
             });
@@ -552,6 +557,7 @@
           }
           const commitResp = await fetch(`${base}/backup/import/commit`, {
             method: "POST",
+            headers: csrfHeaders,
             body: commitFd,
             credentials: "same-origin",
           });
