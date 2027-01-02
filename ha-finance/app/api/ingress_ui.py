@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import tempfile
 import time
 import zipfile
@@ -255,7 +256,7 @@ class _IngressSecurityMiddleware(BaseHTTPMiddleware):
         try:
             resp = await call_next(request)
             ctype = (resp.headers.get("content-type") or "").lower()
-            if request.method == "GET" and resp.status_code == 200 and "text/html" in ctype:
+            if resp.status_code == 200 and "text/html" in ctype:
                 body_iter = getattr(resp, "body_iterator", None)
                 if body_iter is not None:
                     chunks = [bytes(c) async for c in body_iter]
@@ -2203,6 +2204,32 @@ def create_ingress_app(
         msg: str | None = None,
         err: str | None = None,
     ) -> HTMLResponse:
+        if settings.dev_mode:
+            agent_host = "127.0.0.1"
+        else:
+            raw_host = socket.gethostname().strip()
+            agent_host = (
+                raw_host if re.fullmatch(r"[A-Za-z0-9._\-]{1,128}", raw_host) else "<addon-slug>"
+            )
+        mcp_url = f"http://{agent_host}:{settings.agent_port}/mcp"
+        rest_url = f"http://{agent_host}:{settings.agent_port}/api/v1"
+        tok_placeholder = new_token or "YOUR_AGENT_TOKEN"
+        claude_mcp_cmd = (
+            f"claude mcp add --transport http --scope user ha-finance "
+            f'{mcp_url} --header "Authorization: Bearer {tok_placeholder}"'
+        )
+        mcp_json_snippet = json.dumps(
+            {
+                "mcpServers": {
+                    "ha-finance": {
+                        "type": "http",
+                        "url": mcp_url,
+                        "headers": {"Authorization": f"Bearer {tok_placeholder}"},
+                    }
+                }
+            },
+            indent=2,
+        )
         return templates.TemplateResponse(
             request,
             "agent.html",
@@ -2212,7 +2239,12 @@ def create_ingress_app(
                 "token_configured": token_manager.is_configured(),
                 "token_prefix": token_manager.get_token_prefix(),
                 "new_token": new_token,
+                "agent_host": agent_host,
                 "agent_port": settings.agent_port,
+                "mcp_url": mcp_url,
+                "rest_url": rest_url,
+                "claude_mcp_cmd": claude_mcp_cmd,
+                "mcp_json_snippet": mcp_json_snippet,
                 "audit_batches": await ingestor_repo.get_audit_batches(limit=20),
                 "msg": clean_banner(msg),
                 "err": clean_banner(err),

@@ -6,7 +6,7 @@
   <div>
     <h1 class="page-title">Agent API &amp; Audit</h1>
     <p class="page-subtitle">
-      Scoped read-and-classify API on internal container port <code>:{{ agent_port }}</code> using restricted role <code>ha_finance_agent_api</code>.
+      Scoped read-and-classify API on internal container host <code>{{ agent_host }}:{{ agent_port }}</code> using restricted role <code>ha_finance_agent_api</code>.
     </p>
   </div>
 </div>
@@ -16,7 +16,7 @@
     <div>
       <h2>Scoped Agent Token (REST &amp; MCP)</h2>
       <p class="muted" style="margin:0.15rem 0 0;">
-        Reachable only from the internal <code>hassio</code> Docker network — never exposed to host/LAN and cannot access bank credentials or raw vaults.
+        Reachable only from the internal <code>hassio</code> Docker network — never exposed to host/LAN and cannot access bank credentials, backups, or raw vaults.
       </p>
     </div>
     <div>
@@ -30,7 +30,7 @@
 
   {% if new_token %}
   <div class="alert alert-ok" style="flex-direction:column; gap:0.45rem;">
-    <strong>New AGENT_TOKEN (copy now — shown once):</strong>
+    <strong>New AGENT_TOKEN (copy now — shown once; pre-filled in the Claude setup commands below):</strong>
     <div class="copy-box" style="width:100%; margin:0;">
       <span>{{ new_token }}</span>
       <button type="button" class="btn-secondary btn-sm" data-copy-text="{{ new_token }}">Copy</button>
@@ -38,18 +38,37 @@
   </div>
   {% endif %}
 
-  <form method="post" action="{{ base }}/admin/agent-token/rotate" style="margin-bottom:1.1rem;">
+  <form method="post" action="{{ base }}/admin/agent-token/rotate" style="margin-bottom:1.2rem;">
     <button type="submit" class="btn-flat">{% if token_configured %}Rotate AGENT_TOKEN{% else %}Generate AGENT_TOKEN{% endif %}</button>
   </form>
 
+  <h3 style="margin-top:0;">Claude Code / HA Terminal Setup (1-Click Copy)</h3>
+  <p class="muted" style="margin:0 0 0.5rem; font-size:0.84rem;">
+    Run this once inside your Home Assistant Terminal / Claude Code add-on (uses <code>--scope user</code> so the token stays out of <code>/config</code> git):
+  </p>
+  <div class="copy-box">
+    <span>{{ claude_mcp_cmd }}</span>
+    <button type="button" class="btn-secondary btn-sm" data-copy-text="{{ claude_mcp_cmd }}">Copy</button>
+  </div>
+
+  <details style="margin:0.75rem 0 1.1rem;">
+    <summary style="cursor:pointer; font-weight:600; font-size:0.86rem;">JSON snippet (for <code>~/.claude.json</code> or <code>.mcp.json</code>)</summary>
+    <div style="margin-top:0.5rem; position:relative;">
+      <pre style="margin:0; font-size:0.8rem; overflow-x:auto;"><code>{{ mcp_json_snippet }}</code></pre>
+      <div style="margin-top:0.4rem;">
+        <button type="button" class="btn-ghost btn-sm" data-copy-text="{{ mcp_json_snippet }}">Copy JSON</button>
+      </div>
+    </div>
+  </details>
+
   <h3>Connection Endpoints</h3>
   <div class="copy-box">
-    <span>REST Base: http://&lt;addon-slug&gt;:{{ agent_port }}/api/v1</span>
-    <button type="button" class="btn-ghost btn-sm" data-copy-text="http://<addon-slug>:{{ agent_port }}/api/v1">Copy</button>
+    <span>MCP Streamable HTTP: {{ mcp_url }}</span>
+    <button type="button" class="btn-ghost btn-sm" data-copy-text="{{ mcp_url }}">Copy</button>
   </div>
   <div class="copy-box">
-    <span>MCP Streamable HTTP: http://&lt;addon-slug&gt;:{{ agent_port }}/mcp</span>
-    <button type="button" class="btn-ghost btn-sm" data-copy-text="http://<addon-slug>:{{ agent_port }}/mcp">Copy</button>
+    <span>REST Base: {{ rest_url }}</span>
+    <button type="button" class="btn-ghost btn-sm" data-copy-text="{{ rest_url }}">Copy</button>
   </div>
   <div class="copy-box">
     <span>Header: Authorization: Bearer $HA_FINANCE_AGENT_TOKEN</span>
